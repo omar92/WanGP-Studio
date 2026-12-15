@@ -40,6 +40,12 @@ class GenerateRequest(BaseModel):
     image_controls: dict[str, Any] = Field(default_factory=dict, max_length=64)
     reference_mode: str = ""
     task_name: str = ""
+    image_framing: str = Field(default="manual", pattern="^(manual|source|model)$")
+    edit_size: str = Field(default="source", pattern="^(source|model)$")
+    upscale_scale: float = Field(default=2, gt=1, allow_inf_nan=False)
+    upscale_tiled: bool = False
+    upscale_detail: str = Field(default="balanced", pattern="^(faithful|balanced|creative)$")
+    upscale_preserve: list[str] = Field(default_factory=lambda: ["composition", "style", "identity"], max_length=3)
     video_edit_mode: str = ""
     image_edit_mode: str = ""
     denoising_strength: float | None = Field(default=None, ge=0.05, le=1.0)
@@ -56,6 +62,8 @@ class CropImageRequest(BaseModel):
     y: int = Field(ge=0)
     width: int = Field(ge=16)
     height: int = Field(ge=16)
+    output_width: int | None = Field(default=None, ge=1)
+    output_height: int | None = Field(default=None, ge=1)
 
 
 class GalleryImage(BaseModel):
@@ -63,6 +71,10 @@ class GalleryImage(BaseModel):
     revision: str
     references: list[str] = Field(default_factory=list)
     timestamp: float | None = Field(default=None, ge=0.0)
+
+
+class RestoreTrashRequest(BaseModel):
+    trash_id: str = Field(max_length=64)
 
 
 class PostprocessRequest(BaseModel):
@@ -189,9 +201,20 @@ def create_app(service, *, title: str = "WanGP Studio") -> FastAPI:
     @app.post("/api/gallery/crop")
     def crop_gallery_image(request: CropImageRequest):
         try:
-            return service.crop_image(request.path, request.revision, request.x, request.y, request.width, request.height)
+            return service.crop_image(request.path, request.revision, request.x, request.y, request.width, request.height, request.output_width, request.output_height)
         except FileNotFoundError:
             raise HTTPException(404, "This item is no longer in the gallery.") from None
+        except PermissionError as error:
+            raise HTTPException(403, str(error)) from None
+        except (ValueError, OSError) as error:
+            raise HTTPException(400, str(error)) from None
+
+    @app.post("/api/gallery/restore-trash")
+    def restore_gallery_trash(request: RestoreTrashRequest):
+        try:
+            return service.restore_trash(request.trash_id)
+        except FileNotFoundError as error:
+            raise HTTPException(404, str(error)) from None
         except PermissionError as error:
             raise HTTPException(403, str(error)) from None
         except (ValueError, OSError) as error:

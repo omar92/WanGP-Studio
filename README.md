@@ -1,53 +1,94 @@
 # WanGP Studio
 
-A task-first creative workspace plugin for [WanGP (Wan2GP)](https://github.com/deepbeepmeep/Wan2GP). Start from what you want to create — Video, Image, Audio, Speech, or 3D — and Studio matches compatible installed models, presets, and LoRAs for you.
+Choose what you want to make, attach your media and select a compatible model. Studio brings generation, editing, post-processing and history into one workspace for [WanGP](https://github.com/deepbeepmeep/Wan2GP). It uses WanGP’s native sessions, models and processors.
 
-## Install
+[Setup](#setup) · [Quick start](#quick-start) · [Inputs](#adding-media) · [Tasks](#media-modes--tasks) · [Gallery tools](#preview--lightbox-action-bars) · [Presets](#models-and-presets) · [Shortcuts](#shortcuts) · [Troubleshooting](#troubleshooting) · [API](#api-reference) · [Tests](#running-tests)
 
-In WanGP, open the **Plugin Manager**, choose **add from GitHub URL**, and paste:
+![Studio workspace with composer, preview, history and inspector](screenshot.png)
 
-```
-https://github.com/omar92/WanGP-Studio
-```
+## Setup
 
-Then enable **Studio** in the Plugins tab and restart WanGP. Studio appears as its own tab (also at `/studio`).
+| Edition | How to open it | Standalone path |
+|---|---|---|
+| Public release | In WanGP’s Plugin Manager, choose **Add from GitHub URL**, enter `https://github.com/omar92/WanGP-Studio`, enable **Studio** and restart WanGP. | `/studio` |
+| Development checkout | If your checkout contains `plugins/studio/` with **Studio Dev** in [plugin_info.json](plugin_info.json), enable that plugin and restart WanGP. | `/studio-dev` |
 
-Manual install: clone this repo into WanGP's `plugins/` folder, enable Studio, and restart.
+Use the tab inside WanGP or append the matching path to your running server address. For manual installation, place the standalone plugin repository in its own folder under WanGP’s `plugins/`. Keep the two editions in separate folders. Development features can precede the public release.
 
-Tested with WanGP 21.21. No extra Python packages — Studio uses only what WanGP already ships.
+Studio uses WanGP’s runtime dependencies. Individual models, LoRAs and processors may need additional files. See the [changelog](CHANGELOG.md) for version history.
 
-![Studio workspace](screenshot.png)
+## Quick start
 
----
+1. Choose **Video**, **Image**, **Audio**, **Speech** or **3D**, then choose a task. You can also start with an item in **History**.
+2. Add the required media. Open the model picker to check compatibility and installation status. Select a preset if you want a starting configuration.
+3. Write a prompt, check the size or frame count and press **Generate**. Open **Queue** for progress and cancellation.
+4. Inspect the result in **History**. Use **Save** to download it, **Recreate this** to reopen its settings or **Edit** and **Tools** to continue working where available.
 
-**WanGP Studio** is a task-first creative workspace plugin for Wan2GP mounted at `/studio` (and embedded as the **Studio** tab inside Wan2GP). Instead of choosing an internal model architecture first and hunting through its settings, you start by choosing what you want to create (**Video**, **Image**, **Audio**, **Speech**, or **3D**) and what task you want to perform — Studio automatically matches compatible installed models (prioritizing fast/accelerated models) and adapts your aspect ratio, resolution, duration, and inputs cleanly.
-
-All Studio code lives strictly inside [`plugins/studio/`](.) with **zero changes to core Wan2GP** (`wgp.py`, `models/`, `shared/`).
-
----
+| Goal | Start here |
+|---|---|
+| Change a scene, combine references, swap a character or transfer style | [Image editing](#image-editing) |
+| Make an image larger | [AI Upscale](#ai-upscale) for generated detail, [Upscale & Post-Process or Crop & Resize](#preview--lightbox-action-bars) for processor-based or conventional resizing |
+| Replace part of a picture or extend its edges | [Masks and canvas extension](#masks-and-canvas-extension) |
+| Animate a still, edit footage or continue a shot | [Video](#video) |
+| Generate a sound, reuse a voice or create a mesh | [Audio, speech and 3D](#audio-speech-and-3d) |
+| Repeat a result, change the seed or recover references | [Reuse and recovery](#reuse-and-recovery) |
 
 ## Workspace Layout
 
 Studio is organized as a focused 3-column workspace (with collapsible sidebars and draggable split grips):
 
-- **Top Bar**: Media mode tabs (**Video**, **Image**, **Audio**, **Speech**, **3D**), **Create** panel toggle, live **Queue** pill, **Settings** inspector toggle, and **Light / Dark** theme toggle.
+- **Top Bar**: Media mode tabs (**Video**, **Image**, **Audio**, **Speech**, **3D**), **Create** panel toggle, live **Queue** pill (showing active count, live percentage, and progress bar fill), **Settings** inspector toggle (with active override and LoRA count badge), **Light / Dark** theme toggle, and **?** shortcuts & tips guide.
 - **Left — Composer Dock**:
-  - **Task selector** & dynamic **Attachment slots** (drag-and-drop from gallery cards, drag from disk, paste from clipboard, or click to upload).
+  - **Task selector** (grouped by **Create**, **AI Edit**, **Canvas & Upscale**, **Edit & Extend**, and **Audio**) & dynamic **Attachment slots** (drag-and-drop from gallery cards, drag from disk onto the composer or preview stage, paste from clipboard, or click to upload; dropping media on a text-only task auto-switches to the best matching task with quick-switch toast buttons; tasks with missing required inputs display a dashed drop/paste zone).
   - **Contextual task subpanels** (appear only when relevant: *Overlap frames* for Extend, *Edit mode & Strength* for Video Edit / Image-to-Image, *Outpaint framing* for Image / Video Outpaint).
-  - **Prompt** & collapsible **Negative prompt**, **✦ Enhance prompt** (with **Undo**), **Model picker**, **Generation preset** bar, universal **Size / Quality / Batch / Seed** controls, and live **Computed resolution / frame readout**.
+  - **Prompt** & collapsible **Negative prompt**, **✦ Enhance prompt** (with **Undo**), **History ▾** (last 20 submitted prompts), **Model picker** (with top **Recommended for this task** picks), **Generation preset** bar, universal **Size / Quality / Batch / Seed** controls (with one-click **🎲 Random seed**), and live **Computed resolution / frame readout**.
 - **Center — Preview Stage & History Strip**:
   - Live preview during generation for every media type WanGP provides frames for — image, video (frame strip or looping TinyVAE MP4 clip), and SVG post-processor previews (`Follow generation` toggle + clickable mini preview if browsing history while generating).
-  - Interactive image **zoom / pan**, `100%` / `Fit`, **Focus mode** (`Space` / `Esc`), **Compare** mode (side-by-side or draggable wipe **Slider**), and **Full size** lightbox (`Enter`).
+  - Interactive image **zoom / pan**, `100%` / `Fit`, **Focus mode** (`Space` / `Esc`), and **Full size** lightbox (`Enter`).
+  - **Compare** mode (persistent floating Compare banner, side-by-side or draggable wipe **Slider**, and quick exit).
   - Clean unified action bars under Preview & inside Lightbox (`Extend`/`Animate`, `Edit ▾`, `Tools ▾`, `Recreate this`, `Compare`, `Full size`, `Delete`).
-  - Filterable horizontal **History** strip (`☆` Favorites only, search by prompt/model/filename, filter by media type), each card with a type icon (video/image/audio/3D) in its top-right corner.
-- **Right — Inspector**:
-  - **Settings** tab: Active preset summary, **Creative LoRAs** (with per-LoRA strength sliders), and **Model settings** (curated + model custom settings with per-model overrides memory).
-  - **Queue** shows every active job and up to eight recent finished jobs. Cancel remains available until cancellation starts. Progress can reset when the generation phase or video window changes. Reconnecting refreshes the job list and keeps updates received during the refresh.
+  - Filterable **History** strip or expandable **Grid** view (`Grid` / `Strip` toggle, `☆` Favorites only, search by prompt/model/filename, filter by media type), with card type icons and hover quick-actions (`☆/★` favorite, `⇔` compare).
+- **Right — Inspector** (collapsed by default on first visit; state persisted in `localStorage`):
+  - **Settings** tab: Active preset summary, **Creative LoRAs** (with per-LoRA strength sliders), and **Model settings** (core settings upfront + collapsible **Advanced settings** section that auto-expands when modified, with per-model overrides memory).
+  - **Queue** shows every active job and up to eight recent finished jobs with elapsed time. Choose **View result →** on a completed job to open its output in the preview; failed jobs surface one-click recovery actions (`Switch to 720p`, `Enable tiled upscale`, or `Retry`). Cancel remains available until cancellation starts. Progress can reset when the generation phase or video window changes. Reconnecting refreshes the job list and keeps updates received during the refresh.
 
----
+Drag a divider to resize a panel. Double-click it to reset the width. Studio remembers panel sizes, theme, task drafts and model choices in the current browser.
+
+## Adding media
+
+Click an attachment button, drag a History card to the composer, drop a file from disk onto the composer or preview stage, or paste a clipboard image when no dialog is open. Drop directly on a labeled input to specify its role. Add files one at a time.
+
+When you drop a file without targeting a slot, Studio first looks for an input on the current task. If it needs to switch tasks, it checks model capabilities.
+
+| Input | What happens |
+|---|---|
+| Image | A guide, reference or frame slot takes priority. In Inpaint, a second image can supply the mask. With no matching slot, Studio opens **Animate an image** in Video, **Image to 3D** in 3D when supported, or **AI Edit** / **Edit with references**. |
+| Video | Uses the guide or continuation slot. Otherwise Studio tries **Edit a video**, then **Extend a video**. |
+| Audio | Uses the current audio slot. Otherwise Studio selects **Voice reference**, **Audio variation** or **Audio-driven video** according to mode and support. |
+
+After an automatic switch, hover over the notification to keep it open. Depending on the input and available tasks, choose **Edit with refs**, **Inpaint**, **AI Upscale**, **Animate**, **Ref to video**, **Extend instead** or **Edit instead** to reuse that file immediately.
+
+### Files and reference sets
+
+| Media | Supported extensions |
+|---|---|
+| Images | PNG, JPG/JPEG, WebP, BMP, AVIF |
+| Video | MP4, WebM, MOV, MKV, AVI, GIF |
+| Audio | MP3, WAV, OGG, FLAC, M4A, AAC |
+| 3D gallery files | GLB, glTF, OBJ, PLY |
+
+Uploads are limited to 512 MiB each. Studio checks image readability and limits uploaded images to 100 million pixels. GIFs use the video workflow. Playback and model support vary by format.
+
+- **Previous uploads** lets you reuse an uploaded image. Click a reference thumbnail to inspect it. Replace missing inputs in their original positions to retain ordering.
+- **Save set** stores ordered reference links and roles in this browser. Choose **Load set** to reuse them. **Forget set** removes the saved list and leaves its files in place.
+- **Save sheets** in Character Swap excludes the original scene, so you can use the same characters in a new scene. Keep the underlying files available.
+- Changing an image guide clears a mask belonging to the old picture. Drag a mask to its own slot to specify it explicitly.
 
 ## Generation settings and history
 
+- **Enhance prompt** uses the configured WanGP enhancer and supported inputs. **Undo** restores your previous text. Expand **Negative prompt** to describe unwanted details when supported.
+- **Quality** offers Fast, Balanced and High. A model, preset, task or explicit step count can take control of sampling steps and disable the selector. **Batch** creates one to four queue entries. Seed `-1` requests a random seed. A fixed seed increments by one for each additional batch item.
+- If only part of a batch was accepted, check the queued entries before retrying. Some models only report progress without intermediate images.
 - **Size** uses the same server calculation for the readout and submission. Outpainting uses the target ratio or source dimensions plus custom margins. Changing the framing of an exact restored size returns to the 720p tier. The readout flags adjustments for pixel budgets, width and height limits, and VAE alignment.
 - **Strength** controls image-to-image and video edits, including restored jobs and personal presets. The inspector hides the duplicate control. Phase switch fields use model-specific labels, limits and steps. Fractional MiniMax H3 preset values retain their full precision.
 - On supported video guide tasks, choose **+ Video mask** or drop an image or clip on that button. Restoring a missing mask blocks generation until you replace it or remove its chip.
@@ -56,7 +97,10 @@ Studio is organized as a focused 3-column workspace (with collapsible sidebars a
 
 ## Media Modes & Tasks
 
-### 1. Video Mode
+The task selector adapts to the catalog. The following sections cover all 26 tasks across five modes. Optional inputs depend on the chosen model.
+
+### Video
+
 - **Text to video**: Generate from prompt (optional audio guide if supported).
 - **Animate an image**: Start frame (`image_start`), optional end frame, reference images, or audio drive.
 - **First and last frame**: Interpolate motion between `image_start` and `image_end`.
@@ -67,21 +111,74 @@ Studio is organized as a focused 3-column workspace (with collapsible sidebars a
   - **Custom margins mode**: Fine-tune `Top %`, `Bottom %`, `Left %`, `Right %` with `+25% all` / `+50% all` presets and a live canvas framing preview.
 - **Extend a video**: Continue an existing video (`video_source`) with an optional **Overlap frames** (`keep_frames_video_source`) setting.
 - **Audio-driven video**: Drive generation from an `audio_guide` (with optional start frame or references).
-- **Remake a video**: Viggle Remake workflow requiring source video + painted reference frames.
+- **Remake a video** uses Viggle Remake. Attach the source clip and at least one painted reference frame. The task requests the original soundtrack unless you supply an audio guide.
 
-### 2. Image Mode
+For **Reference to video**, a start frame and audio guide are optional. **Edit a video** and **Outpaint a video** can also take a mask, ordered references and audio. **Extend a video** accepts an optional end frame and audio. For a new shot starting on a specific frame, use **Grab current frame** or **Use last frame** from the video’s Edit menu. Both open **Animate an image** with that frame attached.
+
+### Image editing
+
+Start with **Text to image** for a new picture. For an existing image, choose the kind of change you want.
+
+| Task | Input and purpose |
+|---|---|
+| AI Edit | Original first, optional supporting images and an instruction describing the change |
+| Character Swap | Original followed by one character sheet per person |
+| Style Transfer | Original followed by a style image |
+| Layer Decomposition | One image to separate into layers |
+| Remove Background | One image for a transparent cutout |
+| Edit with references | Ordered references for a model’s reference workflow |
+| Image to image | A guide image and optional references for control or restyling |
+| AI Upscale | One source to regenerate at a larger size |
+| Inpaint | A source and a painted or uploaded mask |
+| Outpaint image | A source and a target aspect or expansion margins |
+
+**Framing** in Edit with references, Image to image and Inpaint defaults to **Match original**. Studio preserves the source aspect, fits the model budget and rounds to supported dimensions. **Original aspect · model budget** fills the available area. **Custom aspect and size** restores manual controls. Recreated settings open in manual mode. The picker shows recommended sizes and groups native, masked and experimental editor outpainting. The outpaint preview places the original picture inside the proposed canvas. Starting from a different picture clears old attachments. Animate and Turn into 3D include task-specific input tips.
+
+Select **Edit → AI Edit** in the preview or lightbox to start from the displayed picture. The original stays in slot 1. Use ↺ to replace it, drag subsequent references to reorder them, and click a thumbnail to inspect it. **Follow generation** opens a slider comparison against the original when the result is visible. **Recreate this** uses Studio’s local source links to recover the task and ordered inputs.
+
+- **AI Edit** accepts a change request and optional references. Assign character, style, background or object roles and use **Add reference instructions** to review the prompt. The picker groups fast, high-resolution, reference and control editors. The canvas preserves the source proportions and uses either the source size within budget or the model budget. Actual dimensions depend on native model behavior. Adjustable denoising appears for supported modes.
+- **Reference limits** include the original. Studio uses model declarations and native handler limits for both the picker and generation. Ming takes one image, Krea 2 takes two, Flux USO takes a subject and up to two styles, Fibo and MOSS take four, P-H3 takes eight, and Flux 3 and Qwen Image 2.1 take ten. Studio allows up to 16 where no smaller count is declared. Original Qwen Image Edit and standard Flux Kontext stitch multiple images internally. Separate pixel and token budgets still apply.
+- **Character Swap · Viggle** opens the dedicated Qwen Image 2.1 swap model. Add one 3:2 character sheet per person after the original. Use a portrait on the left and front, side and back full-body views on the right (1536×1024 recommended). The aspect warning checks shape only. Identify each person by clothing and position. **Build swap prompt** numbers the images in order and updates with sheet changes until you manually edit the text. **Enhance swap prompt** uses WanGP’s configured prompt enhancer. **Save sheets** stores links in this browser for reuse with a different original. Defaults are six steps, CFG 1 and Viggle Turbo at about 1 MP. The adapter is licensed for non-commercial research and evaluation.
+- **Quick Edit · Viggle Turbo** selects Qwen Image 2.1 base and its six-step v0.2.1 acceleration profile for general edits. Compatible Viggle and Pruna profiles appear as shortcuts with file status. Complex edits, more than three references and 2K output are unverified with Viggle Turbo.
+- **Style Transfer** expects the original followed by a style image. **Layer Decomposition** routes a single image to Ming Design-Layer or Qwen Layered. Describe visible layers from front to back or leave the prompt empty. **Remove Background** uses Fibo RMBG-3.0’s native prompt and transparent PNG output. Layer Decomposition and Remove Background keep small inputs at source scale subject to model block alignment. Larger images are fitted within the model budget and 1 MP. Remove Background enables RGBA while preserving other preset options. Studio takes media inputs from the current task and ignores files stored in presets. Partial and missing models may need downloads.
+
 - **Text to image**: Generate images from prompt.
 - **Edit with references**: Multi-reference editing (`image_refs`) with reference drag-reordering, **Reference sets** (save/load sets in browser storage), and **Previous uploads** picker.
-- **Image to image**: Guided `image_guide` control / restyling with model-aware **Edit mode** and **Strength** (`denoising_strength`).
-- **Inpaint**: Interactive **Mask Painter** (`Paint mask`) supporting brush/eraser, size slider, pointer-down single-click dabs, undo, clear, invert, mask persistence when reopening, and automatic server-side RGBA-to-grayscale normalization (`_normalize_mask_image`).
-- **Outpaint image**: Expand an image canvas cleanly to your selected **Size** tier (`480p` / `720p` / `1080p`) using **Outpaint framing** (Target aspect + anchor, or Custom margins):
-  - Uses native `video_guide_outpainting` on models that support it (`Flux`, `Flux 2`, `Krea 2`, etc.).
-  - Automatically builds a blurred-border padded canvas and grayscale border mask (`_build_padded_outpaint_inputs`) for inpaint-capable models (`Fibo 2.0 Dev`, `Fibo 2.0 Edit Turbo`), scaling the source image proportionally (`LANCZOS`) and capping output dimensions to the model's `resolution_budget`, `max_width`/`max_height`, and `vae_block_size`.
+- **Image to image**: Guided `image_guide` control / restyling with model-aware **Edit mode** and, for modes that allow denoising, **Strength** (`denoising_strength`).
 
-### 3. Audio, Speech & 3D Modes
-- **Audio**: `Text to audio`, `Audio variation` (`audio_guide`).
-- **Speech**: `Text to speech`, `Voice reference` (`audio_guide`).
-- **3D**: `Image to 3D` (`image_refs`), `Text to 3D`.
+### AI Upscale
+
+- **AI Upscale** opens a single-source composer. Drop an image, or choose **Tools ▾ → AI Upscale** in the preview or lightbox. The picker recommends fast reference editors and also lists other reference, denoising and experimental plain-control models. Your last compatible AI Upscale selection takes priority. **Show incompatible** reveals disabled alternatives. Installed and Favorites still filter the list. Cards estimate whether the current scale fits a single pass. Eligibility reflects model declarations, and individual editors may interpret the picture differently.
+  - Select **1.5×**, **2×** (default), **3×**, **4×** or **Custom** (any finite scale above 1). Studio rounds each dimension to the model block size and displays source → target above **Generate**. Studio checks the output against the selected model’s recommended pixel area, declared width and height bounds, minimum area and fixed sizes. A 4480×4480 budget allows an equivalent pixel area in other shapes unless dimensions are restricted. Models without an explicit budget show the WanGP default. Scale alone does not trigger a warning. Studio checks individual tiles separately from the RAM needed to blend the full canvas. Generate remains available without confirmation and submits the displayed dimensions. WanGP may resize or run out of memory. The job reports any returned size change. Invalid dimensions and Pillow decoding safety limits still apply.
+  - **Faithful**, **Balanced** and **Creative** change the detail instructions. When the editor exposes a plain denoising mode they also set **Strength** to 0.20, 0.30 or 0.55. Reference editors such as Fibo Edit Turbo use prompt guidance. **Framing**, **Style** and **Face** add preservation requests. They cannot guarantee identity or exact details. The prompt is optional.
+  - **Render overlapping tiles** (experimental) resizes the source for conditioning, submits overlapping crops (warnings above 64 tiles or below 256 px per tile side) to the selected generation model with a shared seed, then blends the results into one RGB PNG. Tile count and dimensions appear before submission. Cancelling stops the active tile and pending work. Tiles can introduce seams, inconsistent details or color differences. Studio saves WanGP settings in a matching JSON file beside the composite PNG. Keep the pair together.
+  - **Recreate this** reopens new single-pass and tiled results in AI Upscale. Studio uses the local `.studio-sources` link to recover the original picture, scale, tiling, detail, preservation choices and your unexpanded prompt. The native settings provide the model, resolved seed and generation parameters. Older composites without saved settings cannot recover them retroactively.
+  - During tiled generation, **Follow generation** shows the source with the current tile outlined in mint. Intermediate model previews appear inside that outline when available. Completed pieces stay visible as the next tile renders. The heading shows the tile number and overall progress. Turn following off to keep browsing with the live thumbnail. The outline is never saved in the output.
+  - With **Follow generation** enabled, a visible completed result opens against the source in slider comparison. Drag the divider, choose **Side by side**, or use **Exit comparison**. **Upscale & Post-Process** remains available separately.
+
+### Masks and canvas extension
+
+- **Inpaint**: Interactive **Mask Painter** (`Paint mask`) supporting brush/eraser, pixel size, adjustable overlay opacity, pointer-down single-click dabs, undo (Ctrl+Z), redo (Ctrl+Y or Ctrl+Shift+Z), clear, invert, empty selection checks, mask persistence when reopening, and automatic server-side RGBA-to-grayscale normalization (`_normalize_mask_image`).
+- **Outpaint image**: Expand an image canvas cleanly to your selected **Size** tier (`480p` / `720p` / `1080p`) using **Outpaint framing** (Target aspect + anchor, or Custom margins):
+  - Choose **Left**, **Right**, **Top** or **Bottom** to extend that side by 50% and reset the other sides. Fine-tune the percentages in **Custom margins**. The hatched preview shows the area to generate. Size feedback includes model-specific warnings and the adjusted target.
+  - The picker groups models by method. Your last compatible choice takes priority. Otherwise Studio favors installed native and masked models. Dedicated cutout, swap and layer tools are excluded.
+  - **AI editor · Experimental** uses a general reference editor (including Ming Image Design and H3 Image) when native outpainting and masks are unavailable. Studio submits one blurred-border canvas, blends the fitted original back over the generated interior and softens up to 12 pixels at the join. Describe the desired surroundings. Large extensions can produce seams or inconsistent geometry. The original file stays untouched.
+  - **Follow generation** shows the padded canvas when progress starts and composites incoming image previews. **Recreate this** uses the final PNG, WanGP JSON and local source link to restore the source, user prompt, seed and framing.
+  - **Native outpaint** uses `video_guide_outpainting` on models that support it (`Flux`, `Flux 2`, `Krea 2`, etc.).
+  - **Masked outpaint** automatically builds a blurred-border padded canvas and grayscale border mask (`_build_padded_outpaint_inputs`) for inpaint-capable models (`Fibo 2.0 Dev`, `Fibo 2.0 Edit Turbo`), scaling the source image proportionally (`LANCZOS`) and capping output dimensions to the model's `resolution_budget`, `max_width`/`max_height`, and `vae_block_size`.
+
+### Audio, speech and 3D
+
+| Mode | Task | How to start |
+|---|---|---|
+| Audio | **Text to audio** | Describe the sound you want to generate. |
+| Audio | **Audio variation** | Attach an audio guide and describe the desired variation. |
+| Speech | **Text to speech** | Enter the words to speak and choose a speech model. |
+| Speech | **Voice reference** | Attach reference audio and enter the text to speak. |
+| 3D | **Image to 3D** | Supply a clear reference image or choose **Edit → Turn into 3D** from a picture. |
+| 3D | **Text to 3D** | Describe the object and select a text-capable 3D model. |
+
+Play supported audio and speech results in the preview. Studio provides a download link for mesh files. Open the downloaded file in a compatible 3D viewer.
 
 ---
 
@@ -95,13 +192,30 @@ Quick workflows are grouped under consistent action bars in both the main Previe
   - **Tools ▾**: *Upscale / Interpolate* (grouped upscaler cards with output-quality stars, speed tags, best-for guidance, and Installed/Download-needed badges).
 - **For Images** — `[ Animate ]  [ Edit ▾ ]  [ Tools ▾ ]`:
   - **Animate**: Sends image straight to `Video → Animate an image`.
-  - **Edit ▾**: *Edit with references*, *Inpaint (paint mask)*, *Outpaint canvas*, *Image to image / Control*, *Turn into 3D*.
-  - **Tools ▾**: *Variations* (restores settings with `-1` seed), *Upscale / Face Refine*, *Crop & Resize* (interactive cropper with `Free`, `16:9`, `9:16`, `1:1`, `4:3`, `2.39:1` aspect locks, **Save copy**, and **Crop & Animate**).
-- **Universal Actions**: **Recreate this** (loads model, task, prompt, resolution, exact video frame count, LoRAs, outpaint/edit settings, and attached or missing-recoverable inputs across all media types), **Compare**, **Full size**, and **Delete** (safely moves media + `.json` / `.studio-sources` sidecars into `outputs/.studio-trash`).
+  - **Edit ▾**: *AI Edit*, *Character Swap · Viggle*, *Quick Edit · Viggle Turbo*, *Style Transfer*, *Layer Decomposition*, *Remove Background*, *Edit with references*, *Inpaint (paint mask)*, *Outpaint canvas*, *Image to image / Control*, *Turn into 3D*.
+  - **Tools ▾**: *Variations* (restores settings with `-1` seed), *Upscale & Post-Process*, *AI Upscale* (opens the dedicated image generation task using the displayed picture), *Crop & Resize* (interactive cropper with `Free`, `16:9`, `9:16`, `1:1`, `4:3`, `4:5`, `3:2`, `2.39:1` aspect locks, **Save copy**, **Crop & AI Edit**, and **Crop & Animate**). Set the output width or height to resize with Lanczos, turn off **Keep ratio** to stretch, or **Reset** to start over. Each action saves a separate PNG.
+  - **Upscale & Post-Process** supports search and **Installed only**. Image multipliers default to 2× when available and no native default is specified. The displayed dimensions are estimates. **Download & run** indicates missing checkpoints. Availability is best effort and depends on the native catalog. The lightbox reports actual dimensions and unavailable restore or variation actions are disabled for images without model metadata. Follow generation compares completed image edits and processor results to their source.
+### Reuse and recovery
 
----
+| Action | What it does |
+|---|---|
+| **Save** or **Download** | Downloads the selected file from the preview or lightbox. Keep the original output and its metadata if you want to recreate it later. |
+| **Reuse prompt and seed** | Loads saved prompt text, negative prompt and seed from the lightbox. Studio tries to select the saved model if compatible. |
+| **Recreate this** | Restores the task and available model settings, prompts, seed, resolution, LoRAs, exact video frame count, edit or outpaint settings, and linked inputs. Review the composer before generating. |
+| **Variations** | Reopens image settings with a random seed. |
+| **Remember references** | Saves replacement reference links for a restored result after you fill missing slots. |
+| **Compare** | Select a first result, click **Compare**, then pick another History item. Two images support **Slider** and **Side by side** with shared zoom and pan. Use **Exit comparison** to return. |
+| **Delete** | Immediately moves the selected output and associated JSON and Studio source links to `.studio-trash` in the output folder, with a one-click **Undo** toast. |
 
-## Smart Model Selection, Presets & 3-Tier Engine
+Studio reads WanGP metadata embedded in the media or stored in a matching JSON sidecar. Local `.studio-sources` links connect results to original inputs. Moving just the output to another installation can break those links. Crops, uploads and older composites may have no generation settings. You can still send a picture to **AI Edit**.
+
+## Models and presets
+
+Open the model picker to search by name, family or speciality. **Installed** and **Favorites** narrow the list. **Show incompatible** exposes disabled models and the reason they cannot use the current inputs. A model can support the task and still need a download. Adding an input can change which model Studio selects.
+
+Open **Generation preset** to inspect a preset before applying it. Use **Refresh** to reload the list and **Compare** to check differences. **Duplicate** starts a copy. Personal presets also support **Edit**, **Export** and **Delete**. Importing JSON does not install missing models, LoRAs or reference files.
+
+### Settings and overrides
 
 1. **Tier 1 (Universal Controls)**: Media type, task, attachments, prompt, aspect/outpaint framing, size tier (`480p`/`720p`/`1080p`), duration, quality preset (`Fast`/`Balanced`/`High`), batch size (`1×`–`4×`), seed.
 2. **Tier 2 (Presets & Creative LoRAs)**:
@@ -117,51 +231,91 @@ Quick workflows are grouped under consistent action bars in both the main Previe
 
 ---
 
+## Shortcuts
+
+| Key or gesture | Action |
+|---|---|
+| Ctrl or Cmd + Enter in the main prompt | Generate |
+| Paste a clipboard image with no dialog open | Attach it or switch to a supported task |
+| Left / Right arrow outside input and playback controls | Browse the filtered History list |
+| Enter or Space on a focused History card | Open the lightbox |
+| Space outside controls | Toggle focus mode |
+| Esc | Leave focus mode or dismiss an active menu or dialog |
+| Mouse wheel over History | Scroll the strip horizontally |
+| Mouse wheel over an image / drag | Zoom / pan |
+| Double-click the image preview | Fit the image |
+| Double-click a panel divider | Reset its size |
+| Ctrl or Cmd + Z in Mask Painter | Undo a stroke |
+| Ctrl/Cmd + Y or Ctrl/Cmd + Shift + Z in Mask Painter | Redo a stroke |
+
+## Troubleshooting
+
+| Symptom | What to check |
+|---|---|
+| A task or model is missing | Check the media tab, required inputs, filters and **Show incompatible**. Clear a search or remove an optional input to see whether it was restricting the list. |
+| Generate is disabled | Read the message by the composer. Check required slots, missing masks or references, model availability, prompt requirements and preset dependencies. |
+| Output dimensions changed | Compare the source, requested size and computed readout. Model budgets, fixed sizes, alignment and native resizing can affect the result. AI Upscale warnings allow you to proceed but cannot guarantee enough memory. |
+| Live previews are hidden | Turn on **Follow generation** or click **Live**. Check **Queue** if the model has not provided a preview. |
+| A result cannot be recreated | Check the matching settings JSON or embedded metadata, the model and the original files. Reattach missing sources where possible. |
+| Personal presets or favorites disappeared | Check the browser profile and server address. Browser storage holds personal presets, drafts, saved sets and stars. Export important presets before clearing site data. |
+
 ## Architecture & File Map
 
 | File | Purpose |
 |---|---|
-| [`plugin.py`](plugin.py) | WanGP plugin registration (`WEB_PATH = "/studio"`, embedded Gradio tab) |
+| [`plugin.py`](plugin.py) | Plugin registration, standalone route and embedded Gradio tab |
 | [`plugin_info.json`](plugin_info.json) | Plugin metadata & current Studio version |
 | [`api.py`](api.py) | FastAPI routes, Pydantic request schemas, WebSocket `/api/events` |
+| [`outpaint.py`](outpaint.py) | Canvas placement, experimental reference jobs, preview and final image blending |
+| [`upscale.py`](upscale.py) | Cancellable native tile jobs, overlap planning, blending and temporary file cleanup |
 | [`service.py`](service.py) | Catalog/capability discovery, settings resolution, mask/outpaint/crop/frame helpers, generation queue, trash/restore |
 | [`web/index.html`](web/index.html) | Workspace shell, composer panels, preview/lightbox bars, Crop & Mask Painter & Upscale/Preset dialogs |
 | [`web/js/app.js`](web/js/app.js) | Client state, draft persistence, task compatibility, live framing previews, cropper, mask painter |
 | [`web/css/studio.css`](web/css/studio.css) | Responsive light/dark studio styling |
-| [`tests/test_studio.py`](tests/test_studio.py) | Unit & API regression suite (38 tests) |
+| [`tests/test_studio.py`](tests/test_studio.py) | Unit and API regression suite |
 | [`tests/test_studio_ui.py`](tests/test_studio_ui.py) | Optional browser checks against an isolated Studio server and simulated model session |
-| [`AGENTS.md`](AGENTS.md) | AI agent rules requiring doc updates, version bumps, tests, and clean git scoping |
+| `AGENTS.md` (development checkout) | Contributor guidance on model compatibility, documentation, testing and Git scope |
 | [`README.md`](README.md) / [`CHANGELOG.md`](CHANGELOG.md) | User/developer documentation and commit-by-commit version notes |
 
-### REST & WebSocket Endpoints (`api.py`)
+## API reference
+
+Paths below are relative to the plugin mount. For example, the development catalog is at `/studio-dev/api/catalog`. Use the `path` returned by an upload or gallery listing for an attachment. Gallery changes and post-processing require the current `path` and `revision` so an outdated selection cannot silently act on a replaced file.
+
+For **Outpaint image**, send `attachments.image_guide`, `model_type`, `task_name` and `video_outpaint_mode` to the size and generation endpoints. Use `ratio` with `video_outpaint_ratio` and anchor weights, or `margins` with `video_outpaint_margins` in top, bottom, left, right order. For example, `0 0 0 50` in margins mode extends the right side by 50%. The catalog reports `image_outpaint`, `image_outpaint_native` and `image_outpaint_editor` under capabilities. The preview can include `source`, `warnings` and the editor’s `placement` rectangle in output pixels.
+
+For Inpaint, Image to image and Edit with references, **POST /api/output-size** and **POST /api/generate** accept `image_framing` of `source`, `model`, or `manual` (API default). Automatic modes require `attachments.image_guide` or the first `attachments.image_refs` entry. **GET /api/gallery** includes EXIF-oriented image `dimensions` when readable.
+
+For the image editors, **GET /api/catalog** exposes `editor` (kind, route, limit and optional swap prompt template) and task capabilities. **POST /api/output-size** and **POST /api/generate** accept `task_name` of `AI Edit`, `Character Swap`, `Style Transfer`, `Layer Decomposition` or `Remove Background`, with `model_type` and `attachments.image_refs` ordered original first. Set `edit_size` to `source` or `model` for AI Edit and Style Transfer. Studio maps the list to native reference or control inputs. Submit a prompt for AI Edit and Character Swap. The preview returns `source`, `resolution` and `edit_route`. Jobs include `edit_source` for comparison. Quick Edit uses AI Edit with a native preset.
+
+For **AI Upscale**, send `task_name="AI Upscale"`, `model_type`, `attachments.image_guide`, `upscale_scale` and `upscale_tiled` to **POST /api/output-size** or **POST /api/generate**. The size preview returns `source`, `resolution`, `route` and optional `tile` and `count`. The model catalog and preview expose `upscale_limits` with pixel budget, fallback flag, minimum, optional axis bounds and fixed sizes. The preview returns advisory messages in `warnings` for requests over recommended limits. Generation accepts `upscale_detail` (faithful, balanced or creative), `upscale_preserve` (a list of composition, style and identity), optional `prompt` and mode-dependent `denoising_strength`. Jobs expose `upscale_source` and `upscale_target`. **GET /api/catalog** reports `capabilities.ai_upscale`, `upscale_route`, pixel and dimension limits. The server routes the source to a selected-size reference (`I`) or a control image (`VG`, `GV`, `V`) and checks the generated dimensions.
 
 | Method & Path | Description |
 |---|---|
-| `GET /` & `GET /assets/{name}` | Serves Studio UI HTML and cache-busted JS/CSS assets |
+| `GET /` & `GET /assets/{name:path}` | Serves Studio UI HTML and cache-busted JS/CSS assets |
 | `GET /api/catalog` | Lists models, media types, capabilities, edit modes, `max_pixels`, `vae_block_size` |
 | `GET /api/models/{model_type}` | Returns model defaults, presets, installed LoRAs, and Tier 3 field schema |
-| `POST /api/upload` | Uploads reference/guide media into `outputs/studio_uploads/` (512 MB cap; images are decode-checked) |
+| `POST /api/upload` | Uploads reference/guide media into `outputs/studio_uploads/` (512 MiB cap, images are decode-checked) |
 | `POST /api/output-size` | Accepts model, size, task, duration and framing fields from a generation request. For custom margins include the guide attachment. Returns `resolution`, optional `adjusted_from` and video frame count `video_length` without queueing a job or writing masks. |
 | `POST /api/generate` | Validates inputs and queues generation batch jobs; a partial batch returns the queued jobs plus `partial`/`error` instead of failing the whole request |
 | `POST /api/enhance` | Runs Wan2GP's native prompt enhancer on the current prompt and attachments |
 | `GET /api/jobs` / `POST /api/jobs/{job_id}/cancel` | Lists active/recent jobs or cancels a running job |
-| `GET /api/gallery` / `GET /api/reference-uploads` | Lists outputs with metadata or uploaded reference images |
-| `POST /api/gallery/crop` | Crops an image in `outputs/` and saves a new copy to the gallery |
-| `POST /api/gallery/{action}` | `settings` (restore), `delete` (trash), `link` (relink refs), `last-frame`, `frame` (timestamped frame extraction) |
-| `GET /api/postprocess/catalog` / `POST /api/postprocess` | Lists and submits spatial/temporal upscalers & refiners |
-| `GET /api/file` | Safely serves media/download files within `outputs/` |
+| `GET /api/gallery` / `GET /api/reference-uploads` | Lists outputs with metadata (gallery limit defaults to 60, maximum 200) or uploaded reference images |
+| `POST /api/gallery/crop` | Crops an image in `outputs/` and saves a new PNG. Optional `output_width` and `output_height` resize after cropping (100 MP maximum). Specify one to preserve aspect ratio |
+| `POST /api/gallery/{action}` | `settings` (restore), `delete` (trash, returning `trash_id`), `link` (relink refs), `last-frame`, `frame` (timestamped frame extraction) |
+| `POST /api/gallery/restore-trash` | Restores a deleted media item and its `.json` / `.studio-sources` sidecars from `outputs/.studio-trash/<trash_id>` |
+| `GET /api/postprocess/catalog` / `POST /api/postprocess` | Lists processors and submits a selected process with its parameters and any supported reference images |
+| `GET /api/file` | Serves media from the output folder. Use `download=true` to save the file |
 | `WS /api/events` | Streams real-time `job`, `preview`, `gallery`, and `deleted` events |
 
 ---
 
 ## Running Tests
 
+Run these commands from the WanGP application root on Windows with the development plugin in `plugins/studio/`. The browser suite uses Playwright and Chrome or Playwright Chromium. It starts an isolated local server with a simulated model session. It checks the interface and submitted settings without running GPU inference.
+
 ```powershell
+env\Scripts\python.exe -m py_compile plugins\studio\service.py plugins\studio\api.py plugins\studio\upscale.py plugins\studio\outpaint.py plugins\studio\tests\test_studio.py
+node --check plugins\studio\web\js\app.js
 env\Scripts\python.exe -m unittest plugins.studio.tests.test_studio
-```
-
-The optional browser suite uses Playwright with Chrome or an installed Playwright Chromium browser. It runs on loopback and does not require a GPU.
-
-```powershell
-env\Scripts\python.exe -m unittest plugins.studio.tests.test_studio_ui
+env\Scripts\python.exe -u -m unittest plugins.studio.tests.test_studio_ui
 ```

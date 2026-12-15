@@ -4,6 +4,128 @@ Version history for the **WanGP_QOL** Studio & Showrunner enhancements, tracked 
 
 ---
 
+## v0.30.0 (2026-12-15)
+
+- Added **Prompt History** (`History ▾` in the composer storing the last 20 submitted prompts in `localStorage`) and a **Copy prompt** button in the Lightbox.
+- Added a **?** **Shortcuts & Tips** modal dialog in the top bar (also opened with `?`).
+- Surfaced a top **Recommended for this task** group (top 3 compatible installed picks) in the Model Picker.
+- Added one-click error recovery actions on failed Queue job cards (`Switch to 720p`, `Enable tiled upscale`, and `Retry`).
+
+## v0.29.0 (2026-12-15) · `4049164`
+
+- Grouped secondary Tier 3 model parameters under a collapsible **Advanced settings** section in the Inspector (automatically expanding when any advanced setting has an active override).
+- Added a live override and LoRA count badge on the top-bar **Settings** button.
+- Persisted Inspector open/closed state in `localStorage` (defaulting to collapsed on first visit for a cleaner workspace) and updated `test_add_creative_lora_to_grouped_preset` to open Settings.
+
+## v0.28.0 (2026-12-15) · `bc5b30b`
+
+- Added a persistent floating **Compare** banner inside the preview stage showing comparison status, a `Slider` / `Side by side` toggle, and `Exit`.
+- Added a **Grid / Strip** toggle in the History header (persisted in `localStorage`) to expand History into a full multi-column gallery grid.
+- Added hover quick-action buttons (`☆/★` favorite and `⇔` compare) on History cards.
+
+## v0.27.0 (2026-12-15) · `b18eb46`
+
+- Grouped Video and Image tasks in the task selector under clear categories (`Create`, `AI Edit`, `Canvas & Upscale`, `Edit & Extend`, `Audio`).
+- Added section headers (`AI Editors`, `Canvas & Mask`, `3D`) inside the Preview and Lightbox `Edit ▾` popovers for faster scanning.
+- Added a visual divider separating `Delete` from view/compare controls on the preview action bar.
+
+## v0.26.0 (2026-12-15) · `be3cdf0`
+
+- Made gallery **Delete** instant (moving media and sidecars to `outputs/.studio-trash`) with a one-click **Undo** toast backed by `POST /api/gallery/restore-trash` (`StudioService.restore_trash`).
+- Replaced blocking native browser `confirm()` and `prompt()` popups (download confirmations, reference set naming/removal, personal preset deletion) with a non-blocking in-app Studio modal dialog.
+- Added backend unit and API regression tests for `delete_image` → `restore_trash` roundtrip, sidecar/source-link recovery, invalid trash ID rejection, and missing trash handling.
+
+## v0.25.0 (2026-12-15) · `23d13d3`
+
+- Compacted composer spacing and default prompt height so `Aspect`, `Size`, `Length`, `Quality`, `Batch`, and `Seed` stay visible above the fold.
+- Added a one-click `🎲` random seed button next to the Seed input.
+- Added a dashed upload/drop/paste prompt zone (`#attach-dropzone`) when a task has empty required media slots.
+
+## v0.24.0 (2026-12-15) · `db05d4d`
+
+- Added live progress percentage and progress fill to the top-bar `Queue` pill while jobs are running.
+- Added elapsed time on Queue job cards and made completed job cards clickable (`View result →`) to open their generated output directly in the Preview stage.
+
+## v0.23.0 (2026-12-15) · `3b8c946`
+
+- Added drop-anywhere file handling across both the composer and preview stage, with automatic task switching when dropping or pasting media onto a text-only or incompatible task.
+- Added interactive toast action buttons (with hover-pause) so auto-switched drops offer one-click shortcuts to alternative tasks (`Edit with refs`, `Inpaint`, `AI Upscale`, `Animate`, `Extend instead`, etc.).
+
+## v0.22.0 (2026-12-15) · `f208dc4`
+
+- Grouped image outpainting by native, masked and experimental AI editor methods. Added support for general reference editors and excluded specialist models.
+- Added one-click directional expansion, a larger canvas preview and size warnings. The output-size response includes source size, warnings and experimental placement.
+- Added padded reference generation, live preview blending, original image preservation, cancellation cleanup and recreation of editor outpaints.
+- Added backend coverage for routing, geometry, blending, cancellation and restoration, plus a Playwright gallery and direction check.
+
+## v0.21.1 (2026-12-15) · `95aed7c`
+
+- Added native WanGP JSON settings for blended PNGs and restored the AI Upscale workflow for both single-pass and tiled results, including source links, user prompt and detail controls.
+- Applied declared and verified image counts to model selection, reference input and generation. AI Upscale recommends fast reference editors and respects the remembered model.
+- Removed preset media from all tasks. Preserved other custom settings when enabling RGBA for Remove Background.
+- Kept small Layer Decomposition and Remove Background inputs at source scale while retaining Character Swap’s intentional 1 MP target.
+- Added backend regressions for restore, reference limits, preset isolation, RGBA and sizing. Added Playwright coverage for gallery upscale, remembered model and restore, ordered AI Edit references and Remove Background.
+
+## v0.21.0 (2026-12-15) · `3b4a112`
+
+**Image tool review and improvements**
+
+- Added source-aware framing and model recommendations for reference editing, control images and inpainting. Show adjustable control strength only in supported image modes. Added prompts for animation and 3D, original-image placement in outpainting, and capability checks for both action menus.
+- Added mask redo, keyboard shortcuts, adjustable overlay opacity, pixel-size feedback and empty selection validation. Switching pictures clears stale inputs.
+- Added actual Lanczos resizing to Crop & Resize, locked and independent pixel dimensions, reset, 4:5 and 3:2 framing, alpha preservation and Crop & AI Edit.
+- Added processor search, installed filtering, explicit download actions, 2× image defaults where available, estimated size and automatic comparison. Corrected built-in Lanczos status and unrelated checkpoint matches.
+- Report actual image dimensions in the gallery API and lightbox. Disable unavailable history actions, refresh reused prompts and extend comparison to inpainting, references and image control.
+- Added regression tests for frame selection, crop resizing, alpha, gallery dimensions and checkpoint indicators.
+
+## v0.20.0 (2026-12-15) · `d2436a1`
+
+**Image editing and Viggle shortcuts**
+
+- Added one-click AI Edit and new preview and lightbox Edit actions for Viggle Character Swap, Quick Edit with Viggle Turbo, Style Transfer, Layer Decomposition and Remove Background.
+- Added role-based references, ordered character sheets, layout warnings, reusable sheet sets, an editable swap prompt builder and direct accelerator profile choices. The composer shows installation status, source framing, recommended area and applicable controls.
+- Added native per-task input mapping, model filtering and validation, automatic source comparison and task restoration using local source links. Updated catalog, size preview and generation fields.
+- Added regression tests for Viggle ordering, defaults and restore, editor routing, reference limits, style prompts, layer decomposition and RGBA cutouts.
+
+## v0.19.1 (2026-12-15) · `c74ecb4`
+
+**Model-specific AI Upscale recommendations**
+
+- Use WanGP model recommendations for the picker and output preview. Respect high pixel budgets and explicit axis bounds without imposing the generic 16 MP, 8192 px or 4× thresholds on single-pass generation. Label fallback budgets and distinguish tile size from canvas RAM warnings.
+- Added regression coverage for 4480×4480 at 5×, wide outputs beyond 8192 px, per-axis bounds, catalog consistency and tile checks.
+
+## v0.19.0 (2026-12-15)
+
+**AI Upscale size warnings**
+
+- Keep Generate available above model and Studio recommendations, including custom scales beyond 4×, large canvases and tile counts above 64. Preview responses include warnings. Preserve the requested block-aligned size and report any model resizing on completion.
+- Updated regression coverage for advisory limits, custom scale validation and unchanged submitted dimensions.
+
+## v0.18.0 (2026-12-15) · `8679980`
+
+**Live AI Upscale tile previews**
+
+- Show the source while waiting, outline the active region, and place model previews and completed pieces in the full image. Report tile number and overall progress through existing job and preview events.
+- Extended the tile regression test to check live frames, completed regions, progress and cancellation.
+
+## v0.17.0 (2026-12-15) · `5c78a7a`
+
+**Dedicated AI Upscale task**
+
+- Replaced the fixed-size shortcut with a combined model picker, installed and download indicators, editing methods, single-pass fit badges, custom scaling and a persistent size preview. Excluded mask-only, layer decomposition and matting workflows.
+- Added Faithful, Balanced and Creative detail instructions, optional framing, style and facial identity guidance, and a strength slider for denoising modes. Studio sends the selected-size reference flag for reference editors.
+- Added model-aware size validation, generated dimension checks and optional cancellable native tile generation with overlap blending. Completed upscales open in slider comparison when following generation.
+- Extended catalog, output-size and generation payloads. Added tests for routing, unsupported modes, dimensions, API preview, blending, cleanup and cancellation. Verified Fibo 2.0 Edit Turbo at 2× single pass and 4× tiled on a synthetic illustration.
+
+## v0.16.0 (2026-12-15) · `37af2fa`
+
+**AI Upscale (re-render), and reference editors are no longer offered as img2img**
+
+- New image Tools action **AI Upscale (re-render)**: sets the picture up in the composer (like the outpaint flow) with a "recreate this exact image at higher resolution" prompt and an exact target size in the source's own aspect at a 1080p-class short side, never smaller than the source. The model repaints, so detail can improve beyond a true upscaler, but small details may drift.
+- Fix: models whose Control Image selector is hidden and defaults to off (Fibo 2.0 Edit Turbo, Krea 2 Edit) were classified as image-to-image models, but they reject a plain control image ("requires Reference Images or a Control Image with a mask"). They no longer appear under Image to image; a hidden selector that forces the guide on (Qwen Image Layered) still counts.
+- AI Upscale therefore routes by the current model: control image at 0.65 strength on img2img models, or the picture as a reference edited at the selected size (`I` mode) on reference editors like Fibo Edit/Ming. Stale draft inputs are cleared so an old mask/guide cannot hijack the setup.
+
+---
+
 ## v0.15.0 (2026-12-15)
 
 **Upscaler picker: grouped cards with output quality and download badges**

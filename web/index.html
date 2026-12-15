@@ -29,8 +29,9 @@
           <span class="pulse-dot" aria-hidden="true"></span>
           <span id="queue-pill-label">Queue (0)</span>
         </button>
-        <button type="button" id="inspector-toggle" class="icon-btn" aria-expanded="true" title="Toggle Inspector">Settings</button>
+        <button type="button" id="inspector-toggle" class="icon-btn" aria-expanded="true" title="Toggle Inspector">Settings <span id="inspector-badge" class="nav-badge hidden"></span></button>
         <button type="button" id="theme-toggle" class="icon-btn" title="Toggle light/dark theme">Theme</button>
+        <button type="button" id="shortcuts-btn" class="icon-btn" title="Keyboard shortcuts and tips" aria-label="Keyboard shortcuts and tips">?</button>
       </div>
     </header>
 
@@ -54,6 +55,7 @@
           <input type="file" id="attach-file-input" class="sr-only">
         </div>
         <div class="attachment-chips" id="attachment-chips"></div>
+        <button type="button" class="attach-dropzone hidden" id="attach-dropzone">Drop or paste media here, or click to upload</button>
         <div class="hidden" id="recover-references">
           <button type="button" class="small-btn" id="browse-uploads">Previous uploads</button>
           <button type="button" class="small-btn" id="save-references">Remember references</button>
@@ -64,6 +66,20 @@
         </div>
       </div>
 
+      <div id="editor-panel" class="task-subpanel hidden">
+        <strong id="editor-title"></strong>
+        <div id="editor-help" class="muted"></div>
+        <div id="editor-inputs"></div>
+        <button type="button" id="build-edit" class="small-btn">Build prompt</button>
+        <div id="editor-model"></div>
+        <label class="chip-control" id="editor-size-row">Canvas
+          <select id="editor-size"><option value="source">Source size if it fits</option><option value="model">Model budget</option></select>
+        </label>
+        <label class="range-chip" id="editor-strength-row">Strength
+          <input type="range" id="editor-strength" min="0.05" max="1" step="0.01" value="0.65">
+        </label>
+        <div id="editor-fast"></div>
+      </div>
       <div class="prompt-row">
         <div class="prompt-inputs">
           <label for="prompt-input">Prompt</label>
@@ -75,7 +91,10 @@
           <button type="button" id="neg-toggle-btn" class="small-btn" title="Toggle negative prompt">Negative prompt</button>
           <button type="button" id="enhance-btn" class="small-btn" disabled>✦ Enhance prompt</button>
           <button type="button" id="undo-enhance" class="small-btn hidden">Undo</button>
-
+          <div class="action-menu" id="prompt-history-menu">
+            <button type="button" id="prompt-history-btn" class="small-btn menu-trigger" aria-expanded="false" aria-haspopup="menu" title="Recent prompts">History ▾</button>
+            <div class="menu-popover prompt-history-popover hidden" id="prompt-history-list" role="menu"></div>
+          </div>
         </div>
       </div>
 
@@ -147,13 +166,55 @@
               <option value="4">4×</option>
             </select>
           </label>
-          <label class="chip-control seed-control">
-            <span>Seed</span>
+          <div class="chip-control seed-control">
+            <label for="seed-input">Seed</label>
             <input type="number" id="seed-input" value="-1" min="-1" step="1">
-          </label>
+            <button type="button" id="seed-random-btn" class="seed-rand-btn" title="Set random seed (-1)" aria-label="Set random seed">🎲</button>
+          </div>
           <span class="readout muted" id="computed-readout"></span>
         </div>
 
+        <div id="image-workflow" class="task-subpanel hidden">
+          <strong id="image-workflow-title"></strong>
+          <span id="image-workflow-help" class="muted"></span>
+          <label id="image-frame-row" class="chip-control">Framing
+            <select id="image-framing">
+              <option value="source">Match original</option>
+              <option value="model">Original aspect · model budget</option>
+              <option value="manual">Custom aspect and size</option>
+            </select>
+          </label>
+        </div>
+        <div id="upscale-controls" class="task-subpanel hidden">
+          <div class="upscale-row">
+            <label class="chip-control">Scale
+              <select id="upscale-scale">
+                <option value="1.5">1.5×</option><option value="2" selected>2×</option>
+                <option value="3">3×</option><option value="4">4×</option><option value="custom">Custom</option>
+              </select>
+            </label>
+            <label class="chip-control hidden" id="upscale-custom-label">×
+              <input type="number" id="upscale-custom" min="1.01" value="1.75" step="0.01">
+            </label>
+            <label class="chip-control">Detail
+              <select id="upscale-detail">
+                <option value="faithful">Faithful</option><option value="balanced" selected>Balanced</option>
+                <option value="creative">Creative</option>
+              </select>
+            </label>
+          </div>
+          <label id="upscale-strength-row" class="range-chip">
+            <span>Strength <strong id="upscale-value">0.30</strong></span>
+            <input id="upscale-strength" type="range" min="0.05" max="1" step="0.01" value="0.30">
+          </label>
+          <div class="upscale-row">Preserve
+            <label><input type="checkbox" id="upscale-composition" checked> Framing</label>
+            <label><input type="checkbox" id="upscale-style" checked> Style</label>
+            <label><input type="checkbox" id="upscale-identity" checked> Face</label>
+          </div>
+          <label><input type="checkbox" id="upscale-tiled"> Render overlapping tiles · experimental</label>
+          <span id="upscale-hint" class="muted"></span>
+        </div>
         <div id="extend-controls" class="task-subpanel hidden">
           <label class="chip-control">
             <span>Overlap frames</span>
@@ -182,6 +243,12 @@
           </div>
           <div class="outpaint-body">
             <div class="outpaint-inputs">
+              <div id="outpaint-directions" class="outpaint-presets hidden" role="group" aria-label="Extend one side by 50 percent">
+                <button type="button" class="small-btn" data-outpaint-preset="0 0 50 0">← Left</button>
+                <button type="button" class="small-btn" data-outpaint-preset="50 0 0 0">↑ Top</button>
+                <button type="button" class="small-btn" data-outpaint-preset="0 50 0 0">↓ Bottom</button>
+                <button type="button" class="small-btn" data-outpaint-preset="0 0 0 50">Right →</button>
+              </div>
               <div id="outpaint-ratio-fields" class="outpaint-grid">
                 <label class="chip-control">
                   <span>Target ratio</span>
@@ -195,7 +262,7 @@
                 </label>
                 <label class="chip-control">
                   <span>Placement</span>
-                  <select id="outpaint-anchor" aria-label="Original video placement">
+                  <select id="outpaint-anchor" aria-label="Original placement">
                     <option value="0 0 50 50">Center</option>
                     <option value="0 0 0 100">Left</option>
                     <option value="0 0 100 0">Right</option>
@@ -226,6 +293,7 @@
         </div>
       </div>
       <div class="submit-area">
+        <strong id="upscale-size" class="hidden" aria-live="polite"></strong>
         <div id="attention" role="status"></div>
         <button type="button" id="generate-btn" class="primary-btn" disabled>Generate</button>
       </div>
@@ -243,6 +311,11 @@
           <img id="live-preview" class="hidden" alt="Media being generated">
           <video id="live-preview-video" class="hidden" autoplay loop muted playsinline aria-label="Video being generated"></video>
           <button type="button" id="live-mini" class="hidden" title="Return to live generation"><img alt="Live preview"><span></span></button>
+          <div id="compare-banner" class="compare-banner hidden" role="status">
+            <span id="compare-banner-text">Comparing · Pick another result below</span>
+            <button type="button" id="compare-mode-btn" class="small-btn hidden">Slider</button>
+            <button type="button" id="compare-exit-btn" class="small-btn">Exit</button>
+          </div>
           <div class="zoom-tools hidden" id="zoom-tools">
             <button type="button" id="zoom-out" aria-label="Zoom out">−</button>
             <button type="button" id="actual" title="Actual pixels">100%</button>
@@ -253,14 +326,24 @@
           <input id="divider" type="range" min="0" max="100" value="50" class="hidden" aria-label="Comparison divider">
         </div>
         <div class="image-actions">
+          <button type="button" id="edit-again" class="small-btn image-only hidden" data-mode-required="image" data-cap-required="ai_edit">AI Edit</button>
           <button type="button" id="animate" class="small-btn image-only hidden">Animate</button>
           <div class="action-menu image-only hidden" id="image-edit-menu">
             <button type="button" class="small-btn menu-trigger" aria-expanded="false" aria-haspopup="menu">Edit ▾</button>
             <div class="menu-popover hidden" role="menu">
+              <div class="menu-group-label" role="presentation">AI Editors</div>
+              <button type="button" role="menuitem" data-image-action="AI Edit" data-mode-required="image" data-cap-required="ai_edit">AI Edit</button>
+              <button type="button" role="menuitem" data-image-action="Character Swap" data-mode-required="image" data-cap-required="character_swap">Character Swap · Viggle</button>
+              <button type="button" role="menuitem" data-image-action="viggle-turbo">Quick Edit · Viggle Turbo</button>
+              <button type="button" role="menuitem" data-image-action="Style Transfer" data-mode-required="image" data-cap-required="style_transfer">Style Transfer</button>
+              <button type="button" role="menuitem" data-image-action="Layer Decomposition" data-mode-required="image" data-cap-required="layers">Layer Decomposition</button>
+              <button type="button" role="menuitem" data-image-action="Remove Background" data-mode-required="image" data-cap-required="matting">Remove Background</button>
               <button type="button" role="menuitem" data-image-action="edit-refs">Edit with references</button>
+              <div class="menu-group-label" role="presentation">Canvas &amp; Mask</div>
               <button type="button" role="menuitem" data-image-action="inpaint">Inpaint (paint mask)</button>
               <button type="button" role="menuitem" data-image-action="outpaint">Outpaint canvas</button>
               <button type="button" role="menuitem" data-image-action="img2img">Image to image / Control</button>
+              <div class="menu-group-label" role="presentation">3D</div>
               <button type="button" role="menuitem" data-image-action="to-3d">Turn into 3D</button>
             </div>
           </div>
@@ -268,7 +351,8 @@
             <button type="button" class="small-btn menu-trigger" aria-expanded="false" aria-haspopup="menu">Tools ▾</button>
             <div class="menu-popover hidden" role="menu">
               <button type="button" role="menuitem" data-image-action="variation">Variations</button>
-              <button type="button" role="menuitem" data-image-action="upscale">Upscale / Face Refine</button>
+              <button type="button" role="menuitem" data-image-action="upscale">Upscale &amp; Post-Process</button>
+              <button type="button" role="menuitem" data-image-action="ai-upscale">AI Upscale</button>
               <button type="button" role="menuitem" data-image-action="crop">Crop &amp; Resize</button>
             </div>
           </div>
@@ -291,9 +375,11 @@
           <button type="button" class="small-btn restore-image hidden" title="Load the prompt, model and settings that made this">Recreate this</button>
           <button type="button" class="small-btn" id="compare">Compare</button>
           <button type="button" class="small-btn" id="inspect" disabled>Full size</button>
+          <span class="action-sep" aria-hidden="true"></span>
           <button type="button" class="small-btn delete-image hidden">Delete</button>
         </div>
         <div class="section-head history-head"><h3>History</h3>
+          <button type="button" id="gallery-layout-toggle" class="small-btn" aria-pressed="false" title="Toggle strip / expanded grid view">Grid</button>
           <button type="button" id="only-stars" class="small-btn" aria-label="Show favorites only" title="Show favorites only" aria-pressed="false">☆</button>
         <label class="search-wrap" aria-label="Search gallery">
           <input type="search" id="gallery-search" placeholder="Filter gallery…">
@@ -457,16 +543,26 @@
         <div id="lightbox-details" class="lightbox-details"></div>
         <div class="lightbox-actions">
           <button type="button" id="lb-remix-btn" class="primary-btn">Reuse prompt and seed</button>
+          <button type="button" id="lb-copy-prompt-btn" class="small-btn">Copy prompt</button>
           <button type="button" class="small-btn restore-image" title="Load the prompt, model and settings that made this">Recreate this</button>
           <button type="button" class="small-btn delete-image">Delete</button>
           <button type="button" id="lb-animate-btn" class="small-btn image-only hidden">Animate</button>
           <div class="action-menu image-only hidden" id="lb-image-edit-menu">
             <button type="button" class="small-btn menu-trigger" aria-expanded="false" aria-haspopup="menu">Edit ▾</button>
             <div class="menu-popover hidden" role="menu">
+              <div class="menu-group-label" role="presentation">AI Editors</div>
+              <button type="button" role="menuitem" data-image-action="AI Edit" data-mode-required="image" data-cap-required="ai_edit">AI Edit</button>
+              <button type="button" role="menuitem" data-image-action="Character Swap" data-mode-required="image" data-cap-required="character_swap">Character Swap · Viggle</button>
+              <button type="button" role="menuitem" data-image-action="viggle-turbo">Quick Edit · Viggle Turbo</button>
+              <button type="button" role="menuitem" data-image-action="Style Transfer" data-mode-required="image" data-cap-required="style_transfer">Style Transfer</button>
+              <button type="button" role="menuitem" data-image-action="Layer Decomposition" data-mode-required="image" data-cap-required="layers">Layer Decomposition</button>
+              <button type="button" role="menuitem" data-image-action="Remove Background" data-mode-required="image" data-cap-required="matting">Remove Background</button>
               <button type="button" role="menuitem" data-image-action="edit-refs">Edit with references</button>
+              <div class="menu-group-label" role="presentation">Canvas &amp; Mask</div>
               <button type="button" role="menuitem" data-image-action="inpaint">Inpaint (paint mask)</button>
               <button type="button" role="menuitem" data-image-action="outpaint">Outpaint canvas</button>
               <button type="button" role="menuitem" data-image-action="img2img">Image to image / Control</button>
+              <div class="menu-group-label" role="presentation">3D</div>
               <button type="button" role="menuitem" data-image-action="to-3d">Turn into 3D</button>
             </div>
           </div>
@@ -474,7 +570,8 @@
             <button type="button" class="small-btn menu-trigger" aria-expanded="false" aria-haspopup="menu">Tools ▾</button>
             <div class="menu-popover hidden" role="menu">
               <button type="button" role="menuitem" data-image-action="variation">Variations</button>
-              <button type="button" role="menuitem" data-image-action="upscale">Upscale / Face Refine</button>
+              <button type="button" role="menuitem" data-image-action="upscale">Upscale &amp; Post-Process</button>
+              <button type="button" role="menuitem" data-image-action="ai-upscale">AI Upscale</button>
               <button type="button" role="menuitem" data-image-action="crop">Crop &amp; Resize</button>
             </div>
           </div>
@@ -511,12 +608,14 @@
         <button type="button" id="mask-brush-btn" class="small-btn active" aria-pressed="true">Brush</button>
         <button type="button" id="mask-eraser-btn" class="small-btn" aria-pressed="false">Eraser</button>
         <label class="chip-control">
-          <span>Size</span>
+          <span id="brush-size-label">44 px</span>
           <input type="range" id="mask-size" min="8" max="140" value="44">
         </label>
       </div>
       <div class="mask-tools-group">
         <button type="button" id="mask-undo-btn" class="small-btn">Undo</button>
+        <button type="button" id="mask-redo-btn" class="small-btn">Redo</button>
+        <label class="chip-control">Overlay <input id="mask-opacity" type="range" min="10" max="100" value="72"></label>
         <button type="button" id="mask-invert-btn" class="small-btn">Invert</button>
         <button type="button" id="mask-clear-btn" class="small-btn">Clear</button>
       </div>
@@ -528,7 +627,7 @@
       </div>
     </div>
     <div class="dialog-head profile-footer">
-      <span class="muted">Paint over areas to regenerate. The red overlay becomes white in the saved mask.</span>
+      <span class="muted">Paint the area to replace. Ctrl+Z undoes a stroke. Ctrl+Y redoes it.</span>
       <div class="mask-tools-group">
         <button type="button" class="small-btn" data-close-dialog="mask-painter">Cancel</button>
         <button type="button" id="mask-apply-btn" class="primary-btn">Apply Mask</button>
@@ -546,11 +645,16 @@
       <button type="button" class="icon-btn" data-close-dialog="upscale-dialog" aria-label="Close upscale dialog">Close</button>
     </div>
     <form id="upscale-form" class="upscale-body">
+      <div class="upscale-row">
+        <input type="search" id="processor-search" aria-label="Filter processors" placeholder="Search processors">
+        <label><input id="processor-installed" type="checkbox"> Installed only</label>
+      </div>
       <div class="field-stack">
-        <span class="field-label">Processor</span>
+        <span class="field-label" id="processor-count">Processor</span>
         <select id="upscale-process" class="hidden" aria-hidden="true" tabindex="-1"></select>
         <div id="upscale-cards" class="upscale-cards" role="listbox" aria-label="Choose upscaler"></div>
       </div>
+      <strong id="processor-output" aria-live="polite"></strong>
       <p class="muted" id="upscale-desc"></p>
       <div id="upscale-params" class="tier3-fields"></div>
       <div class="section-head">
@@ -576,6 +680,8 @@
         <button type="button" class="small-btn" data-crop-aspect="9:16" aria-pressed="false">9:16</button>
         <button type="button" class="small-btn" data-crop-aspect="1:1" aria-pressed="false">1:1</button>
         <button type="button" class="small-btn" data-crop-aspect="4:3" aria-pressed="false">4:3</button>
+        <button type="button" class="small-btn" data-crop-aspect="4:5" aria-pressed="false">4:5</button>
+        <button type="button" class="small-btn" data-crop-aspect="3:2" aria-pressed="false">3:2</button>
         <button type="button" class="small-btn" data-crop-aspect="2.39:1" aria-pressed="false">2.39:1</button>
       </div>
       <span class="muted" id="crop-size-readout"></span>
@@ -584,12 +690,49 @@
       <canvas id="crop-canvas"></canvas>
     </div>
     <div class="dialog-head profile-footer">
-      <span class="muted">Drag to move or drag corners to resize crop box.</span>
+      <div class="crop-output">
+        <label>Width <input id="crop-width" type="number" min="1" step="1"></label>
+        <label>Height <input id="crop-height" type="number" min="1" step="1"></label>
+        <label><input id="crop-lock" type="checkbox" checked> Keep ratio</label>
+        <button type="button" id="crop-reset" class="small-btn">Reset</button>
+        <span class="muted" id="crop-note" role="status"></span>
+      </div>
       <div class="mask-tools-group">
         <button type="button" class="small-btn" data-close-dialog="crop-dialog">Cancel</button>
+        <button type="button" id="crop-edit-btn" class="small-btn" data-mode-required="image" data-cap-required="ai_edit">Crop &amp; AI Edit</button>
         <button type="button" id="crop-save-btn" class="small-btn">Save copy</button>
-        <button type="button" id="crop-animate-btn" class="primary-btn">Crop &amp; Animate</button>
+        <button type="button" id="crop-animate-btn" data-mode-required="video" data-cap-required="start_frame" class="primary-btn">Crop &amp; Animate</button>
       </div>
+    </div>
+  </dialog>
+
+  <dialog id="studio-prompt-dialog" class="studio-dialog studio-modal-sm" aria-labelledby="studio-dialog-title">
+    <form id="studio-dialog-form" method="dialog" class="studio-dialog-body">
+      <h2 id="studio-dialog-title">Confirm</h2>
+      <p id="studio-dialog-message" class="muted"></p>
+      <input type="text" id="studio-dialog-input" class="hidden" autocomplete="off">
+      <div class="section-head">
+        <button type="button" id="studio-dialog-cancel" class="small-btn">Cancel</button>
+        <button type="submit" id="studio-dialog-ok" class="primary-btn">Continue</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="shortcuts-dialog" class="studio-dialog studio-modal-sm" closedby="any" aria-labelledby="shortcuts-title">
+    <div class="dialog-head">
+      <h1 id="shortcuts-title">Shortcuts &amp; Tips</h1>
+      <button type="button" class="icon-btn" data-close-dialog="shortcuts-dialog" aria-label="Close shortcuts">Close</button>
+    </div>
+    <div class="studio-dialog-body shortcuts-body">
+      <dl class="shortcuts-list">
+        <dt><kbd>Ctrl</kbd>+<kbd>Enter</kbd></dt><dd>Generate from the composer</dd>
+        <dt><kbd>Space</kbd></dt><dd>Toggle Focus preview</dd>
+        <dt><kbd>←</kbd> / <kbd>→</kbd></dt><dd>Browse previous or next History item</dd>
+        <dt><kbd>Enter</kbd></dt><dd>Open Full size lightbox on a History card</dd>
+        <dt><kbd>Esc</kbd></dt><dd>Exit Focus mode or close open menus</dd>
+        <dt><kbd>Ctrl</kbd>+<kbd>Z</kbd> / <kbd>Y</kbd></dt><dd>Undo / Redo inside Mask Painter</dd>
+      </dl>
+      <p class="muted"><strong>Tips:</strong> Drop or paste images/videos anywhere to auto-switch tasks, drag History cards directly onto attachment slots, and double-click panel divider grips to reset widths.</p>
     </div>
   </dialog>
 

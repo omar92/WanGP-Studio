@@ -1,6 +1,7 @@
 const STORAGE_OVERRIDES = 'studio.overridesByModel.v1';
 const STORAGE_MODELS = 'studio.lastModelByMode.v1';
 const STORAGE_THEME = 'studio.theme.v1';
+const STORAGE_PROMPT_HISTORY = 'studio.promptHistory.v1';
 
 const STANDARD_RES = {
   '16:9': { '480p': '832x480', '720p': '1280x720', '1080p': '1920x1088' },
@@ -22,13 +23,18 @@ const CAP_REQUIREMENTS = [
   ['audio_guide', 'audio_drive', 'Audio Drive'],
 ];
 
+const editTasks = {'AI Edit':'ai_edit','Character Swap':'character_swap','Style Transfer':'style_transfer',
+  'Layer Decomposition':'layers','Remove Background':'matting'};
+function editKind() { return editTasks[task?.[0]]; }
 function slotCapKey(slot, targetTask = task) {
+  if (slot === 'image_refs' && editTasks[targetTask?.[0]]) return editTasks[targetTask[0]];
   if (slot === 'video_guide') {
     if (targetTask?.[0] === 'Remake a video') return 'remake';
     if (targetTask?.[0] === 'Outpaint a video') return 'video_outpaint';
     return 'video_edit';
   }
   if (slot === 'image_guide') {
+    if (targetTask?.[0] === 'AI Upscale') return 'ai_upscale';
     if (targetTask?.[0] === 'Outpaint image') return 'image_outpaint';
     if (targetTask?.[0] === 'Image to image') return 'image_edit';
     return 'inpaint';
@@ -42,6 +48,7 @@ const state = {
   schemas: new Map(),
   lastModelByMode: loadJson(STORAGE_MODELS, {}),
   activeModel: null,
+  referenceMode: '',
   attachments: { image_start: null, image_end: null, image_refs: [], video_source: null, audio_guide: null },
   loras: [],
   presetId: '',
@@ -94,13 +101,84 @@ async function api(path, opts = {}) {
   return data;
 }
 
-function toast(message, kind = 'info') {
+function toast(message, kind = 'info', actions = []) {
   const el = document.createElement('div');
   el.className = `toast ${kind === 'error' ? 'error' : ''}`;
-  el.textContent = message;
+  const text = document.createElement('span');
+  text.textContent = message;
+  el.appendChild(text);
+  if (actions.length) {
+    const row = document.createElement('div');
+    row.className = 'toast-actions';
+    for (const action of actions) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'small-btn toast-btn';
+      btn.textContent = action.label;
+      btn.addEventListener('click', () => {
+        el.remove();
+        action.onClick?.();
+      });
+      row.appendChild(btn);
+    }
+    el.appendChild(row);
+  }
   $('toast-stack').appendChild(el);
-  setTimeout(() => el.remove(), 4200);
+  const ttl = actions.length ? 6800 : 4200;
+  let timer = setTimeout(() => el.remove(), ttl);
+  el.addEventListener('mouseenter', () => clearTimeout(timer));
+  el.addEventListener('mouseleave', () => {
+    clearTimeout(timer);
+    timer = setTimeout(() => el.remove(), 2400);
+  });
+  return el;
 }
+
+function openStudioModal({ title, message = '', input = false, placeholder = '', value = '', okLabel = 'Continue', cancelLabel = 'Cancel', danger = false }) {
+  const dlg = $('studio-prompt-dialog');
+  $('studio-dialog-title').textContent = title;
+  const msgEl = $('studio-dialog-message');
+  msgEl.textContent = message;
+  msgEl.classList.toggle('hidden', !message);
+  const inputEl = $('studio-dialog-input');
+  inputEl.classList.toggle('hidden', !input);
+  inputEl.required = input;
+  inputEl.placeholder = placeholder;
+  inputEl.value = value;
+  const okBtn = $('studio-dialog-ok');
+  okBtn.textContent = okLabel;
+  okBtn.classList.toggle('danger-btn', danger);
+  $('studio-dialog-cancel').textContent = cancelLabel;
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (result) => {
+      if (settled) return;
+      settled = true;
+      dlg.removeEventListener('cancel', onCancel);
+      dlg.removeEventListener('close', onClose);
+      $('studio-dialog-form').onsubmit = null;
+      $('studio-dialog-cancel').onclick = null;
+      if (dlg.open) dlg.close();
+      resolve(result);
+    };
+    const onCancel = (e) => { e.preventDefault(); finish(input ? null : false); };
+    const onClose = () => finish(input ? null : false);
+    $('studio-dialog-cancel').onclick = () => finish(input ? null : false);
+    $('studio-dialog-form').onsubmit = (e) => {
+      e.preventDefault();
+      finish(input ? inputEl.value : true);
+    };
+    dlg.addEventListener('cancel', onCancel);
+    dlg.addEventListener('close', onClose);
+    dlg.showModal();
+    if (input) { inputEl.focus(); inputEl.select(); }
+    else okBtn.focus();
+  });
+}
+const studioConfirm = (title, message = '', okLabel = 'Continue', danger = false) =>
+  openStudioModal({ title, message, okLabel, danger });
+const studioPrompt = (title, placeholder = '', value = '', okLabel = 'Save') =>
+  openStudioModal({ title, input: true, placeholder, value, okLabel });
 
 // Theme preference
 function applyTheme() {
@@ -155,7 +233,9 @@ const tasks = {
   ],
   image: [
     ['Text to image', [], []],
+    ...Object.keys(editTasks).map(name => [name, ['image_refs'], []]),
     ['Edit with references', ['image_refs'], []],
+    ['AI Upscale', ['image_guide'], []],
     ['Image to image', ['image_guide'], ['image_refs']],
     ['Inpaint', ['image_guide', 'image_mask'], []],
     ['Outpaint image', ['image_guide'], []],
@@ -164,7 +244,7 @@ const tasks = {
   speech: [['Text to speech', [], []], ['Voice reference', ['audio_guide'], []]],
   '3d': [['Image to 3D', ['image_refs'], []], ['Text to 3D', [], []]],
 };
-const draftFields = ['prompt-input', 'neg-prompt-input', 'aspect-select', 'res-tier-select',
+const draftFields = ['image-framing','editor-size','editor-strength','prompt-input', 'neg-prompt-input', 'aspect-select', 'res-tier-select',
   'duration-select', 'quality-select', 'seed-input', 'batch-select',
   'extend-keep-frames', 'video-edit-mode', 'video-edit-strength',
   'outpaint-ratio', 'outpaint-anchor', 'outpaint-top', 'outpaint-bottom', 'outpaint-left', 'outpaint-right'];
@@ -183,6 +263,9 @@ function saveDraft() {
   drafts[task[0]] = {
     attachments: state.attachments,
     restored: state.restored,
+    referenceMode: state.referenceMode,
+    builtPrompt: editKind() && $('prompt-input').dataset.built === $('prompt-input').value,
+    upscale: isUpscale() ? upscaleValues() : undefined,
     outpaintMode,
     values: Object.fromEntries(draftFields.map(id => [id, $(id).value || $(id).dataset.pending || ''])),
   };
@@ -195,30 +278,39 @@ function hasInput(slot) {
   return slot === 'image_refs' ? input.length > 0 && input.every(item => item.path) : !!input?.path;
 }
 
+function referenceLimit(model = getActiveModelRecord()) {
+  return model?.capabilities.single_reference ? 1 : model?.editor?.limit || 16;
+}
+
 function addReference(item, replace = null) {
   const refs = state.attachments.image_refs;
   const index = replace ? refs.indexOf(replace) : refs.findIndex(ref => ref.missing);
-  if (index >= 0) refs[index] = item;
+  if (index >= 0) refs[index] = {...item, role:refs[index].role, who:refs[index].who};
+  else if (refs.length >= referenceLimit()) toast('Reference limit reached. Switch models to add more images.', 'error');
   else refs.push(item);
 }
 
 function modelCompatibility(model) {
   const caps = model.capabilities;
   const missing = [];
+  if (editKind() && !caps[editKind()]) missing.push('Does not support ' + task[0]);
+  if (task[0] === 'Text to image' && caps.character_swap) missing.push('Use Character Swap');
   if (task[0] === 'Text to 3D' && caps.ref_images) missing.push('Image reconstruction model');
   if (caps.required_file) missing.push('Requires a specialized input file');
   if (caps.remake && !task[1].includes('video_guide')) missing.push('Requires original video');
   if (!task[1].length && caps.text === false) missing.push('Requires media');
   for (const [slot, , label] of CAP_REQUIREMENTS) {
     const key = slotCapKey(slot);
-    if ((task[1].includes(slot) || hasInput(slot)) && !caps[key]) missing.push('No ' + label);
+    if (!(editKind() && slot === 'image_refs') && (task[1].includes(slot) || hasInput(slot)) && !caps[key]) missing.push(key === 'ai_upscale' ? 'No plain control or selected-size reference mode' : 'No ' + label);
   }
+  if (model.editor?.limit && state.attachments.image_refs.length > model.editor.limit)
+    missing.push('Maximum ' + model.editor.limit + ' images including original');
   if (caps.single_reference && state.attachments.image_refs.length > 1) missing.push('One reference only');
   return { compatible: !missing.length, missing };
 }
 
 function isModelAvailable(model) {
-  return model.availability?.status === 'available';
+  return model?.availability?.status === 'available';
 }
 
 function isFastModel(model) {
@@ -232,15 +324,33 @@ function modelsForMode(mode = state.mode) {
   return state.models.filter(m => m.media_type === mode);
 }
 
+function outpaintMethod(caps) {
+  if (!caps.image_outpaint) return 'Unsupported';
+  if (caps.image_outpaint_native) return 'Native outpaint';
+  return caps.image_outpaint_editor ? 'AI editor · Experimental' : 'Masked outpaint';
+}
+
 function pickDefaultModel() {
   const candidates = modelsForMode().filter(m => modelCompatibility(m).compatible);
   const remembered = state.lastModelByMode[task[0]];
-  const score = m => 16 * (m.model_type === remembered) + 8 * isModelAvailable(m)
-    + 4 * isFastModel(m) + 2 * favorites.has(m.model_type) + Number(m.availability?.status === 'partial');
+  if (candidates.some(m => m.model_type === remembered)) return remembered;
+  const score = m => 8 * isModelAvailable(m)
+    + (task[0] === 'Outpaint image' && !m.capabilities.image_outpaint_editor ? 5 : 0)
+    + 3 * (isUpscale() && recommendedUpscaler(m)) + 4 * isFastModel(m) + 2 * favorites.has(m.model_type) + Number(m.availability?.status === 'partial');
   return candidates.sort((a, b) => score(b) - score(a))[0]?.model_type || null;
 }
 
+function syncBuiltPrompt() {
+  const input = $('prompt-input');
+  if (editKind() && input.dataset.built && input.value === input.dataset.built) {
+    input.value = state.attachments.image_refs.length > 1 ? buildEditPrompt() :
+      editKind() === 'character_swap' ? '' : editPromptBody();
+    input.dataset.built = input.value;
+  }
+}
+
 function inputsChanged() {
+  syncBuiltPrompt();
   saveDraft();
   rememberWork();
   const current = getActiveModelRecord();
@@ -286,6 +396,19 @@ async function selectModel(modelType, { save = true } = {}) {
   await loadSchema(modelType);
 }
 
+const TASK_GROUPS = {
+  video: [
+    ['Create', ['Text to video', 'Animate an image', 'First and last frame', 'Reference to video']],
+    ['Edit & Extend', ['Edit a video', 'Outpaint a video', 'Extend a video', 'Remake a video']],
+    ['Audio', ['Audio-driven video']],
+  ],
+  image: [
+    ['Create', ['Text to image']],
+    ['AI Edit', ['AI Edit', 'Character Swap', 'Style Transfer', 'Layer Decomposition', 'Remove Background', 'Edit with references']],
+    ['Canvas & Upscale', ['AI Upscale', 'Image to image', 'Inpaint', 'Outpaint image']],
+  ],
+};
+
 function setMode(mode, name, restoredDraft) {
   saveDraft();
   task = tasks[mode].find(t => t[0] === name) || tasks[mode][0];
@@ -294,12 +417,36 @@ function setMode(mode, name, restoredDraft) {
     return modelsForMode(mode).some(model => model.capabilities[capability]);
   }));
   if (options.length && !options.includes(task)) task = options[0];
-  $('task').replaceChildren(...(options.length ? options : [task]).map(([label]) => new Option(label, label)));
+  const visible = options.length ? options : [task];
+  const groups = TASK_GROUPS[mode];
+  if (groups) {
+    const used = new Set();
+    const nodes = [];
+    for (const [groupLabel, names] of groups) {
+      const matched = visible.filter(([label]) => names.includes(label));
+      if (!matched.length) continue;
+      const og = document.createElement('optgroup');
+      og.label = groupLabel;
+      for (const [label] of matched) {
+        used.add(label);
+        og.appendChild(new Option(label, label));
+      }
+      nodes.push(og);
+    }
+    for (const [label] of visible) {
+      if (!used.has(label)) nodes.push(new Option(label, label));
+    }
+    $('task').replaceChildren(...nodes);
+  } else {
+    $('task').replaceChildren(...visible.map(([label]) => new Option(label, label)));
+  }
   $('task').value = task[0];
   undoEnhancement = null;
   $('undo-enhance').classList.add('hidden');
   const draft = restoredDraft || drafts[task[0]];
   state.restored = draft?.restored;
+  if (isUpscale()) restoreUpscale(draft?.upscale);
+  state.referenceMode = draft?.referenceMode || '';
   outpaintMode = draft?.outpaintMode || 'ratio';
   const size = $('res-tier-select');
   size.querySelector('[data-exact]')?.remove();
@@ -319,6 +466,7 @@ function setMode(mode, name, restoredDraft) {
   }
   state.attachments = structuredClone(draft?.attachments || { image_refs: [] });
   for (const id of draftFields) $(id).value = draft?.values[id] ?? initial[id];
+  $('prompt-input').dataset.built = draft?.builtPrompt ? $('prompt-input').value : '';
   const editSel = $('video-edit-mode');
   if (draft?.values['video-edit-mode']) editSel.dataset.pending = draft.values['video-edit-mode'];
   else delete editSel.dataset.pending;
@@ -347,7 +495,7 @@ function setMode(mode, name, restoredDraft) {
 function renderActiveModelBar() {
   const m = getActiveModelRecord();
   const negative = m?.capabilities.negative !== false;
-  $('quality-select').disabled = Boolean(m?.capabilities.fixed_steps || state.presetId ||
+  $('quality-select').disabled = Boolean(['character_swap','matting'].includes(editKind()) || m?.capabilities.fixed_steps || state.presetId ||
     state.overridesByModel[tuningKey()]?.num_inference_steps != null);
   $('quality-select').title = $('quality-select').disabled ? 'Step count set by the model, preset or advanced controls' : '';
   $('neg-toggle-btn').disabled = !negative;
@@ -358,17 +506,19 @@ function renderActiveModelBar() {
   const lost = missingMask || state.attachments.image_refs.some(item => item.missing);
   renderProfileBar();
   const issue = state.loadingProfiles ? 'Reading presets…' : currentSchema() ? profileFailure(activeProfile()) || (missingLora(activeProfile()) ? 'Remove or replace missing LoRAs in Settings.' : '') : '';
-  const needsPrompt = task && !task[1].length && !$('prompt-input').value.trim() && !patch.prompts.prompt?.trim();
-  const message = issue || (missingMask ? 'Missing video mask · Replace or remove it.' : lost ? 'Missing reference · Select a replacement or remove the missing slot.' :
+  const needsPrompt = task && (!task[1].length || (editKind() === 'ai_edit' && !state.attachments.image_refs.slice(1).some(ref => ref.role))) && !$('prompt-input').value.trim() && !patch.prompts.prompt?.trim();
+  const editIssue = editKind() && hasInput('image_refs') && state.attachments.image_refs.length < 2
+    ? ({character_swap:'Add a character sheet.',style_transfer:'Add a style reference.'}[editKind()] || '') : '';
+  const message = issue || editIssue || (missingMask ? 'Missing video mask · Replace or remove it.' : lost ? 'Missing reference · Select a replacement or remove the missing slot.' :
     !m ? 'No matching model' : conflict || (missing.length
     ? 'Add ' + missing.map(row => row[2].toLowerCase()).join(' and ')
     : needsPrompt ? 'Write a prompt first' : ''));
   $('attention').textContent = uploading ? 'Uploading…' : message;
-  $('enhance-btn').disabled = enhancing || uploading > 0 || !!issue || lost || !state.schemas.has(state.activeModel);
-  $('generate-btn').disabled = Boolean(enhancing || submitting || uploading || message || !state.schemas.has(state.activeModel));
+  $('enhance-btn').disabled = !!editIssue || (editKind() && (!hasInput('image_refs') || !!conflict)) || enhancing || uploading > 0 || !!issue || lost || !state.schemas.has(state.activeModel);
+  $('generate-btn').disabled = Boolean(enhancing || submitting || uploading || message || (isUpscale() && !upscaleReady) || !state.schemas.has(state.activeModel));
   $('model-picker-btn').title = m?.description || 'Choose a model';
   $('active-model-name').textContent = m?.name || 'Choose model';
-  $('active-model-meta').textContent = m ? (isModelAvailable(m) ? 'Installed' : 'Download needed') : '';
+  $('active-model-meta').textContent = m ? (isModelAvailable(m) ? 'Installed' : m.availability?.status === 'partial' ? 'Partial download' : 'Download needed') : '';
 }
 
 function outputRequest() {
@@ -381,6 +531,23 @@ function outputRequest() {
     video_length: restoredFrames(),
     duration_s: parseFloat($('duration-select').value || '5'),
   };
+  if (sourceFraming()) {
+    payload.image_framing = $('image-framing').value;
+    payload.attachments = {image_refs:state.attachments.image_refs.map(r => r.path), image_guide:state.attachments.image_guide?.path};
+  }
+  if (editKind()) {
+    payload.attachments = {image_refs:state.attachments.image_refs.map(ref => ref.path)};
+    payload.edit_size = $('editor-size').value;
+    if (getActiveModelRecord()?.editor?.route?.includes('G')) payload.denoising_strength = +$('editor-strength').value;
+  }
+  if (isUpscale()) {
+    payload.attachments = { image_guide: state.attachments.image_guide?.path };
+    payload.upscale_scale = upscaleScale();
+    payload.upscale_tiled = $('upscale-tiled').checked;
+    payload.upscale_detail = $('upscale-detail').value;
+    payload.upscale_preserve = preserveKeys.filter(key => $('upscale-' + key).checked);
+    if (getActiveModelRecord()?.upscale_route?.includes('G')) payload.denoising_strength = +$('upscale-strength').value;
+  }
   if (taskName === 'Outpaint a video' || taskName === 'Outpaint image') {
     payload.video_outpaint_mode = outpaintMode;
     if (outpaintMode === 'ratio') {
@@ -399,22 +566,58 @@ const requestReadout = debounce(async (version, body, fps) => {
   try {
     const result = await api('api/output-size', {method:'POST', headers:{'Content-Type':'application/json'}, body});
     if (version !== readoutVersion) return;
-    const parts = [result.resolution];
+    if (isUpscale()) {
+      const tiles = result.count ? ' · ' + result.count + (result.count === 1 ? ' tile at ' : ' tiles at ') + result.tile.join('×') : '';
+      const warnings = result.warnings || [];
+      $('upscale-size').classList.toggle('warn', warnings.length > 0);
+      $('upscale-size').textContent = result.source + ' → ' + result.resolution + tiles +
+        (warnings.length ? ' · Warning: ' + warnings.join(' ') : '');
+      upscaleReady = true;
+      renderActiveModelBar();
+      return;
+    }
+    const parts = [result.source ? result.source + ' → ' + result.resolution + ' target' : result.resolution];
     if (result.adjusted_from) parts.push('Adjusted from ' + result.adjusted_from);
+    if (result.warnings?.length) parts.push(...result.warnings);
     if (result.video_length) parts.push(result.video_length + 'f @ ' + fps + 'fps');
     $('computed-readout').textContent = parts.join(' · ');
   } catch (err) {
-    if (version === readoutVersion) $('computed-readout').textContent = err.message;
+    if (version !== readoutVersion) return;
+    const el = $(isUpscale() ? 'upscale-size' : 'computed-readout');
+    el.textContent = err.message;
+    if (isUpscale()) el.classList.add('warn');
   }
 }, 80);
 
 function renderReadout() {
   const version = ++readoutVersion;
+  if (isUpscale()) {
+    upscaleReady = false;
+    $('generate-btn').disabled = true;
+    $('upscale-size').classList.remove('warn');
+    $('upscale-size').textContent = hasInput('image_guide') ? 'Checking size…' : 'Add a source image.';
+    if (!hasInput('image_guide')) return;
+    if (!(upscaleScale() > 1 && Number.isFinite(upscaleScale()))) {
+      $('upscale-size').textContent = 'Choose a scale above 1×.';
+      $('upscale-size').classList.add('warn');
+      return;
+    }
+    const path = state.attachments.image_guide.path;
+    if (!upscaleDimensions.has(path)) {
+      upscaleDimensions.set(path, null);
+      loadImageSize(path).then(dims => {
+        upscaleDimensions.set(path, dims);
+        if (isUpscale() && $('model-picker').open) renderModelPickerList();
+      });
+    }
+  }
   const model = getActiveModelRecord();
   $('computed-readout').textContent = '';
   if (!model || !['image','video'].includes(state.mode)) return;
+  if (editKind() && !hasInput('image_refs')) return;
+  if (sourceFraming() && !hasInput(task[1][0])) return;
   const request = outputRequest();
-  if (request.video_outpaint_mode === 'margins') {
+  if (request.video_outpaint_mode === 'margins' || task[0] === 'Outpaint image') {
     const key = state.mode + '_guide';
     request.attachments = { [key]: state.attachments[key]?.path };
   }
@@ -422,6 +625,7 @@ function renderReadout() {
 }
 
 function renderAttachmentChips() {
+  renderEditor();
   const container = $('attachment-chips');
   if (task?.[0] === 'Outpaint a video' || task?.[0] === 'Outpaint image') renderOutpaintPreview();
   container.innerHTML = '';
@@ -432,9 +636,17 @@ function renderAttachmentChips() {
     !task[2].includes('video_mask') || !caps.video_mask);
   $('recover-references').classList.toggle('hidden', ![...task[1], ...task[2]].includes('image_refs'));
   $('save-references').classList.toggle('hidden', !recovery);
-  $('save-set').disabled = !hasInput('image_refs') || uploading > 0;
+  $('save-set').disabled = !hasInput('image_refs') || uploading > 0 || (editKind() === 'character_swap' && state.attachments.image_refs.length < 2);
   $('save-references').disabled = !hasInput('image_refs') || !caps.ref_images || uploading > 0;
   $('paint-mask-btn').classList.toggle('hidden', !(task && task[1].includes('image_mask') && hasInput('image_guide')));
+  const missingReq = task ? task[1].filter(slot => slot === 'image_refs' ? !hasInput('image_refs') : !hasInput(slot)) : [];
+  const dropzone = $('attach-dropzone');
+  dropzone.classList.toggle('hidden', !missingReq.length);
+  if (missingReq.length) {
+    const firstLabel = CAP_REQUIREMENTS.find(r => r[0] === missingReq[0])?.[2] || 'media';
+    dropzone.textContent = `Drop or paste ${firstLabel.toLowerCase()} here, or click to upload`;
+    dropzone.dataset.slot = missingReq[0];
+  }
 
   const addChip = (label, slot, capKey, fileObj, onRemove) => {
     const chip = document.createElement('span');
@@ -454,7 +666,7 @@ function renderAttachmentChips() {
       chip.replaceChildren();
       const replace = document.createElement('button');
       replace.type = 'button';
-      replace.textContent = slot === 'image_refs' ? 'Missing reference ' + label.split(' ')[1] : 'Missing ' + label;
+      replace.textContent = slot === 'image_refs' && !editKind() ? 'Missing reference ' + label.split(' ')[1] : 'Missing ' + label;
       replace.title = 'Choose replacement';
       replace.onclick = () => {
         state.pendingReplacement = fileObj;
@@ -492,7 +704,13 @@ function renderAttachmentChips() {
     }
   }
   state.attachments.image_refs.forEach((fileObj, idx) => {
-    addChip(`Ref ${idx + 1}`, 'image_refs', 'ref_images', fileObj, () => {
+    const label = editKind() ? editLabel(idx) : `Ref ${idx + 1}`;
+    addChip(label, 'image_refs', slotCapKey('image_refs'), fileObj, () => {
+      if (editKind() && !idx && state.attachments.image_refs.length > 1) {
+        state.attachments.image_refs[0] = {missing:true, name:'Original'};
+        inputsChanged();
+        return;
+      }
       state.attachments.image_refs.splice(idx, 1);
       inputsChanged();
     });
@@ -527,6 +745,10 @@ function renderInspectorModel(schema) {
   renderActiveLoras();
 
   // Tier 3 model-specific fields with per-model memory
+  const CORE_FIELDS = new Set([
+    'num_inference_steps', 'guidance_scale', 'denoising_strength',
+    'flow_shift', 'seed', 'frames_per_second',
+  ]);
   const overrides = state.overridesByModel[tuningKey()] || {};
   const container = $('tier3-fields');
   container.innerHTML = '';
@@ -534,7 +756,11 @@ function renderInspectorModel(schema) {
   if (!fields.length) {
     container.innerHTML = '<p class="muted">No additional engine settings exposed for this model.</p>';
   }
-  for (const field of fields) {
+  const hasCore = fields.some(f => CORE_FIELDS.has(f.key));
+  const coreFields = hasCore ? fields.filter(f => CORE_FIELDS.has(f.key)) : fields.slice(0, 3);
+  const advFields = hasCore ? fields.filter(f => !CORE_FIELDS.has(f.key)) : fields.slice(3);
+
+  const renderField = (field, targetParent) => {
     const hasOverride = Object.prototype.hasOwnProperty.call(overrides, field.key);
     const base = Object.hasOwn(profile.values,field.key) ? profile.values[field.key] : field.default;
     const val = hasOverride ? overrides[field.key] : base;
@@ -619,9 +845,30 @@ function renderInspectorModel(schema) {
       desc.textContent = field.description;
       wrap.appendChild(desc);
     }
-    container.appendChild(wrap);
+    targetParent.appendChild(wrap);
+  };
+
+  for (const field of coreFields) renderField(field, container);
+  if (advFields.length) {
+    const details = document.createElement('details');
+    details.className = 'advanced-fields';
+    details.open = advFields.some(f => Object.hasOwn(overrides, f.key));
+    const summary = document.createElement('summary');
+    summary.textContent = `Advanced settings (${advFields.length})`;
+    details.appendChild(summary);
+    for (const field of advFields) renderField(field, details);
+    container.appendChild(details);
   }
   updateModifiedBadge(schema.model_type);
+}
+
+function updateSettingsNavBadge() {
+  const overridesCount = Object.keys(state.overridesByModel[tuningKey()] || {}).filter(k => !sliderOwns(k)).length;
+  const loraCount = state.loras.length + patch.edits.length;
+  const total = overridesCount + loraCount;
+  const navBadge = $('inspector-badge');
+  navBadge.textContent = total ? String(total) : '';
+  navBadge.classList.toggle('hidden', total === 0);
 }
 
 function updateModifiedBadge(modelType) {
@@ -629,6 +876,7 @@ function updateModifiedBadge(modelType) {
   const badge = $('modified-badge');
   badge.textContent = `${count} modified`;
   badge.classList.toggle('hidden', count === 0);
+  updateSettingsNavBadge();
 }
 
 function renderActiveLoras() {
@@ -669,6 +917,7 @@ function renderActiveLoras() {
     });
     list.appendChild(row);
   });
+  updateSettingsNavBadge();
 }
 
 // Model Picker Dialog
@@ -699,9 +948,26 @@ function renderModelPickerList() {
       return String(a.model.name).localeCompare(String(b.model.name));
     });
 
+  const useRecommended = !query && !showIncompat && !$('favorites').checked
+    && !editKind() && !isUpscale() && task[0] !== 'Outpaint image';
+  const recItems = useRecommended
+    ? items
+      .filter(i => i.compatible && i.available)
+      .sort((a, b) => {
+        const score = (i) => 4 * isFastModel(i.model) + 2 * favorites.has(i.model.model_type)
+          + (i.model.model_type === state.lastModelByMode[task[0]] ? 3 : 0);
+        return score(b) - score(a);
+      })
+      .slice(0, 3)
+    : [];
+  const recSet = new Set(recItems.map(i => i.model.model_type));
+
   const groupMap = new Map();
   for (const item of items) {
-    const family = item.model.family_label || item.model.family || 'Other';
+    if (recSet.has(item.model.model_type)) continue;
+    const family = editKind() ? editorGroup(item.model, item.compatible) : isUpscale() ? upscaleGroup(item.model, item.compatible)
+      : task[0] === 'Outpaint image' ? outpaintMethod(item.model.capabilities)
+      : item.model.family_label || item.model.family || 'Other';
     let group = groupMap.get(family);
     if (!group) {
       group = { family, items: [], installedCount: 0, hasActive: false, hasFavorite: false };
@@ -716,12 +982,25 @@ function renderModelPickerList() {
   const groups = [...groupMap.values()].sort((a, b) => {
     const ai = a.installedCount > 0, bi = b.installedCount > 0;
     if (ai !== bi) return ai ? -1 : 1;
+    if (isUpscale() && a.family.startsWith('Recommended') !== b.family.startsWith('Recommended'))
+      return a.family.startsWith('Recommended') ? -1 : 1;
     if (a.hasActive !== b.hasActive) return a.hasActive ? -1 : 1;
     if (a.hasFavorite !== b.hasFavorite) return a.hasFavorite ? -1 : 1;
     return a.family.localeCompare(b.family);
   });
+  if (recItems.length) {
+    groups.unshift({
+      family: 'Recommended for this task',
+      items: recItems,
+      installedCount: recItems.length,
+      hasActive: recItems.some(i => i.model.model_type === state.activeModel),
+      hasFavorite: recItems.some(i => favorites.has(i.model.model_type)),
+      isRecommended: true,
+    });
+  }
 
   $('model-picker-subtitle').textContent =
+    isUpscale() ? `${items.length} models · ${items.filter(i => i.available).length} installed · grouped by editing method` :
     `${items.length} ${state.mode} model(s) across ${groups.length} ${groups.length === 1 ? 'family' : 'families'}`;
 
   const list = $('model-list');
@@ -749,6 +1028,50 @@ function renderModelPickerList() {
       card.className = `model-card ${model.model_type === state.activeModel ? 'selected' : ''} ${compatible ? '' : 'incompatible'}`;
       const caps = model.capabilities || {};
       const badges = [];
+      if (!editKind() && !isUpscale() && state.mode === 'image') {
+        if (available) badges.push('<span class="badge ok">Installed</span>');
+        if (model.availability?.status === 'partial') badges.push('<span class="badge warn">Partially installed</span>');
+        const limits = model.upscale_limits;
+        if (limits) badges.push('<span class="badge">' + (limits.pixels / 1e6).toFixed(2) + (limits.fallback ? ' MP default' : ' MP recommended') + '</span>');
+        if (task[0] === 'Outpaint image' && compatible)
+          badges.push('<span class="badge">' + outpaintMethod(caps) + '</span>');
+        if (caps.single_reference && caps.ref_images) badges.push('<span class="badge">One reference</span>');
+      }
+      if (editKind()) {
+        card.disabled = !compatible;
+        if (available) badges.push('<span class="badge ok">Installed</span>');
+        if (model.availability?.status === 'partial') badges.push('<span class="badge warn">Partially installed</span>');
+        if (compatible) {
+          badges.push('<span class="badge">' + model.editor.limit + ' images max</span>');
+          badges.push('<span class="badge">' + (model.upscale_limits.pixels / 1e6).toFixed(2) + ' MP</span>');
+        }
+      }
+      if (isUpscale()) {
+        card.disabled = !compatible;
+        if (available) badges.push('<span class="badge ok">Installed</span>');
+        if (compatible) {
+          const limits = model.upscale_limits || {pixels:model.max_pixels, width:model.max_width, height:model.max_height};
+          const budget = [
+            limits.pixels && (limits.pixels / 1e6).toFixed(2) + (limits.fallback ? ' MP WanGP default' : ' MP recommended'),
+            limits.width && 'W ≤ ' + limits.width,
+            limits.height && 'H ≤ ' + limits.height,
+          ].filter(Boolean).join(' · ');
+          if (budget) badges.push('<span class="badge">' + escapeHtml(budget) + '</span>');
+          badges.push('<span class="badge">' + (model.upscale_route.includes('G') ? 'Denoising' : 'Prompt guidance') + '</span>');
+          const dims = upscaleDimensions.get(state.attachments.image_guide?.path);
+          if (dims) {
+            const block = model.vae_block_size;
+            const [w,h] = dims.map(n => Math.max(1, Math.round(n * upscaleScale() / block)) * block);
+            const outside = (limits.pixels && w*h > limits.pixels) ||
+              (limits.width && w > limits.width) || (limits.height && h > limits.height);
+            const fixed = limits.allowed && !limits.allowed.includes(w + 'x' + h);
+            const issue = fixed ? 'Outside fixed sizes' : w*h < limits.minimum ? 'Below recommended size' :
+              outside ? 'Tiles recommended' : '';
+            badges.push('<span class="badge ' + (issue ? 'warn' : 'ok') + '">' +
+              (issue || 'Fits single pass') + '</span>');
+          }
+        }
+      }
       if (caps.start_frame) badges.push('<span class="badge">Start</span>');
       if (caps.end_frame) badges.push('<span class="badge">End</span>');
       if (caps.ref_images) badges.push('<span class="badge">Refs</span>');
@@ -758,7 +1081,7 @@ function renderModelPickerList() {
       if (caps.video_outpaint || caps.image_outpaint) badges.push('<span class="badge">Outpaint</span>');
       if (caps.loras) badges.push('<span class="badge">LoRA</span>');
       if (model.accelerated && model.accelerated !== 'none') badges.push('<span class="badge ok">Fast</span>');
-      if (!available) badges.push('<span class="badge warn">Download needed</span>');
+      if (!available && !(state.mode === 'image' && !isUpscale() && model.availability?.status === 'partial')) badges.push('<span class="badge warn">Download needed</span>');
       if (!compatible) badges.push(`<span class="badge warn">${escapeHtml(missing.join(', '))}</span>`);
       card.innerHTML = `
         <div class="media-title">${escapeHtml(model.name || model.model_type)}</div>
@@ -836,10 +1159,11 @@ function renderLivePreview() {
   });
   for (const id of ['star-result', 'download-result']) $(id).classList.toggle('hidden', !!job || !previewItem);
   if (previewItem) {
+    updateImageActions(document.querySelector('.image-actions'), previewItem);
     $('download-result').href = 'api/file?download=true&path=' + encodeURIComponent(previewItem.path);
     $('star-result').textContent = starred.has(previewItem.path) ? '★' : '☆';
   }
-  $('preview-title').textContent = job ? `Generating · ${job.progress}%` : 'Preview';
+  $('preview-title').textContent = job ? `${job.phase === 'tiles' ? job.status_text : 'Generating'} · ${job.progress}%` : 'Preview';
   $('inspect').disabled = $('compare').disabled = !!job || !previewItem;
   updateView();
   if (!showVideo && liveVideo.hasAttribute('src')) {
@@ -966,6 +1290,44 @@ function renderGallery() {
     kindIcon.setAttribute('aria-label', kindIcon.title);
     kindIcon.innerHTML = KIND_ICONS[item.kind] || KIND_ICONS.image;
     thumb.appendChild(kindIcon);
+    const cardActions = document.createElement('div');
+    cardActions.className = 'card-quick-actions';
+    const starBtn = document.createElement('button');
+    starBtn.type = 'button';
+    const isStarred = starred.has(item.path);
+    starBtn.className = 'card-quick-btn' + (isStarred ? ' is-starred' : '');
+    starBtn.title = isStarred ? 'Remove favorite' : 'Favorite';
+    starBtn.setAttribute('aria-label', starBtn.title);
+    starBtn.textContent = isStarred ? '★' : '☆';
+    starBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      if (!starred.delete(item.path)) starred.add(item.path);
+      saveJson('studio.starred', [...starred]);
+      if (previewItem?.path === item.path) $('star-result').textContent = starred.has(item.path) ? '★' : '☆';
+      renderGallery();
+    });
+    const cmpBtn = document.createElement('button');
+    cmpBtn.type = 'button';
+    const isCompared = compareItem?.path === item.path;
+    cmpBtn.className = 'card-quick-btn' + (isCompared ? ' active' : '');
+    cmpBtn.title = isCompared ? 'Exit comparison' : 'Compare';
+    cmpBtn.setAttribute('aria-label', cmpBtn.title);
+    cmpBtn.textContent = '⇔';
+    cmpBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      if (compareItem?.path === item.path) {
+        compareItem = null;
+        preview(previewItem || item);
+      } else if (!previewItem || previewItem.path === item.path) {
+        compareItem = item;
+        preview(item);
+      } else {
+        compareItem = item;
+        preview(previewItem);
+      }
+    });
+    cardActions.append(starBtn, cmpBtn);
+    thumb.appendChild(cardActions);
     const foot = document.createElement('div');
     foot.className = 'media-card-foot';
     foot.innerHTML = `
@@ -973,7 +1335,15 @@ function renderGallery() {
       <span class="badge">${escapeHtml(item.settings?.model_type || item.kind)}</span>
     `;
     card.append(thumb, foot);
-    card.addEventListener('click', () => previewItem === item && !isLivePreviewVisible() ? openLightbox(item) : browse(item));
+    card.addEventListener('click', () => {
+      if ($('stage').classList.contains('gallery-expanded')) {
+        setGalleryExpanded(false);
+        browse(item);
+        return;
+      }
+      if (previewItem === item && !isLivePreviewVisible()) openLightbox(item);
+      else browse(item);
+    });
     card.addEventListener('keydown', (e) => {
       if (e.key === 'Enter' || e.key === ' ') {
         e.preventDefault();
@@ -991,7 +1361,19 @@ function renderGallery() {
   } else preview(selected || items[0]);
 }
 
+function updateImageActions(container, item) {
+  const missing = item.kind === 'image' && !item.settings?.model_type;
+  for (const button of container.querySelectorAll('.restore-image,[data-image-action="variation"]')) {
+    button.disabled = missing;
+    button.title = missing ? 'No generation settings in this image. Use AI Edit instead.' :
+      button.classList.contains('restore-image') ? 'Load model, prompt and settings' : 'Reuse settings with a random seed';
+  }
+}
+
 function openLightbox(item) {
+  updateImageActions($('lightbox'), item);
+  $('lb-remix-btn').disabled = !item.settings?.prompt && item.settings?.seed == null;
+  $('lb-copy-prompt-btn').disabled = !item.settings?.prompt;
   state.lightboxItem = item;
   const url = `api/file?path=${encodeURIComponent(item.path)}`;
   $('lightbox-title').textContent = item.name;
@@ -1021,7 +1403,7 @@ function openLightbox(item) {
   const s = item.settings || {};
   $('lightbox-details').innerHTML = `
     <div><strong>Model:</strong> ${escapeHtml(s.model_type || 'Unknown')}</div>
-    ${s.resolution ? `<div><strong>Resolution:</strong> ${escapeHtml(s.resolution)}</div>` : ''}
+    ${(item.dimensions || s.resolution) ? `<div><strong>Resolution:</strong> ${escapeHtml(item.dimensions || s.resolution)}</div>` : ''}
     ${s.seed != null ? `<div><strong>Seed:</strong> ${escapeHtml(String(s.seed))}</div>` : ''}
     ${s.prompt ? `<div><strong>Prompt:</strong><p class="muted">${escapeHtml(s.prompt)}</p></div>` : ''}
   `;
@@ -1038,13 +1420,38 @@ function openLightbox(item) {
   $('lightbox').showModal();
 }
 
+function formatElapsed(createdAt, finishedAt) {
+  if (!createdAt) return '';
+  const end = finishedAt || Date.now() / 1000;
+  const secs = Math.max(0, Math.round(end - createdAt));
+  if (secs < 60) return `${secs}s`;
+  const mins = Math.floor(secs / 60);
+  return `${mins}m ${String(secs % 60).padStart(2, '0')}s`;
+}
+
+async function openJobResult(job) {
+  const outName = job.outputs?.[0]?.split(/[\\/]/).pop();
+  if (!outName) return;
+  let item = state.gallery.find(g => g.name === outName || g.path === outName);
+  if (!item) {
+    await refreshGallery(outName);
+    item = state.gallery.find(g => g.name === outName || g.path === outName);
+  }
+  if (!item) return toast('Output is no longer in the gallery.');
+  browse(item);
+}
+
 // Jobs / Queue rendering
 function renderJobs() {
   renderLivePreview();
   const active = state.jobs.filter(isActiveJob);
   const activeCount = active.length;
-  $('queue-pill-label').textContent = `Queue (${activeCount})`;
-  $('queue-pill').classList.toggle('active', activeCount > 0);
+  const running = active.find(j => j.status === 'running') || active[0];
+  const pct = running ? Math.max(0, Math.min(100, Math.round(Number(running.progress || 0)))) : 0;
+  $('queue-pill-label').textContent = activeCount > 0 ? `Queue (${activeCount}) · ${pct}%` : 'Queue (0)';
+  const pill = $('queue-pill');
+  pill.classList.toggle('active', activeCount > 0);
+  pill.style.setProperty('--queue-progress', activeCount > 0 ? `${pct}%` : '0%');
   $('queue-summary').textContent = activeCount > 0 ? `${activeCount} active` : 'Idle';
 
   const list = $('job-list');
@@ -1058,22 +1465,83 @@ function renderJobs() {
     const card = document.createElement('div');
     card.className = 'job-card';
     const isActive = isActiveJob(job);
+    const canOpen = job.status === 'done' && Boolean(job.outputs?.length);
+    const elapsed = formatElapsed(job.created_at, isActive ? null : job.finished_at);
     card.innerHTML = `
       <div class="job-head">
         <strong class="media-title">${escapeHtml(job.model_name || job.model_type)}</strong>
         <span class="badge ${job.status === 'error' ? 'warn' : job.status === 'done' ? 'ok' : ''}">${escapeHtml(job.status)}</span>
       </div>
       <div class="muted">${escapeHtml(job.status_text || job.phase || '')}</div>
+      ${(elapsed || canOpen) ? `<div class="job-meta"><span>${escapeHtml(elapsed)}</span>${canOpen ? '<span class="job-open">View result →</span>' : ''}</div>` : ''}
       ${isActive ? `<div class="progress-bar"><div class="progress-fill" style="width:${Number(job.progress || 0)}%"></div></div>` : ''}
     `;
+    if (canOpen) {
+      card.classList.add('clickable');
+      card.tabIndex = 0;
+      card.setAttribute('role', 'button');
+      card.title = 'Show generated result in Preview';
+      card.addEventListener('click', () => openJobResult(job));
+      card.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault();
+          openJobResult(job);
+        }
+      });
+    }
     if (isActive && job.status !== 'cancelling') {
       const cancelBtn = document.createElement('button');
       cancelBtn.type = 'button';
       cancelBtn.className = 'small-btn';
       cancelBtn.textContent = 'Cancel';
       cancelBtn.style.marginTop = '6px';
-      cancelBtn.addEventListener('click', () => api(`api/jobs/${job.id}/cancel`, { method: 'POST' }).catch((e) => toast(e.message, 'error')));
+      cancelBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        api(`api/jobs/${job.id}/cancel`, { method: 'POST' }).catch((err) => toast(err.message, 'error'));
+      });
       card.appendChild(cancelBtn);
+    } else if (job.status === 'error') {
+      const errText = `${job.error || ''} ${job.status_text || ''}`.toLowerCase();
+      const row = document.createElement('div');
+      row.className = 'job-actions';
+      if (/(out of memory|oom|cuda|vram|allocation|memory|too large|exceeds)/.test(errText)) {
+        if (isUpscale() && !$('upscale-tiled').checked) {
+          const tileBtn = document.createElement('button');
+          tileBtn.type = 'button';
+          tileBtn.className = 'small-btn';
+          tileBtn.textContent = 'Enable tiled upscale';
+          tileBtn.addEventListener('click', () => {
+            $('upscale-tiled').checked = true;
+            renderUpscaleControls();
+            saveDraft();
+            renderReadout();
+            toast('Enabled tiled upscale.');
+          });
+          row.appendChild(tileBtn);
+        } else if ($('res-tier-select').value === '1080p') {
+          const downBtn = document.createElement('button');
+          downBtn.type = 'button';
+          downBtn.className = 'small-btn';
+          downBtn.textContent = 'Switch to 720p';
+          downBtn.addEventListener('click', () => {
+            $('res-tier-select').value = '720p';
+            clearExactSize();
+            saveDraft();
+            renderReadout();
+            toast('Switched size to 720p.');
+          });
+          row.appendChild(downBtn);
+        }
+      }
+      if (!$('generate-btn').disabled && !submitting) {
+        const retryBtn = document.createElement('button');
+        retryBtn.type = 'button';
+        retryBtn.className = 'small-btn';
+        retryBtn.textContent = 'Retry';
+        retryBtn.addEventListener('click', () => submitGeneration());
+        row.appendChild(retryBtn);
+      }
+      if (row.children.length) card.appendChild(row);
     }
     list.appendChild(card);
   }
@@ -1131,7 +1599,7 @@ function restoredFrames() {
 }
 
 function sliderOwns(key) {
-  return key === 'denoising_strength' && ['Edit a video', 'Image to image'].includes(task?.[0]);
+  return key === 'denoising_strength' && ['Edit a video', 'Image to image', 'AI Upscale'].includes(task?.[0]);
 }
 
 function generationPayload() {
@@ -1140,7 +1608,8 @@ function generationPayload() {
   const payload = {
     ...outputRequest(),
     image_controls: state.restored?.model === state.activeModel ? state.restored.controls : {},
-    reference_mode: state.restored?.model === state.activeModel ? state.restored.referenceMode : '',
+    reference_mode: state.referenceMode
+      || (state.restored?.model === state.activeModel ? state.restored.referenceMode : ''),
     prompt: $('prompt-input').value,
     negative_prompt: $('neg-prompt-input').disabled ? '' : $('neg-prompt-input').value,
     quality: state.presetId ? 'balanced' : $('quality-select').value,
@@ -1157,15 +1626,25 @@ function generationPayload() {
       .filter(field => !sliderOwns(field.key) && Object.hasOwn(changes, field.key))
       .map(field => [field.key, changes[field.key]])),
   };
+  if (editKind() && getActiveModelRecord()?.editor?.route?.includes('G')) delete payload.advanced_overrides.denoising_strength;
+  if (editKind() === 'character_swap' && !payload.prompt.trim()) payload.prompt = buildEditPrompt();
+  if (['ai_edit','style_transfer'].includes(editKind()) &&
+      state.attachments.image_refs.slice(1).some(ref => ref.role) &&
+      !payload.prompt.startsWith('Edit image 1.') && !payload.prompt.startsWith('Apply the style of image 2')) {
+    payload.prompt = buildEditPrompt();
+  }
   if (taskName === 'Extend a video') {
     const keepRaw = $('extend-keep-frames').value.trim();
     if (keepRaw) payload.keep_frames_video_source = parseInt(keepRaw, 10);
   } else if (taskName === 'Edit a video') {
     if ($('video-edit-mode').value) payload.video_edit_mode = $('video-edit-mode').value;
     payload.denoising_strength = parseFloat($('video-edit-strength').value || '0.75');
+  } else if (taskName === 'Edit with references' && !payload.reference_mode) {
+    const mode = $('image-framing').value === 'manual' ? 'I' : 'KI';
+    if (getActiveModelRecord().image_reference_modes?.includes(mode)) payload.reference_mode = mode;
   } else if (taskName === 'Image to image') {
     if ($('video-edit-mode').value) payload.image_edit_mode = $('video-edit-mode').value;
-    payload.denoising_strength = parseFloat($('video-edit-strength').value || '0.75');
+    if (payload.image_edit_mode?.includes('G')) payload.denoising_strength = parseFloat($('video-edit-strength').value || '0.75');
   }
   return payload;
 }
@@ -1174,6 +1653,7 @@ async function enhancePrompt() {
   const input = $('prompt-input');
   const button = $('enhance-btn');
   if (button.disabled) return;
+  if (!input.value.trim() && editKind() === 'character_swap') input.value = buildEditPrompt();
   if (!input.value.trim()) {
     input.focus();
     toast('Enter a prompt to enhance.');
@@ -1204,9 +1684,49 @@ async function enhancePrompt() {
     toast(error.message === 'Not Found' ? 'Restart Wan2GP to load the Studio prompt enhancer.' : error.message, 'error');
   } finally {
     enhancing = false;
-    button.textContent = '✦ Enhance prompt';
+    button.textContent = editKind() === 'character_swap' ? '✦ Enhance swap prompt' : '✦ Enhance prompt';
     renderActiveModelBar();
   }
+}
+
+let promptHistory = loadJson(STORAGE_PROMPT_HISTORY, []);
+
+function renderPromptHistory() {
+  const menu = $('prompt-history-list');
+  if (!menu) return;
+  menu.replaceChildren();
+  if (!promptHistory.length) {
+    const empty = document.createElement('div');
+    empty.className = 'muted';
+    empty.style.padding = '6px 10px';
+    empty.textContent = 'No recent prompts yet.';
+    menu.appendChild(empty);
+    return;
+  }
+  for (const text of promptHistory) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.setAttribute('role', 'menuitem');
+    btn.title = text;
+    btn.textContent = text;
+    btn.addEventListener('click', () => {
+      $('prompt-input').value = text;
+      delete $('prompt-input').dataset.built;
+      saveDraft();
+      renderActiveModelBar();
+      closeActionMenus();
+      $('prompt-input').focus();
+    });
+    menu.appendChild(btn);
+  }
+}
+
+function recordPromptHistory(text) {
+  const clean = String(text || '').trim();
+  if (!clean) return;
+  promptHistory = [clean, ...promptHistory.filter(p => p !== clean)].slice(0, 20);
+  saveJson(STORAGE_PROMPT_HISTORY, promptHistory);
+  renderPromptHistory();
 }
 
 async function submitGeneration() {
@@ -1217,11 +1737,12 @@ async function submitGeneration() {
   const btn = $('generate-btn');
   if (btn.disabled || submitting) return;
   if ((!isModelAvailable(getActiveModelRecord()) || activeProfile()?.files.some(f => f.status === 'download')) &&
-      !confirm('The model or preset may need downloads. Continue with generation?')) return;
+      !(await studioConfirm('Download needed', 'The model or preset may need downloads. Continue with generation?', 'Continue'))) return;
   submitting = true;
   btn.disabled = true;
   try {
     const payload = generationPayload();
+    const userPrompt = $('prompt-input').value;
     for (const key of Object.values(promptKeys)) {
       if (key === 'negative_prompt' && $('neg-prompt-input').disabled) continue;
       payload[key] = [...new Set([payload[key],patch.prompts[key]].map(s=>s?.trim()).filter(Boolean))].join(' ');
@@ -1231,6 +1752,7 @@ async function submitGeneration() {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
     });
+    recordPromptHistory(userPrompt);
     for (const job of res.jobs || []) {
       upsertJob(job);
     }
@@ -1250,6 +1772,7 @@ function upsertJob(job) {
   if (idx >= 0 && (job.status === 'queued' ||
       (state.jobs[idx].status === 'cancelling' && job.status === 'running'))) return;
   if (idx >= 0 && ['running', 'cancelling'].includes(job.status)) job.preview = state.jobs[idx].preview;
+  if (!isActiveJob(job)) job.finished_at ??= Date.now() / 1000;
   if (job.status === 'done' && job.media_type === 'image' && $('follow').checked) compareItem = null;
   if (idx >= 0) state.jobs[idx] = job;
   else state.jobs.unshift(job);
@@ -1262,7 +1785,20 @@ async function refreshGallery(outputName) {
     state.gallery = data.items || [];
     renderGallery();
     const output = state.gallery.find(item => item.name === outputName);
-    if (output && $('follow').checked && visibleItems.includes(output)) browseOutput(output);
+    if (output && $('follow').checked && visibleItems.includes(output)) {
+      const job = state.jobs.find(j => (j.upscale_source || j.edit_source) && j.outputs?.some(f => f.split(/[\\/]/).pop() === outputName));
+      if (job) {
+        const original = job.upscale_source || job.edit_source;
+        compareItem = state.gallery.find(i => i.path === original) ||
+          {kind:'image', name:'Original', path:original};
+      }
+      browseOutput(output);
+      if (job) {
+        $('preview').classList.add('wiping');
+        $('divider').value = '50';
+        updateView();
+      }
+    }
   } catch {
     toast('Could not refresh recent generations.', 'error');
   }
@@ -1400,6 +1936,8 @@ async function restoreSettings(saved, item) {
   const tier = Object.keys(STANDARD_RES[aspect]).find(key => STANDARD_RES[aspect][key] === resolution);
   const values = {
     ...initial,
+    'image-framing': 'manual',
+    'editor-size': saved.edit_size || 'source',
     'prompt-input': saved.prompt || '',
     'neg-prompt-input': saved.negative_prompt || '',
     'seed-input': String(saved.seed ?? -1),
@@ -1445,6 +1983,15 @@ async function restoreSettings(saved, item) {
     }
   }
   await setMode(targetMode, saved.task, {
+    upscale: saved.task === 'AI Upscale' ? {
+      'upscale-scale': [...$('upscale-scale').options].some(o => o.value === String(saved.upscale_scale))
+        ? String(saved.upscale_scale) : 'custom',
+      'upscale-custom': saved.upscale_scale,
+      'upscale-detail': saved.upscale_detail,
+      'upscale-strength': saved.denoising_strength,
+      'upscale-tiled': saved.upscale_tiled,
+      ...Object.fromEntries(preserveKeys.map(key => ['upscale-' + key, saved.upscale_preserve?.includes(key)])),
+    } : undefined,
     values, restored, outpaintMode: restoredOutpaintMode, attachments: { image_refs: [], ...saved.attachments },
   });
   state.presetId = '';
@@ -1465,8 +2012,7 @@ async function imageAction(button, isVariation = false) {
   const item = button.closest('#lightbox') ? state.lightboxItem : previewItem;
   if (!item) return;
   const deleting = button.classList.contains('delete-image');
-  if (!item.revision) return alert('Restart Wan2GP to load the new Studio gallery actions.');
-  if (deleting && !confirm('Move “' + item.name + '” to outputs/.studio-trash?')) return;
+  if (!item.revision) return toast('Restart Wan2GP to load the new Studio gallery actions.', 'error');
   button.disabled = true;
   try {
     const data = await api('api/gallery/' + (deleting ? 'delete' : 'settings'), {
@@ -1475,8 +2021,27 @@ async function imageAction(button, isVariation = false) {
       body: JSON.stringify({ path: item.path, revision: item.revision }),
     });
     if (deleting) {
+      if ($('lightbox').open) $('lightbox').close();
       removeGalleryImage(item.path);
-      toast('Moved to Studio trash.');
+      const undoActions = data.trash_id ? [{
+        label: 'Undo',
+        onClick: async () => {
+          try {
+            const restored = await api('api/gallery/restore-trash', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ trash_id: data.trash_id }),
+            });
+            await refreshGallery(restored.restored);
+            const found = state.gallery.find(g => g.name === restored.restored || g.path === restored.restored);
+            if (found) browse(found);
+            toast('Restored “' + restored.restored + '”.');
+          } catch (err) {
+            toast(err.message, 'error');
+          }
+        },
+      }] : [];
+      toast('Moved “' + item.name + '” to trash.', 'info', undoActions);
     } else {
       if (isVariation || button.id === 'variation') Object.assign(data, {seed:-1, variation:true});
       setFocus(false);
@@ -1485,8 +2050,7 @@ async function imageAction(button, isVariation = false) {
       $('lightbox').close();
     }
   } catch (error) {
-    if ($('lightbox').open) alert(error.message);
-    else toast(error.message, 'error');
+    toast(error.message, 'error');
   } finally {
     button.disabled = false;
   }
@@ -1509,12 +2073,35 @@ function bindEvents() {
     button.onclick = () => imageAction(button);
   });
   $('inspect').onclick = () => openLightbox(previewItem);
+  $('edit-again').onclick = () => openEditor(previewItem, 'AI Edit');
   $('compare').onclick = () => {
     compareItem = compareItem ? null : previewItem;
     if (compareItem) toast('Choose a second result below.');
     preview(previewItem);
   };
   $('lightbox').onclose = () => $('lightbox-media').replaceChildren();
+  $('upscale-controls').oninput = event => {
+    if (event.target.id === 'upscale-detail') {
+      $('upscale-strength').value = {faithful:0.2, balanced:0.3, creative:0.55}[event.target.value];
+    }
+    renderUpscaleControls();
+    saveDraft();
+    if (['upscale-tiled','upscale-scale','upscale-custom'].includes(event.target.id)) renderReadout();
+  };
+  $('editor-size').onchange = renderReadout;
+  $('image-framing').onchange = () => {
+    state.referenceMode = '';
+    if (state.restored) delete state.restored.referenceMode;
+    renderTaskControls();
+    saveDraft();
+  };
+  $('build-edit').onclick = () => {
+    $('prompt-input').value = buildEditPrompt();
+    $('prompt-input').dataset.built = $('prompt-input').value;
+    saveDraft();
+    renderActiveModelBar();
+    $('prompt-input').focus();
+  };
   $('task').onchange = () => setMode(state.mode, $('task').value);
   for (const id of draftFields) $(id).addEventListener('input', () => {
     saveDraft(); rememberWork(); renderProfileBar();
@@ -1548,10 +2135,25 @@ function bindEvents() {
     $('undo-enhance').classList.add('hidden');
   };
   $('prompt-input').addEventListener('input', () => {
+    delete $('prompt-input').dataset.built;
     $('undo-enhance').classList.toggle('hidden', $('prompt-input').value !== undoEnhancement?.enhanced);
     renderActiveModelBar();
   });
   $('generate-btn').addEventListener('click', submitGeneration);
+  $('seed-random-btn').addEventListener('click', () => {
+    $('seed-input').value = '-1';
+    saveDraft();
+    rememberWork();
+    renderProfileBar();
+    toast('Seed set to random (-1).');
+  });
+  $('attach-dropzone').addEventListener('click', () => {
+    const slot = $('attach-dropzone').dataset.slot;
+    if (slot) {
+      state.pendingReplacement = null;
+      chooseAttachment(slot);
+    }
+  });
   $('prompt-input').addEventListener('keydown', (e) => {
     if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
       e.preventDefault();
@@ -1662,7 +2264,9 @@ function bindEvents() {
     e.preventDefault();
     dock.classList.add('drag-over');
   });
-  dock.addEventListener('dragleave', () => dock.classList.remove('drag-over'));
+  dock.addEventListener('dragleave', (e) => {
+    if (!dock.contains(e.relatedTarget)) dock.classList.remove('drag-over');
+  });
   dock.addEventListener('drop', e => {
     e.preventDefault();
     dock.classList.remove('drag-over');
@@ -1672,6 +2276,29 @@ function bindEvents() {
     if (!item && !file) return;
     const chip = e.target.closest('.attach-chip');
     receiveMedia(file, item, chip?.slotName || e.target.closest('[data-attach-slot]')?.dataset.attachSlot, chip?.attachment);
+  });
+  const stage = $('stage');
+  const isExternalFileDrop = (e) => !document.querySelector('dialog[open]')
+    && e.dataTransfer?.types?.includes('Files')
+    && !e.dataTransfer.types.includes('application/x-studio-gallery')
+    && !e.dataTransfer.types.includes('application/x-studio-index');
+  stage.addEventListener('dragover', (e) => {
+    if (!isExternalFileDrop(e)) return;
+    e.preventDefault();
+    stage.classList.add('drag-over');
+  });
+  stage.addEventListener('dragleave', (e) => {
+    if (!stage.contains(e.relatedTarget)) stage.classList.remove('drag-over');
+  });
+  stage.addEventListener('drop', (e) => {
+    stage.classList.remove('drag-over');
+    if (!isExternalFileDrop(e)) return;
+    const file = e.dataTransfer.files?.[0];
+    if (!file) return;
+    e.preventDefault();
+    setFocus(false);
+    showComposer(true);
+    receiveMedia(file);
   });
   document.addEventListener('paste', e => {
     if (document.querySelector('dialog[open]')) return;
@@ -1683,20 +2310,33 @@ function bindEvents() {
     receiveMedia(file);
   });
 
+  $('lb-copy-prompt-btn').addEventListener('click', async () => {
+    const text = state.lightboxItem?.settings?.prompt;
+    if (!text) return;
+    try {
+      await navigator.clipboard.writeText(text);
+      toast('Prompt copied to clipboard.');
+    } catch {
+      toast('Clipboard unavailable.', 'error');
+    }
+  });
+  $('shortcuts-btn').addEventListener('click', () => $('shortcuts-dialog').showModal());
+  renderPromptHistory();
   // Lightbox actions
-  $('lb-remix-btn').addEventListener('click', () => {
+  $('lb-remix-btn').addEventListener('click', async () => {
     const s = state.lightboxItem?.settings;
     if (!s?.prompt && s?.seed == null) return toast('No saved prompt or seed.');
     const found = state.models.find(m => m.model_type === s.model_type);
-    if (found && found.media_type !== state.mode) setMode(found.media_type);
-    if (found && modelCompatibility(found).compatible) selectModel(found.model_type);
+    if (found && found.media_type !== state.mode) await setMode(found.media_type);
+    if (found && modelCompatibility(found).compatible) await selectModel(found.model_type);
     $('prompt-input').value = s.prompt || '';
     $('neg-prompt-input').value = s.negative_prompt || '';
     $('neg-prompt-input').classList.toggle('hidden', !s.negative_prompt);
     $('seed-input').value = String(s.seed ?? -1);
     saveDraft();
     $('lightbox').close();
-    toast('Loaded prompt & settings into Studio.');
+    renderActiveModelBar();
+    toast('Loaded prompt and seed.');
   });
 }
 
@@ -1713,6 +2353,16 @@ function updateView() {
   const wiping = ready && images.length === 2 && panel.classList.contains('wiping');
   $('divider').classList.toggle('hidden', !wiping);
   $('wipe').textContent = wiping ? 'Side by side' : 'Slider';
+  const showBanner = Boolean(compareItem && !isLivePreviewVisible());
+  $('compare-banner').classList.toggle('hidden', !showBanner);
+  if (showBanner) {
+    const paired = compareItem.path && previewItem?.path && compareItem.path !== previewItem.path;
+    $('compare-banner-text').textContent = paired
+      ? 'Comparing 2 items · Click History to swap'
+      : 'Compare active · Pick a second result in History';
+    $('compare-mode-btn').classList.toggle('hidden', images.length !== 2);
+    $('compare-mode-btn').textContent = wiping ? 'Side by side' : 'Slider';
+  }
   panel.style.setProperty('--split', $('divider').value + '%');
   for (const img of images) {
     img.style.transform = 'translate(' + view.x + 'px,' + view.y + 'px) scale(' + view.scale + ')';
@@ -1744,9 +2394,10 @@ function showComposer(open) {
   if (open && matchMedia('(max-width:720px)').matches) $('composer-dock').scrollIntoView();
 }
 
-function showPanel(name) {
+function showPanel(name, { persist = true } = {}) {
   workspace.classList.toggle('inspector-collapsed', !name);
   $('inspector-toggle').setAttribute('aria-expanded', !!name);
+  if (persist) saveJson('studio.inspectorOpen.v1', Boolean(name));
   if (!name) return;
   $('inspector').classList.toggle('show-queue', name === 'queue');
   for (const tab of ['queue', 'settings']) $(tab + '-tab').setAttribute('aria-pressed', tab === name);
@@ -1774,7 +2425,19 @@ function browseOutput(item) {
 const starred = new Set(loadJson('studio.starred', []));
 const refSets = loadJson('studio.referenceSets', []);
 
+function setGalleryExpanded(expanded) {
+  $('stage').classList.toggle('gallery-expanded', expanded);
+  const btn = $('gallery-layout-toggle');
+  btn.setAttribute('aria-pressed', String(expanded));
+  btn.textContent = expanded ? 'Strip' : 'Grid';
+  saveJson('studio.galleryLayout.v1', expanded ? 'grid' : 'strip');
+}
+
 function setupLibrary() {
+  setGalleryExpanded(loadJson('studio.galleryLayout.v1', 'strip') === 'grid');
+  $('gallery-layout-toggle').onclick = () => setGalleryExpanded(!$('stage').classList.contains('gallery-expanded'));
+  $('compare-mode-btn').onclick = () => $('wipe').click();
+  $('compare-exit-btn').onclick = () => { compareItem = null; preview(previewItem); };
   $('star-result').onclick = () => {
     if (!previewItem) return;
     if (!starred.delete(previewItem.path)) starred.add(previewItem.path);
@@ -1802,12 +2465,15 @@ function setupLibrary() {
     $('remove-set').classList.add('hidden');
   }
   listSets();
-  $('save-set').onclick = () => {
-    const name = prompt('Name this reference set')?.trim();
+  $('save-set').onclick = async () => {
+    const raw = await studioPrompt(editKind() === 'character_swap' ? 'Name these character sheets' : 'Name this reference set', 'Set name');
+    const name = raw?.trim();
     if (!name) return;
     if (refSets.some(set => set.name === name)) return toast('Choose a different set name.', 'error');
-    const refs = state.attachments.image_refs.map(({name,path}) => ({name,path}));
-    refSets.push({name,refs});
+    const sheets = editKind() === 'character_swap';
+    const refs = state.attachments.image_refs.slice(sheets ? 1 : 0).map(({name,path,role}) => ({name,path,role}));
+    if (!refs.length) return toast('Add a character sheet first.', 'error');
+    refSets.push({name,refs,sheets});
     saveJson('studio.referenceSets', refSets);
     listSets();
     toast('Saved reference set in this browser.');
@@ -1815,11 +2481,14 @@ function setupLibrary() {
   picker.onchange = () => {
     $('remove-set').classList.toggle('hidden', !picker.value);
     if (!picker.value) return;
-    state.attachments.image_refs = structuredClone(refSets[picker.value].refs);
+    const set = refSets[picker.value];
+    const refs = structuredClone(set.refs);
+    if (editKind() === 'character_swap' && set.sheets) refs.unshift(state.attachments.image_refs[0] || {missing:true,name:'Original'});
+    state.attachments.image_refs = refs;
     inputsChanged();
   };
-  $('remove-set').onclick = () => {
-    if (!picker.value || !confirm('Forget this set? Original files will stay in your outputs.')) return;
+  $('remove-set').onclick = async () => {
+    if (!picker.value || !(await studioConfirm('Forget this set?', 'Original files will stay in your outputs.', 'Forget', true))) return;
     refSets.splice(Number(picker.value), 1);
     saveJson('studio.referenceSets', refSets);
     listSets();
@@ -1828,7 +2497,7 @@ function setupLibrary() {
 
 function setupWorkspace() {
   setupLibrary();
-  matchMedia('(max-width:1060px)').addEventListener('change', e => { if (e.matches) showPanel(null); });
+  matchMedia('(max-width:1060px)').addEventListener('change', e => { if (e.matches) showPanel(null, { persist: false }); });
   $('compose-toggle').onclick = () => showComposer(workspace.classList.contains('fold-create'));
   $('queue-pill').onclick = $('queue-tab').onclick = () => showPanel('queue');
   $('settings-tab').onclick = () => showPanel('settings');
@@ -1892,6 +2561,11 @@ function setupWorkspace() {
     if (document.querySelector('dialog[open]') || e.ctrlKey || e.metaKey || e.altKey) return;
     if (e.key === 'Escape') setFocus(false);
     if (e.target.closest('input,textarea,select,video,audio,[contenteditable]')) return;
+    if (e.key === '?') {
+      e.preventDefault();
+      $('shortcuts-dialog').showModal();
+      return;
+    }
     if (e.key === ' ' && !e.target.closest('button,.media-card')) {
       e.preventDefault();
       $('focus-stage').click();
@@ -1963,36 +2637,115 @@ function decorateReference(chip, img, file, slot, label) {
     const refs = state.attachments.image_refs;
     const from = Number(e.dataTransfer.getData('application/x-studio-index'));
     const to = refs.indexOf(file);
-    if (!refs[from] || to < 0) return;
+    if (!refs[from] || to < 0 || (editKind() && (!from || !to))) return;
     refs.splice(to, 0, refs.splice(from, 1)[0]);
     inputsChanged();
   };
+}
+
+function taskSupports(mode, taskName) {
+  const target = tasks[mode]?.find(t => t[0] === taskName);
+  if (!target) return false;
+  return target[1].every(slot => modelsForMode(mode).some(m => m.capabilities[slotCapKey(slot, target)]));
 }
 
 async function receiveMedia(file, item, slot, replacement) {
   if (!task) return;
   const kind = item?.kind || uploadKind(file);
   if (!kind) return toast('Choose a supported image, video or audio file.', 'error');
+  const currentSlots = [...task[1], ...task[2]];
+  let autoSwitched = null;
+
   if (!slot) {
-    if (kind === 'video') slot = task[1].includes('video_guide') ? 'video_guide' : 'video_source';
-    else if (kind === 'audio') slot = 'audio_guide';
-    else if (task[1].includes('image_guide')) slot = (task[1].includes('image_mask') && hasInput('image_guide')) ? 'image_mask' : 'image_guide';
-    else if (task[1].includes('image_refs') || state.mode === 'image') slot = 'image_refs';
-    else slot = hasInput('image_start') && task[1].includes('image_end') ? 'image_end' : 'image_start';
+    if (kind === 'video') {
+      if (currentSlots.includes('video_guide')) slot = 'video_guide';
+      else if (currentSlots.includes('video_source')) slot = 'video_source';
+      else {
+        const targetTask = taskSupports('video', 'Edit a video') ? 'Edit a video' : 'Extend a video';
+        slot = targetTask === 'Edit a video' ? 'video_guide' : 'video_source';
+        autoSwitched = { mode: 'video', taskName: targetTask };
+      }
+    } else if (kind === 'audio') {
+      if (currentSlots.includes('audio_guide')) slot = 'audio_guide';
+      else {
+        const targetMode = state.mode === 'speech' ? 'speech'
+          : state.mode === 'audio' ? 'audio'
+          : taskSupports('video', 'Audio-driven video') ? 'video' : 'audio';
+        const targetTask = targetMode === 'speech' ? 'Voice reference'
+          : targetMode === 'audio' ? 'Audio variation' : 'Audio-driven video';
+        slot = 'audio_guide';
+        autoSwitched = { mode: targetMode, taskName: targetTask };
+      }
+    } else {
+      if (currentSlots.includes('image_guide')) slot = (task[1].includes('image_mask') && hasInput('image_guide')) ? 'image_mask' : 'image_guide';
+      else if (currentSlots.includes('image_refs')) slot = 'image_refs';
+      else if (currentSlots.includes('image_start') || currentSlots.includes('image_end')) {
+        slot = (hasInput('image_start') && currentSlots.includes('image_end')) ? 'image_end' : 'image_start';
+      } else if (state.mode === 'video') {
+        slot = 'image_start';
+        autoSwitched = { mode: 'video', taskName: 'Animate an image' };
+      } else if (state.mode === '3d' && taskSupports('3d', 'Image to 3D')) {
+        slot = 'image_refs';
+        autoSwitched = { mode: '3d', taskName: 'Image to 3D' };
+      } else {
+        const targetTask = taskSupports('image', 'AI Edit') ? 'AI Edit' : 'Edit with references';
+        slot = 'image_refs';
+        autoSwitched = { mode: 'image', taskName: targetTask };
+      }
+    }
   }
   if (!slotKinds(slot).includes(kind)) return toast('Wrong media type for this input.', 'error');
-  if (state.mode === 'video' && !task[1].length && slot === 'image_start') setMode('video', 'Animate an image');
-  if (state.mode === 'video' && !task[1].length && slot === 'video_source') setMode('video', 'Extend a video');
-  if (state.mode === 'image' && !task[1].length && slot === 'image_refs') setMode('image', 'Edit with references');
+  if (autoSwitched) {
+    if (!taskSupports(autoSwitched.mode, autoSwitched.taskName)) {
+      return toast(`No ${autoSwitched.mode} model supports "${autoSwitched.taskName}".`, 'error');
+    }
+    await setMode(autoSwitched.mode, autoSwitched.taskName);
+  }
   if (![...task[1], ...task[2]].includes(slot)) return toast('Choose a task that accepts this input.', 'error');
+
+  let attached = null;
   if (item) {
-    const ref = {path:item.path, name:item.name};
-    if (slot === 'image_refs') addReference(ref, replacement);
-    else setAttachment(state.attachments, slot, ref);
+    attached = { path: item.path, name: item.name };
+    if (slot === 'image_refs') addReference(attached, replacement);
+    else setAttachment(state.attachments, slot, attached);
     inputsChanged();
   } else {
-    try { await uploadFileForSlot(file, slot, replacement); }
-    catch (error) { toast(error.message, 'error'); }
+    try {
+      await uploadFileForSlot(file, slot, replacement);
+      attached = slot === 'image_refs' ? state.attachments.image_refs.at(-1) : state.attachments[slot];
+    } catch (error) {
+      toast(error.message, 'error');
+      return;
+    }
+  }
+
+  if (autoSwitched && attached?.path) {
+    const actions = [];
+    if (kind === 'image') {
+      if (autoSwitched.taskName !== 'Edit with references' && taskSupports('image', 'Edit with references')) {
+        actions.push({ label: 'Edit with refs', onClick: () => sendImageToTask(attached, 'image', 'Edit with references', 'image_refs', false, true) });
+      }
+      if (taskSupports('image', 'Inpaint')) {
+        actions.push({ label: 'Inpaint', onClick: () => sendImageToTask(attached, 'image', 'Inpaint', 'image_guide', true, true) });
+      }
+      if (taskSupports('image', 'AI Upscale')) {
+        actions.push({ label: 'AI Upscale', onClick: () => sendImageToAiUpscale(attached) });
+      }
+      if (autoSwitched.taskName !== 'Animate an image' && taskSupports('video', 'Animate an image')) {
+        actions.push({ label: 'Animate', onClick: () => sendImageToTask(attached, 'video', 'Animate an image', 'image_start', false, true) });
+      }
+      if (autoSwitched.taskName === 'Animate an image' && taskSupports('video', 'Reference to video')) {
+        actions.push({ label: 'Ref to video', onClick: () => sendImageToTask(attached, 'video', 'Reference to video', 'image_refs', false, true) });
+      }
+    } else if (kind === 'video') {
+      const alt = autoSwitched.taskName === 'Edit a video'
+        ? ['Extend a video', 'video_source', 'Extend instead']
+        : ['Edit a video', 'video_guide', 'Edit instead'];
+      if (taskSupports('video', alt[0])) {
+        actions.push({ label: alt[2], onClick: () => sendVideoToTask({ ...attached, kind: 'video' }, alt[0], alt[1]) });
+      }
+    }
+    toast(`Switched to ${autoSwitched.taskName}`, 'info', actions);
   }
 }
 
@@ -2033,7 +2786,7 @@ function restoreWork(p, reset=false) {
   const saved = !reset && w?.revision === p.revision ? w : null;
   patch = structuredClone(saved?.patch || presetBase(p));
   state.loras = structuredClone(saved?.loras ?? p.loras ?? []);
-  if (p.refs?.length && [...task[1],...task[2]].includes('image_refs'))
+  if (!editKind() && p.refs?.length && [...task[1],...task[2]].includes('image_refs'))
     state.attachments.image_refs = structuredClone(saved?.refs ?? p.refs);
   return {...p.draft,...saved?.values};
 }
@@ -2365,8 +3118,8 @@ function renderProfileBrowser() {
   if (p.type === 'personal') {
     action('Edit', () => editProfile(p, 'edit'));
     action('Export', () => exportPersonal(p.id));
-    action('Delete', () => {
-      if (!confirm('Delete this personal preset?')) return;
+    action('Delete', async () => {
+      if (!(await studioConfirm('Delete this personal preset?', 'This removes the preset from browser storage.', 'Delete', true))) return;
       const next = personal.filter(item => item.id !== p.id);
       if (!storePersonal(next)) return;
       if (state.presetId === p.id) applyProfile(defaultProfile);
@@ -2599,6 +3352,7 @@ async function loadSchema(model, refresh = false) {
   } finally {
     if (request === schemaRequest) {
       state.loadingProfiles = false;
+      if (editKind()) renderEditor();
       $('profile-refresh').disabled = false;
       renderActiveModelBar();
       if ($('profiles').open) renderProfileBrowser();
@@ -2648,6 +3402,7 @@ const maskState = { mode: 'brush', history: [], pointer: null, baseline: documen
 
 // Work in strips to avoid allocating full-size pixel buffers for large images.
 function maskPixels(ctx, operation) {
+  let painted = false;
   const {width, height} = ctx.canvas;
   for (let y = 0; y < height; y += 128) {
     const pixels = ctx.getImageData(0, y, width, Math.min(128, height - y));
@@ -2655,6 +3410,7 @@ function maskPixels(ctx, operation) {
     for (let i = 0; i < d.length; i += 4) {
       if (operation === 'export') {
         d[i] = d[i+1] = d[i+2] = d[i+3] > 20 ? 255 : 0;
+        painted ||= d[i] === 255;
         d[i+3] = 255;
       } else {
         const selected = operation === 'invert' ? d[i+3] <= 20 :
@@ -2666,6 +3422,7 @@ function maskPixels(ctx, operation) {
     }
     ctx.putImageData(pixels, 0, y);
   }
+  return painted;
 }
 
 async function openMaskPainter() {
@@ -2695,6 +3452,8 @@ async function openMaskPainter() {
     }
     maskState.history = [];
     maskState.pointer = null;
+    maskState.redo = [];
+    $('mask-undo-btn').disabled = $('mask-redo-btn').disabled = true;
     $('mask-brush-btn').click();
     $('mask-painter').showModal();
   } catch {
@@ -2709,6 +3468,7 @@ function setupMaskPainter() {
   const dialog = $('mask-painter');
   dialog.onclose = () => {
     maskState.history = [];
+    maskState.redo = [];
     maskState.pointer = null;
     draw.width = maskState.baseline.width = $('mask-base-canvas').width = 0;
   };
@@ -2747,12 +3507,25 @@ function setupMaskPainter() {
     context.restore();
   }
 
+  $('mask-size').oninput = e => { $('brush-size-label').textContent = e.target.value + ' px'; };
+  $('mask-opacity').oninput = e => { draw.style.opacity = e.target.value / 100; };
+  dialog.addEventListener('keydown', e => {
+    if (!(e.ctrlKey || e.metaKey) || !['z','y'].includes(e.key.toLowerCase())) return;
+    e.preventDefault();
+    $(e.key.toLowerCase() === 'y' || e.shiftKey ? 'mask-redo-btn' : 'mask-undo-btn').click();
+  });
+  function historyButtons() {
+    $('mask-undo-btn').disabled = !maskState.history.length;
+    $('mask-redo-btn').disabled = !maskState.redo.length;
+  }
   function record(action) {
+    maskState.redo = [];
     const history = maskState.history;
     // Fold old operations into one baseline, regardless of the source resolution.
     while (history.length >= 25 || history.reduce((n,a) => n + (a.points?.length || 0), 0) > 200000)
       paint(baseline, history.shift());
     history.push(action);
+    historyButtons();
     paint(ctx, action);
   }
   const point = e => {
@@ -2776,10 +3549,19 @@ function setupMaskPainter() {
     if (maskState.pointer === e.pointerId) maskState.pointer = null;
   };
   $('mask-undo-btn').onclick = () => {
-    if (maskState.pointer != null || !maskState.history.pop()) return;
+    if (maskState.pointer != null || !maskState.history.length) return;
+    maskState.redo.push(maskState.history.pop());
+    historyButtons();
     ctx.clearRect(0,0,draw.width,draw.height);
     ctx.drawImage(maskState.baseline,0,0);
     for (const action of maskState.history) paint(ctx,action);
+  };
+  $('mask-redo-btn').onclick = () => {
+    if (maskState.pointer != null || !maskState.redo.length) return;
+    const action = maskState.redo.pop();
+    maskState.history.push(action);
+    paint(ctx, action);
+    historyButtons();
   };
   for (const mode of ['clear','invert']) {
     $('mask-' + mode + '-btn').onclick = () => {
@@ -2795,7 +3577,7 @@ function setupMaskPainter() {
       out.height = draw.height;
       const output = out.getContext('2d', {willReadFrequently:true});
       output.drawImage(draw,0,0);
-      maskPixels(output,'export');
+      if (!maskPixels(output,'export')) throw Error('Paint an area to regenerate before applying the mask.');
       const blob = await new Promise(resolve => out.toBlob(resolve,'image/png'));
       if (!blob) throw Error('Failed to encode mask PNG.');
       await uploadFileForSlot(new File([blob], 'inpaint-mask.png', {type:'image/png'}), 'image_mask');
@@ -2806,6 +3588,7 @@ function setupMaskPainter() {
     } finally {
       out.width = 0;
       controls.forEach(b => b.disabled = false);
+      historyButtons();
     }
   };
 }
@@ -2819,7 +3602,7 @@ function closeActionMenus() {
 }
 
 function setupActionMenus() {
-  document.addEventListener('click', (e) => {
+  document.addEventListener('click', async (e) => {
     const trigger = e.target.closest('.action-menu .menu-trigger');
     if (trigger) {
       e.stopPropagation();
@@ -2856,13 +3639,31 @@ function setupActionMenus() {
       const item = inLightbox ? state.lightboxItem : previewItem;
       closeActionMenus();
       if (!item) return;
-      if (action === 'edit-refs') sendImageToTask(item, 'image', 'Edit with references', 'image_refs');
+      if (action === 'viggle-turbo') {
+        const model = viggleBase();
+        if (!model) return toast('Qwen Image 2.1 base is unavailable.', 'error');
+        await sendImageToTask(item, 'image', 'AI Edit', 'image_refs', false, true);
+        if (task?.[0] !== 'AI Edit') return;
+        const original = state.attachments;
+        await selectModel(model.model_type);
+        if (state.attachments !== original || state.activeModel !== model.model_type) return;
+        const turbo = profiles().find(p => p.type === 'accelerator profile' && /viggle/i.test(p.name) && p.values.num_inference_steps === 6);
+        if (turbo && !profileFailure(turbo)) applyProfile(turbo, true);
+        else toast('Viggle six-step profile unavailable. Check the preset picker.', 'error');
+        state.attachments.image_refs = [{path:item.path,name:item.name}];
+        $('prompt-input').value = $('neg-prompt-input').value = '';
+        inputsChanged();
+        $('editor-panel').scrollIntoView({block:'center'});
+      }
+      else if (Object.hasOwn(editTasks, action)) await openEditor(item, action);
+      else if (action === 'edit-refs') sendImageToTask(item, 'image', 'Edit with references', 'image_refs');
       else if (action === 'inpaint') sendImageToTask(item, 'image', 'Inpaint', 'image_guide', true);
       else if (action === 'outpaint') sendImageToTask(item, 'image', 'Outpaint image', 'image_guide');
       else if (action === 'img2img') sendImageToTask(item, 'image', 'Image to image', 'image_guide');
       else if (action === 'to-3d') sendImageToTask(item, '3d', 'Image to 3D', 'image_refs');
       else if (action === 'variation') imageAction(imgBtn, true);
       else if (action === 'upscale') openUpscaleDialog(item);
+      else if (action === 'ai-upscale') sendImageToAiUpscale(item);
       else if (action === 'crop') openCropDialog(item);
       return;
     }
@@ -2873,6 +3674,178 @@ function setupActionMenus() {
   });
 }
 
+async function openEditor(item, action) {
+  if (!item) return;
+  await sendImageToTask(item, 'image', action, 'image_refs', false, true);
+  if (task?.[0] !== action) return;
+  $('prompt-input').value = $('neg-prompt-input').value = '';
+  $('neg-prompt-input').classList.add('hidden');
+  renderActiveModelBar();
+  saveDraft();
+  $('editor-panel').scrollIntoView({block:'center'});
+}
+
+function viggleBase() {
+  return modelsForMode('image').find(m => m.capabilities.ai_edit && m.model_type === 'qwen_image_21_7B');
+}
+
+function editLabel(i) {
+  if (!i) return 'Original';
+  if (editKind() === 'character_swap') return 'Sheet ' + i;
+  if (editKind() === 'style_transfer' && i === 1) return 'Style';
+  return 'Ref ' + (i + 1);
+}
+
+function editorGroup(model, compatible) {
+  if (!compatible) return 'Unsupported';
+  if (editKind() === 'character_swap') return 'Viggle Image Swap';
+  if (editKind() === 'matting') return 'Background removal';
+  if (editKind() === 'layers') return 'Layer decomposition';
+  if (model.editor.route.includes('V')) return 'Control image';
+  if (model.upscale_limits.pixels >= 3840 * 2160) return 'High resolution';
+  return isFastModel(model) ? 'Fast editors' : 'Reference editors';
+}
+
+function editPromptBody() {
+  return $('prompt-input').value.trim().replace(/^Edit image 1\.\s*|^Apply the style of image 2 to image 1\. Preserve the composition and subjects of image 1\.\s*/, '')
+    .replace(/^(Use image \d+ as the (visual reference|character|style|background|object)\.\s*)+/, '');
+}
+
+function buildEditPrompt() {
+  const refs = state.attachments.image_refs.slice(1);
+  if (editKind() === 'character_swap') {
+    const template = getActiveModelRecord()?.editor?.swap_prompt;
+    const person = template?.person || 'Replace {who} in image 1 with the character from image {image}.';
+    return [...refs.map((ref,i) => person.replace('{image}', i + 2).replace('{who}', () =>
+      ref.who?.trim() || (refs.length === 1 ? 'the person' : 'person ' + (i + 1) + ' from the left'))),
+      template?.end || 'Preserve the pose, expression, lighting and background.'].join(' ');
+  }
+  const originalPrompt = editPromptBody();
+  const roles = refs.map((ref,i) => 'Use image ' + (i+2) + ' as the ' + (ref.role || 'visual reference') + '.');
+  if (editKind() === 'style_transfer') roles.shift();
+  return [editKind() === 'style_transfer' ? 'Apply the style of image 2 to image 1. Preserve the composition and subjects of image 1.' :
+    'Edit image 1.', ...roles, originalPrompt].filter(Boolean).join(' ');
+}
+
+function renderEditor() {
+  const kind = editKind();
+  const refs = state.attachments.image_refs;
+  const swap = kind === 'character_swap';
+  const model = getActiveModelRecord();
+  const editor = model?.editor;
+  const general = kind === 'ai_edit' || kind === 'style_transfer';
+  $('editor-panel').classList.toggle('hidden', !kind);
+  const trigger = document.querySelector('[data-attach-slot="image_refs"]');
+  trigger.disabled = refs.length >= referenceLimit(model) && !refs.some(ref => ref.missing);
+  trigger.title = trigger.disabled ? 'Reference limit reached for this model' : '';
+  trigger.textContent = !kind ? '+ Reference' : !refs.length ? '+ Original picture' : swap ? '+ Character sheet' :
+    kind === 'style_transfer' && refs.length === 1 ? '+ Style image' : '+ Reference';
+  $('save-set').textContent = swap ? 'Save sheets' : 'Save set';
+  if (!enhancing) $('enhance-btn').textContent = swap ? '✦ Enhance swap prompt' : '✦ Enhance prompt';
+  document.querySelector('.prompt-row').classList.toggle('hidden', kind === 'matting');
+  if (!kind) return;
+  $('editor-title').textContent = swap ? 'Viggle · Character Swap' : task[0];
+  $('editor-help').textContent = {
+    character_swap:'Add the original first, then one 3:2 sheet per person (1536×1024). Portrait on the left, front, side and back views on the right. A face photo alone won’t work. Non-commercial research and evaluation only.',
+    style_transfer:'Image 1 supplies the scene. Image 2 supplies the style. Add further references only if needed.',
+    ai_edit:'Describe the change to the original. Add optional references and assign their roles before building the prompt.',
+    layers:'Add one picture. Describe visible layers from front to back, or leave the prompt empty for the model default.',
+    matting:'Add one picture for a transparent PNG cutout. The model supplies its own prompt.'
+  }[kind];
+  $('prompt-input').placeholder = swap ? 'Describe who to replace or build the prompt above…' :
+    kind === 'layers' ? 'Optional layer instructions…' : kind === 'matting' ? 'Fixed background removal prompt' : 'What should change?';
+  const availability = isModelAvailable(model) ? 'Installed' : model?.availability?.status === 'partial' ? 'Partially installed · files needed' : 'Download needed';
+  $('editor-model').textContent = !editor?.route ? 'Choose an editor' :
+    [availability, swap ? '6 steps · CFG 1 · Viggle Turbo' : editor.route.includes('V') ? 'Control image' : 'Original aspect',
+      refs.length + '/' + editor.limit + ' images', (model.upscale_limits.pixels / 1e6).toFixed(2) + ' MP recommended'].join(' · ');
+  $('editor-size-row').classList.toggle('hidden', !general);
+  $('editor-strength-row').classList.toggle('hidden', !editor?.route?.includes('G'));
+  if (general && /viggle/i.test(activeProfile()?.name || '')) {
+    $('editor-model').textContent += ' · Viggle Turbo is best for simple edits with up to three images. 2K is unverified.';
+  }
+  const rows = $('editor-inputs');
+  rows.replaceChildren();
+  refs.forEach((ref,i) => {
+    if (!i || !ref.path || !general && !swap) return;
+    const row = document.createElement('label');
+    row.className = 'editor-role';
+    const img = new Image();
+    img.alt = editLabel(i);
+    const info = document.createElement('span');
+    info.textContent = editLabel(i) + ' · Image ' + (i + 1);
+    if (swap) {
+      const who = document.createElement('input');
+      who.placeholder = 'e.g. the person in red on the left';
+      who.value = ref.who || '';
+      who.oninput = () => { ref.who = who.value; syncBuiltPrompt(); saveDraft(); };
+      info.append(who);
+      img.onload = () => {
+        if (Math.abs(img.naturalWidth / img.naturalHeight - 1.5) > 0.06) {
+          const note = document.createElement('small');
+          note.textContent = 'Check sheet layout · expected 3:2';
+          info.append(note);
+        }
+      };
+    } else if (!(kind === 'style_transfer' && i === 1)) {
+      const role = document.createElement('select');
+      for (const value of ['visual reference','character','style','background','object']) role.add(new Option(value,value));
+      role.value = ref.role || 'visual reference';
+      role.onchange = () => { ref.role = role.value; syncBuiltPrompt(); saveDraft(); renderActiveModelBar(); };
+      info.append(role);
+    }
+    img.src = 'api/file?path=' + encodeURIComponent(ref.path);
+    row.append(img, info);
+    rows.append(row);
+  });
+  $('build-edit').classList.toggle('hidden', !(swap || general) || refs.length < 2);
+  $('build-edit').textContent = swap ? 'Build swap prompt' : 'Add reference instructions';
+  const fast = $('editor-fast');
+  fast.replaceChildren();
+  if (general && currentSchema()) {
+    for (const profile of profiles().filter(p => /viggle|pruna/i.test(p.name) && p.type !== 'personal')) {
+      const btn = document.createElement('button');
+      btn.className = 'small-btn';
+      btn.type = 'button';
+      btn.textContent = profile.name + ' · ' + fileStatus(profile);
+      btn.disabled = !!profileFailure(profile) || missingLora(profile);
+      btn.onclick = () => applyProfile(profile);
+      fast.append(btn);
+    }
+  }
+}
+
+function sourceFraming() {
+  return ['Inpaint','Image to image','Edit with references'].includes(task?.[0]);
+}
+
+function renderImageWorkflow() {
+  const name = task?.[0];
+  const model = getActiveModelRecord();
+  const caps = model?.capabilities || {};
+  const strength = $('video-edit-mode').value.includes('G');
+  $('video-edit-strength').closest('label').classList.toggle('hidden', name === 'Image to image' && !strength);
+  const guide = {
+    'Text to image':'Describe the subject, scene and lighting. Use the generation preset to change speed or quality.',
+    'Edit with references':'Add the main image first. Drag the remaining images into prompt order. Some models keep the first image’s proportions.',
+    'Image to image':strength ? 'Lower strength preserves more of the input. Higher strength gives the model more freedom.' :
+      'This control mode does not use adjustable denoising. Choose a mode that supports it to change strength.',
+    'Inpaint':'Paint the region to replace, then describe what should appear there. Reopen Paint mask to refine it.',
+    'Outpaint image':outpaintMethod(caps) + ' · ' + (caps.image_outpaint_editor
+      ? 'The editor fills blurred borders. Studio blends the original back in. Edges may show seams.'
+      : caps.image_outpaint_native ? 'The model extends the canvas directly.' : 'Studio masks the new area for inpainting.') +
+      ' Pick a direction for 50% more space or adjust the framing.',
+    'Image to 3D':'Use a clear subject with a simple background. Include the full silhouette and avoid cropped edges.',
+    'Animate an image':'The picture becomes the first frame. Describe subject motion, camera movement and timing.',
+  }[name];
+  $('image-workflow').classList.toggle('hidden', !guide);
+  if (!guide) return;
+  const limits = model?.upscale_limits;
+  $('image-workflow-title').textContent = [name, limits && (limits.pixels / 1e6).toFixed(2) +
+    (limits.fallback ? ' MP default' : ' MP recommended'), caps.single_reference && name === 'Edit with references' && 'One image only'].filter(Boolean).join(' · ');
+  $('image-workflow-help').textContent = guide;
+  $('image-frame-row').classList.toggle('hidden', !sourceFraming());
+}
+
 function renderTaskControls() {
   const name = task?.[0] || '';
   const isEditTask = name === 'Edit a video' || name === 'Image to image';
@@ -2880,7 +3853,16 @@ function renderTaskControls() {
   $('extend-controls').classList.toggle('hidden', name !== 'Extend a video');
   $('video-edit-controls').classList.toggle('hidden', !isEditTask);
   $('video-outpaint-controls').classList.toggle('hidden', !isOutpaintTask);
-  $('aspect-select').closest('.chip-control')?.classList.toggle('hidden', isOutpaintTask);
+  $('video-outpaint-controls').classList.toggle('image-canvas', name === 'Outpaint image');
+  $('outpaint-directions').classList.toggle('hidden', name !== 'Outpaint image');
+  const automatic = sourceFraming() && $('image-framing').value !== 'manual';
+  $('aspect-select').closest('.chip-control')?.classList.toggle('hidden', automatic || isOutpaintTask || isUpscale() || !!editKind() || !['video','image'].includes(state.mode));
+  $('res-tier-select').closest('.chip-control').classList.toggle('hidden', automatic || isUpscale() || !!editKind() || !['video','image'].includes(state.mode));
+  $('upscale-controls').classList.toggle('hidden', !isUpscale());
+  $('upscale-size').classList.toggle('hidden', !isUpscale());
+  $('computed-readout').classList.toggle('hidden', isUpscale());
+  if (isUpscale()) renderUpscaleControls();
+  if (editKind()) renderEditor();
 
   if (isEditTask) {
     const sel = $('video-edit-mode');
@@ -2901,6 +3883,7 @@ function renderTaskControls() {
     }
     $('video-edit-strength-val').textContent = Number($('video-edit-strength').value || 0.75).toFixed(2);
   }
+  renderImageWorkflow();
   if (isOutpaintTask) {
     $('outpaint-mode-ratio').classList.toggle('active', outpaintMode === 'ratio');
     $('outpaint-mode-ratio').setAttribute('aria-pressed', String(outpaintMode === 'ratio'));
@@ -2917,8 +3900,8 @@ const outpaintSourceAspects = new Map();
 function outpaintSourceAspect() {
   const slot = task?.[0] === 'Outpaint image' ? 'image_guide' : 'video_guide';
   const path = state.attachments[slot]?.path;
-  if (path && outpaintSourceAspects.has(path)) return outpaintSourceAspects.get(path);
-  if (path) {
+  if (path && outpaintSourceAspects.get(path)) return outpaintSourceAspects.get(path);
+  if (path && !outpaintSourceAspects.has(path)) {
     outpaintSourceAspects.set(path, null);
     const done = (w, h) => {
       if (w > 0 && h > 0) { outpaintSourceAspects.set(path, w / h); renderOutpaintPreview(); }
@@ -2942,12 +3925,15 @@ function outpaintSourceAspect() {
 function renderOutpaintPreview() {
   const canvas = $('outpaint-preview');
   const inner = $('outpaint-preview-inner');
-  inner.textContent = task?.[0] === 'Outpaint image' ? 'Image' : 'Video';
+  const image = task?.[0] === 'Outpaint image';
+  const path = image && state.attachments.image_guide?.path;
+  inner.textContent = path ? '' : image ? 'Image' : 'Video';
+  inner.style.backgroundImage = path ? 'url("api/file?path=' + encodeURIComponent(path) + '")' : '';
   const src = outpaintSourceAspect(); // source width/height
   const fit = (outerW, outerH) => {
-    const scale = Math.min(82 / outerW, 72 / outerH);
-    canvas.style.width = Math.max(18, Math.round(outerW * scale)) + 'px';
-    canvas.style.height = Math.max(18, Math.round(outerH * scale)) + 'px';
+    const scale = Math.min((image ? 118 : 82) / outerW, (image ? 104 : 72) / outerH);
+    canvas.style.width = Math.max(image ? 1 : 18, Math.round(outerW * scale)) + 'px';
+    canvas.style.height = Math.max(image ? 1 : 18, Math.round(outerH * scale)) + 'px';
   };
   if (outpaintMode === 'margins') {
     const top = Math.max(0, parseInt($('outpaint-top').value || '0', 10) || 0);
@@ -2987,6 +3973,7 @@ function clearExactSize() {
 function setupTaskControls() {
   $('video-edit-mode').addEventListener('change', () => {
     delete $('video-edit-mode').dataset.pending;
+    renderImageWorkflow();
     saveDraft();
   });
   $('video-edit-strength').addEventListener('input', () => {
@@ -3011,18 +3998,81 @@ function setupTaskControls() {
   for (const btn of document.querySelectorAll('[data-outpaint-preset]')) {
     btn.addEventListener('click', () => {
       clearExactSize();
+      outpaintMode = 'margins';
       const parts = btn.dataset.outpaintPreset.split(' ');
       ['outpaint-top', 'outpaint-bottom', 'outpaint-left', 'outpaint-right'].forEach((id, i) => {
         $(id).value = parts[i];
       });
-      renderOutpaintPreview();
-      renderReadout();
+      renderTaskControls();
       saveDraft();
     });
   }
 }
 
-async function sendImageToTask(item, mode, taskName, slot, openMask = false) {
+const preserveKeys = ['composition','style','identity'];
+const upscaleDimensions = new Map();
+let upscaleReady = false;
+function isUpscale() { return task?.[0] === 'AI Upscale'; }
+function upscaleScale() {
+  const scale = $('upscale-scale').value;
+  return Number(scale === 'custom' ? $('upscale-custom').value : scale);
+}
+function upscaleValues() {
+  return Object.fromEntries([...$('upscale-controls').querySelectorAll('input,select')].map(el =>
+    [el.id, el.type === 'checkbox' ? el.checked : el.value]));
+}
+function restoreUpscale(values) {
+  for (const el of $('upscale-controls').querySelectorAll('input,select')) {
+    if (el.type === 'checkbox') el.checked = values?.[el.id] ?? el.defaultChecked;
+    else el.value = values?.[el.id] ?? (el.options ? [...el.options].find(o => o.defaultSelected).value : el.defaultValue);
+  }
+}
+function recommendedUpscaler(model) {
+  return model.upscale_route === 'I' && isFastModel(model);
+}
+function upscaleGroup(model, compatible) {
+  if (!compatible) return 'Unsupported';
+  if (recommendedUpscaler(model)) return 'Recommended · fast reference editor';
+  if (model.upscale_route === 'I') return 'Reference editors';
+  if (model.upscale_route === 'V') return 'Experimental · plain control';
+  return 'Image to image · adjustable denoising';
+}
+function renderUpscaleControls() {
+  const model = getActiveModelRecord();
+  const route = model?.upscale_route || '';
+  $('prompt-input').placeholder = 'Optional detail instructions…';
+  $('upscale-custom-label').classList.toggle('hidden', $('upscale-scale').value !== 'custom');
+  $('upscale-strength-row').classList.toggle('hidden', !route.includes('G'));
+  $('upscale-value').textContent = Number($('upscale-strength').value).toFixed(2);
+  $('upscale-hint').textContent = (model ? upscaleGroup(model, !!route) + ' · ' : '') +
+    'Preservation uses prompt guidance. Details may change.' +
+    ($('upscale-tiled').checked ? ' Tiles take longer and may show seams.' : '');
+}
+async function sendImageToAiUpscale(item) {
+  const current = getActiveModelRecord();
+  if (!state.lastModelByMode['AI Upscale'] && current?.capabilities.ai_upscale && !current.capabilities.required_file) {
+    state.lastModelByMode['AI Upscale'] = current.model_type;
+  }
+  await sendImageToTask(item, 'image', 'AI Upscale', 'image_guide', false, true);
+  if (isUpscale()) {
+    $('upscale-controls').scrollIntoView({block:'center'});
+    $('neg-prompt-input').classList.add('hidden');
+    $('prompt-input').value = '';
+    $('neg-prompt-input').value = '';
+    saveDraft();
+  }
+}
+
+function loadImageSize(path) {
+  return new Promise((resolve) => {
+    const img = new Image();
+    img.onload = () => resolve([img.naturalWidth, img.naturalHeight]);
+    img.onerror = () => resolve(null);
+    img.src = 'api/file?path=' + encodeURIComponent(path);
+  });
+}
+
+async function sendImageToTask(item, mode, taskName, slot, openMask = false, clearOthers = false) {
   if (!item || !task) return;
   const capKey = slotCapKey(slot, [taskName]);
   if (!modelsForMode(mode).some(m => m.capabilities[capKey])) {
@@ -3031,9 +4081,21 @@ async function sendImageToTask(item, mode, taskName, slot, openMask = false) {
   setFocus(false);
   showComposer(true);
   await setMode(mode, taskName);
+  if (task?.[0] !== taskName) return;
+  const priorSource = slot === 'image_refs' ? state.attachments.image_refs[0] : state.attachments[slot];
+  if (clearOthers || priorSource?.path !== item.path) {
+    if (sourceFraming()) $('image-framing').value = 'source';
+    if (sourceFraming() || taskName === 'Outpaint image') clearExactSize();
+    // A fresh setup for this picture: stale inputs from the task draft
+    // (an old mask, guide or references) must not hijack the generation.
+    state.attachments = { image_refs: [] };
+    state.restored = undefined;
+    state.referenceMode = '';
+  }
   const file = { path: item.path, name: item.name };
-  if (slot === 'image_refs') state.attachments.image_refs = [file];
+  if (slot === 'image_refs') state.attachments.image_refs.splice(0, 1, file);
   else setAttachment(state.attachments, slot, file);
+  renderTaskControls();
   inputsChanged();
   if ($('lightbox').open) $('lightbox').close();
   if (openMask) openMaskPainter();
@@ -3098,12 +4160,34 @@ function drawCropCanvas() {
     ctx.fillRect(hx - 4, hy - 4, 8, 8);
     ctx.strokeRect(hx - 4, hy - 4, 8, 8);
   }
-  $('crop-size-readout').textContent = `${Math.round(rect.w)} × ${Math.round(rect.h)} px`;
+  $('crop-size-readout').textContent = `${cropState.natW} × ${cropState.natH} → ${Math.round(rect.w)} × ${Math.round(rect.h)} px`;
+  if (!cropState.custom) {
+    $('crop-width').value = Math.round(rect.w);
+    $('crop-height').value = Math.round(rect.h);
+  }
+  updateCropOutput();
+}
+
+function updateCropOutput() {
+  const w = $('crop-width'), h = $('crop-height');
+  const rect = cropState.rect;
+  if ($('crop-lock').checked && cropState.custom) {
+    if (cropState.custom === 'height') w.value = Math.max(1, Math.round(+h.value * Math.round(rect.w) / Math.round(rect.h)));
+    else h.value = Math.max(1, Math.round(+w.value * Math.round(rect.h) / Math.round(rect.w)));
+  }
+  const valid = w.value && h.value && w.validity.valid && h.validity.valid && w.value*h.value <= 100000000;
+  $('crop-note').textContent = !valid ? 'Enter whole pixel sizes up to 100 MP.' :
+    !$('crop-lock').checked ? 'Unlocked dimensions can stretch the image.' :
+    w.value > Math.round(rect.w) ? 'Standard resize. Use AI Upscale for new detail.' : 'Drag corners to crop. Saves a new PNG.';
+  return valid;
 }
 
 function openCropDialog(item) {
   if (!item || item.kind !== 'image') return;
   cropState.item = item;
+  cropState.custom = null;
+  cropState.drag = null;
+  $('crop-lock').checked = true;
   cropState.aspect = null;
   for (const btn of document.querySelectorAll('#crop-aspect-btns button')) {
     const active = btn.dataset.cropAspect === '';
@@ -3131,6 +4215,16 @@ function openCropDialog(item) {
 
 function setupCropDialog() {
   const canvas = $('crop-canvas');
+  for (const axis of ['width','height']) $('crop-' + axis).oninput = () => {
+    cropState.custom = axis;
+    updateCropOutput();
+  };
+  $('crop-lock').onchange = updateCropOutput;
+  $('crop-reset').onclick = () => {
+    cropState.custom = null;
+    $('crop-lock').checked = true;
+    document.querySelector('[data-crop-aspect=""]').click();
+  };
   const toNat = (e) => {
     const box = canvas.getBoundingClientRect();
     return {
@@ -3212,11 +4306,12 @@ function setupCropDialog() {
   canvas.addEventListener('pointerup', endDrag);
   canvas.addEventListener('pointercancel', endDrag);
 
-  async function runCrop(animateAfter) {
+  async function runCrop(next) {
     const item = cropState.item;
     if (!item) return;
-    const saveBtn = $('crop-save-btn'), animBtn = $('crop-animate-btn');
-    saveBtn.disabled = animBtn.disabled = true;
+    if (!updateCropOutput()) return;
+    const buttons = [...$('crop-dialog').querySelectorAll('button:not(:disabled)')];
+    buttons.forEach(b => b.disabled = true);
     try {
       const { x, y, w, h } = cropState.rect;
       const cropped = await api('api/gallery/crop', {
@@ -3229,25 +4324,29 @@ function setupCropDialog() {
           y: Math.round(y),
           width: Math.round(w),
           height: Math.round(h),
+          output_width: +$('crop-width').value,
+          output_height: +$('crop-height').value,
         }),
       });
       $('crop-dialog').close();
       if ($('lightbox').open) $('lightbox').close();
       await refreshGallery(cropped.name);
-      if (animateAfter) {
+      if (next === 'edit') await openEditor(cropped, 'AI Edit');
+      else if (next === 'animate') {
         await sendImageToTask(cropped, 'video', 'Animate an image', 'image_start');
         toast('Cropped image set as Start Frame.');
       } else {
         toast('Saved cropped image.');
       }
     } catch (err) {
-      toast(err.message, 'error');
+      $('crop-note').textContent = err.message;
     } finally {
-      saveBtn.disabled = animBtn.disabled = false;
+      buttons.forEach(b => b.disabled = false);
     }
   }
   $('crop-save-btn').onclick = () => runCrop(false);
-  $('crop-animate-btn').onclick = () => runCrop(true);
+  $('crop-edit-btn').onclick = () => runCrop('edit');
+  $('crop-animate-btn').onclick = () => runCrop('animate');
 }
 
 async function sendVideoToTask(item, taskName, slot) {
@@ -3404,8 +4503,9 @@ function renderUpscaleOptions(list) {
       cards.appendChild(card);
     }
   }
-  const first = cards.querySelector('.upscale-card');
-  if (first) first.click();
+  const installed = upscaleTarget?.kind === 'image' && cards.querySelector('.upscale-installed')?.closest('.upscale-card');
+  (installed || cards.querySelector('.upscale-card'))?.click();
+  cards.scrollTop = 0;
 }
 let upscaleTarget = null;
 let postprocessCatalog = null;
@@ -3419,9 +4519,11 @@ async function openUpscaleDialog(item) {
     postprocessCatalog = catalog;
     const list = postprocessCatalog[item.kind] || [];
     if (!list.length) return toast(`No enabled upscalers found for ${item.kind}.`, 'error');
-    $('upscale-target-name').textContent = item.name;
+    $('processor-search').value = '';
+    $('processor-installed').checked = false;
+    $('upscale-target-name').textContent = [item.dimensions, item.name].filter(Boolean).join(' · ');
     renderUpscaleOptions(list);
-    renderUpscaleParams(list);
+    filterProcessors();
     $('upscale-dialog').showModal();
   } catch (err) {
     toast(err.message, 'error');
@@ -3434,6 +4536,7 @@ function renderUpscaleParams(list) {
   const qualityLine = guide?.quality
     ? 'Quality ' + '★'.repeat(guide.quality) + '☆'.repeat(5 - guide.quality) + (guide.quality === 5 ? ' — among the best quality available. ' : '. ')
     : '';
+  $('upscale-run-btn').textContent = proc?.download_needed ? 'Download & run' : 'Run';
   $('upscale-desc').textContent = qualityLine + [guide?.best, proc?.description].filter(Boolean).join(' ');
   const box = $('upscale-params');
   box.innerHTML = '';
@@ -3472,6 +4575,8 @@ function renderUpscaleParams(list) {
       input.type = 'text';
       if (param.default != null) input.value = String(param.default);
     }
+    if (param.name === 'multiplier' && upscaleTarget?.kind === 'image' && param.default == null && param.enum?.includes(2))
+      input.value = '2';
     if (param.description) input.title = param.description;
     if (param.required !== false && input.type !== 'checkbox') input.required = true;
     input.dataset.paramName = param.name;
@@ -3479,16 +4584,51 @@ function renderUpscaleParams(list) {
     wrap.append(title, input);
     box.appendChild(wrap);
   }
+  updateProcessorOutput();
+}
+
+function updateProcessorOutput() {
+  const output = $('processor-output');
+  const scale = Number($('upscale-params').querySelector('[data-param-name="multiplier"]')?.value);
+  const dims = upscaleTarget?.dimensions?.split('x').map(Number);
+  output.textContent = '';
+  if (scale && dims && upscaleTarget.kind === 'image') {
+    output.textContent = dims.join(' × ') + ' → ≈ ' + dims.map(d => Math.round(d * scale)).join(' × ') +
+      (scale === 1 ? ' · No enlargement' : ' px');
+  }
+}
+
+function filterProcessors() {
+  const query = $('processor-search').value.trim().toLowerCase();
+  const cards = [...$('upscale-cards').querySelectorAll('.upscale-card')];
+  let visible = 0;
+  for (const card of cards) {
+    const show = (!$('processor-installed').checked || card.querySelector('.upscale-installed')) &&
+      card.textContent.toLowerCase().includes(query);
+    card.classList.toggle('hidden', !show);
+    if (show) visible++;
+  }
+  for (const head of $('upscale-cards').querySelectorAll('.upscale-group-head')) {
+    let card = head.nextElementSibling;
+    while (card?.matches('.upscale-card.hidden')) card = card.nextElementSibling;
+    head.classList.toggle('hidden', !card?.matches('.upscale-card'));
+  }
+  if (!cards.some(card => card.matches('.selected:not(.hidden)'))) cards.find(card => !card.classList.contains('hidden'))?.click();
+  $('processor-count').textContent = visible ? visible + ' of ' + cards.length + ' processors' : 'No matches. Clear search or Installed only.';
+  $('upscale-run-btn').disabled = !visible;
+  for (const id of ['upscale-params','upscale-desc','processor-output']) $(id).classList.toggle('hidden', !visible);
 }
 
 function setupUpscaleDialog() {
+  $('upscale-params').oninput = updateProcessorOutput;
+  $('processor-search').oninput = $('processor-installed').onchange = filterProcessors;
   $('upscale-process').onchange = () => {
     if (!upscaleTarget || !postprocessCatalog) return;
     renderUpscaleParams(postprocessCatalog[upscaleTarget.kind] || []);
   };
   $('upscale-form').onsubmit = async (e) => {
     e.preventDefault();
-    if (!upscaleTarget) return;
+    if (!upscaleTarget || $('upscale-run-btn').disabled) return;
     const target = upscaleTarget;
     const processId = $('upscale-process').value;
     const files = [];
@@ -3509,6 +4649,7 @@ function setupUpscaleDialog() {
     const btn = $('upscale-run-btn');
     btn.disabled = true;
     $('upscale-process').disabled = true;
+    $('upscale-cards').inert = $('processor-search').disabled = $('processor-installed').disabled = true;
     try {
       for (const {name,file} of files) {
         if (uploadKind(file) !== 'image') throw Error('Choose a supported reference image.');
@@ -3537,6 +4678,7 @@ function setupUpscaleDialog() {
       else toast(err.message, 'error');
     } finally {
       $('upscale-process').disabled = false;
+      $('upscale-cards').inert = $('processor-search').disabled = $('processor-installed').disabled = false;
       btn.disabled = false;
     }
   };
@@ -3544,16 +4686,31 @@ function setupUpscaleDialog() {
 
 async function init() {
   applyTheme();
-  if (matchMedia('(max-width: 1060px)').matches) {
-    document.querySelector('.workspace').classList.add('inspector-collapsed');
-    $('inspector-toggle').setAttribute('aria-expanded', 'false');
-  }
+  const savedInspector = loadJson('studio.inspectorOpen.v1', null);
+  const openInspector = savedInspector === null ? false : Boolean(savedInspector) && !matchMedia('(max-width: 1060px)').matches;
+  if (!openInspector) showPanel(null, { persist: false });
   setupDialogs();
   bindEvents();
   try {
     refreshGallery();
     const catData = await api('api/catalog');
     state.models = catData.models || [];
+    for (const btn of document.querySelectorAll('[data-image-action="viggle-turbo"]')) btn.disabled = !viggleBase();
+    if (!state.models.some(m => m.capabilities.ai_upscale)) {
+      for (const button of document.querySelectorAll('[data-image-action="ai-upscale"]')) {
+        button.disabled = true;
+        button.title = state.models.some(m => Object.hasOwn(m, 'upscale_route'))
+          ? 'No compatible image editor found' : 'Restart WanGP to load AI Upscale support';
+      }
+    }
+    const actionCaps = {'edit-refs':'ref_images',inpaint:'inpaint',outpaint:'image_outpaint',img2img:'image_edit','to-3d':'ref_images'};
+    for (const button of document.querySelectorAll('[data-image-action]')) {
+      const action = button.dataset.imageAction;
+      if (actionCaps[action]) {
+        button.dataset.capRequired = actionCaps[action];
+        button.dataset.modeRequired = action === 'to-3d' ? '3d' : 'image';
+      }
+    }
     for (const button of document.querySelectorAll('[data-cap-required]')) {
       button.disabled = !modelsForMode(button.dataset.modeRequired).some(m => m.capabilities[button.dataset.capRequired]);
       if (button.disabled) button.title = 'No compatible model available';
