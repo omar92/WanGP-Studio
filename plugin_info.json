@@ -11,7 +11,7 @@
     "tagline": "Task-First Media Studio",
     "description": "Start from what you want to create (Video, Image, Audio, Speech, or 3D), drop your references, pick a compatible model, and fine-tune model-specific settings cleanly.",
     "details": "Works with every installed WanGP model & LoRA",
-    "image": "",
+    "image": "screenshot.png",
     "image_alt": "Studio task-first generator workspace"
   },
   "important": true,

@@ -16,6 +16,8 @@ Manual install: clone this repo into WanGP's `plugins/` folder, enable Studio, a
 
 Tested with WanGP 21.21. No extra Python packages — Studio uses only what WanGP already ships.
 
+![Studio workspace](screenshot.png)
+
 ---
 
 **WanGP Studio** is a task-first creative workspace plugin for Wan2GP mounted at `/studio` (and embedded as the **Studio** tab inside Wan2GP). Instead of choosing an internal model architecture first and hunting through its settings, you start by choosing what you want to create (**Video**, **Image**, **Audio**, **Speech**, or **3D**) and what task you want to perform — Studio automatically matches compatible installed models (prioritizing fast/accelerated models) and adapts your aspect ratio, resolution, duration, and inputs cleanly.
