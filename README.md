@@ -20,7 +20,7 @@ Tested with WanGP 21.21. No extra Python packages — Studio uses only what WanG
 
 ---
 
-**WanGP Studio** is a task-first creative workspace plugin for Wan2GP mounted at `/studio` (and embedded as the **Studio** tab inside Wan2GP). Instead of choosing an internal model architecture first and hunting through its settings, you start by choosing what you want to create (**Video**, **Image**, **Audio**, **Speech**, or **3D**) and what task you want to perform — Studio automatically matches compatible installed models (prioritizing fast/accelerated models) and adapts your aspect ratio, resolution, duration, and inputs cleanly.
+Studio mounts at `/studio` (and as the **Studio** tab inside Wan2GP), automatically prioritizing fast/accelerated compatible models and adapting aspect ratio, resolution, duration, and inputs to your task.
 
 All Studio code lives strictly inside [`plugins/studio/`](.) with **zero changes to core Wan2GP** (`wgp.py`, `models/`, `shared/`).
 
@@ -128,7 +128,7 @@ Quick workflows are grouped under consistent action bars in both the main Previe
 | [`web/index.html`](web/index.html) | Workspace shell, composer panels, preview/lightbox bars, Crop & Mask Painter & Upscale/Preset dialogs |
 | [`web/js/app.js`](web/js/app.js) | Client state, draft persistence, task compatibility, live framing previews, cropper, mask painter |
 | [`web/css/studio.css`](web/css/studio.css) | Responsive light/dark studio styling |
-| [`tests/test_studio.py`](tests/test_studio.py) | Unit & API regression suite (38 tests) |
+| [`tests/test_studio.py`](tests/test_studio.py) | Unit & API regression suite (39 tests) |
 | [`tests/test_studio_ui.py`](tests/test_studio_ui.py) | Optional browser checks against an isolated Studio server and simulated model session |
 | [`AGENTS.md`](AGENTS.md) | AI agent rules requiring doc updates, version bumps, tests, and clean git scoping |
 | [`README.md`](README.md) / [`CHANGELOG.md`](CHANGELOG.md) | User/developer documentation and commit-by-commit version notes |
