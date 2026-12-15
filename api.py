@@ -1,0 +1,276 @@
+# Copyright (c) 2026 WanGP_QOL - part of WanGP, WanGP Community License 2.0 (see LICENSE.txt)
+"""Studio FastAPI web app: serves the UI, model/schema catalog, file uploads, generation queue, gallery, and WebSocket events."""
+from __future__ import annotations
+
+import asyncio
+import json
+import re
+from contextlib import suppress
+from pathlib import Path
+from typing import Any
+
+from fastapi import FastAPI, File, HTTPException, UploadFile, WebSocket, WebSocketDisconnect
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
+from pydantic import BaseModel, Field
+from starlette.concurrency import run_in_threadpool
+
+from .service import SessionUnavailable
+
+WEB = Path(__file__).with_name("web")
+ASSET = re.compile(r"(?:js|css)/[\w.-]+\.(?:js|css)|[\w.-]+\.(?:svg|png|webp|ico)")
+
+
+class GenerateRequest(BaseModel):
+    model_type: str = Field(max_length=200)
+    prompt: str = Field(default="", max_length=20_000)
+    negative_prompt: str = Field(default="", max_length=5_000)
+    aspect: str = "16:9"
+    resolution_tier: str = Field(default="720p", max_length=32)
+    duration_s: float = Field(default=5.0, gt=0, le=600)
+    video_length: int | None = Field(default=None, ge=1, le=20_000)
+    quality: str = "balanced"
+    seed: int = Field(default=-1, ge=-1, le=2**63 - 1)
+    batch_size: int = Field(default=1, ge=1, le=4)
+    preset_id: str | None = Field(default=None, max_length=500)
+    preset_revision: str | None = Field(default=None, max_length=200)
+    attachments: dict[str, Any] = Field(default_factory=dict, max_length=32)
+    preset_lora_edits: list[dict[str, Any]] = Field(default_factory=list, max_length=128)
+    loras: list[Any] = Field(default_factory=list, max_length=32)
+    advanced_overrides: dict[str, Any] = Field(default_factory=dict, max_length=128)
+    image_controls: dict[str, Any] = Field(default_factory=dict, max_length=64)
+    reference_mode: str = ""
+    task_name: str = ""
+    video_edit_mode: str = ""
+    image_edit_mode: str = ""
+    denoising_strength: float | None = Field(default=None, ge=0.05, le=1.0)
+    keep_frames_video_source: int | None = Field(default=None, ge=1, le=2000)
+    video_outpaint_mode: str = ""
+    video_outpaint_ratio: str = ""
+    video_outpaint_margins: str = ""
+
+
+class CropImageRequest(BaseModel):
+    path: str
+    revision: str
+    x: int = Field(ge=0)
+    y: int = Field(ge=0)
+    width: int = Field(ge=16)
+    height: int = Field(ge=16)
+
+
+class GalleryImage(BaseModel):
+    path: str
+    revision: str
+    references: list[str] = Field(default_factory=list)
+    timestamp: float | None = Field(default=None, ge=0.0)
+
+
+class PostprocessRequest(BaseModel):
+    path: str
+    revision: str
+    process_id: str
+    parameters: dict[str, Any] = Field(default_factory=dict)
+
+
+def create_app(service, *, title: str = "WanGP Studio") -> FastAPI:
+    app = FastAPI(title=title)
+
+    @app.exception_handler(SessionUnavailable)
+    async def unavailable(request, error):
+        return JSONResponse({"detail": str(error)}, status_code=503, headers={"Retry-After": "2"})
+
+    @app.get("/", response_class=HTMLResponse)
+    def index():
+        page = (WEB / "index.html").read_text(encoding="utf-8")
+        page = re.sub(
+            r'(href|src)="(assets/)([^"?]+)"',
+            lambda m: f'{m[1]}="{m[2]}{m[3]}?v={(WEB / m[3]).stat().st_mtime_ns}"' if (WEB / m[3]).is_file() else m[0],
+            page,
+        )
+        return HTMLResponse(page, headers={"Cache-Control": "no-cache"})
+
+    @app.get("/assets/{name:path}")
+    def asset(name: str):
+        if not ASSET.fullmatch(name) or not (WEB / name).is_file():
+            raise HTTPException(404)
+        return FileResponse(WEB / name, headers={"Cache-Control": "no-cache"})
+
+    @app.get("/api/catalog")
+    async def catalog():
+        return await run_in_threadpool(service.list_catalog)
+
+    @app.get("/api/models/{model_type}")
+    async def model_schema(model_type: str):
+        try:
+            return await run_in_threadpool(service.model_schema, model_type)
+        except KeyError as error:
+            raise HTTPException(404, error.args[0]) from None
+
+    @app.post("/api/upload")
+    async def upload(file: UploadFile = File(...)):
+        # Stream with a hard cap instead of reading an unbounded upload.
+        from .service import MAX_UPLOAD_BYTES
+
+        chunks = bytearray()
+        while chunk := await file.read(1024 * 1024):
+            chunks.extend(chunk)
+            if len(chunks) > MAX_UPLOAD_BYTES:
+                raise HTTPException(413, f"File is too large (limit {MAX_UPLOAD_BYTES // (1024 * 1024)} MB).")
+        data = bytes(chunks)
+        if not data:
+            raise HTTPException(400, "Uploaded file is empty.")
+        try:
+            return await run_in_threadpool(service.upload_attachment, file.filename or "upload.bin", data)
+        except ValueError as error:
+            raise HTTPException(400, str(error)) from None
+
+    @app.post("/api/output-size")
+    async def output_size(request: GenerateRequest):
+        return await submit(service.preview_output, request)
+
+    @app.post("/api/generate")
+    async def generate(request: GenerateRequest):
+        return await submit(service.generate, request)
+
+    @app.post("/api/enhance")
+    async def enhance(request: GenerateRequest):
+        return await submit(service.enhance, request)
+
+    async def submit(action, request):
+        try:
+            return await run_in_threadpool(action, request.model_dump())
+        except (KeyError, FileNotFoundError) as error:
+            raise HTTPException(404, str(error)) from None
+        except PermissionError as error:
+            raise HTTPException(403, str(error)) from None
+        except (ValueError, TypeError) as error:
+            raise HTTPException(400, str(error)) from None
+
+    @app.get("/api/jobs")
+    def jobs():
+        return {"jobs": service.list_jobs()}
+
+    @app.post("/api/jobs/{job_id}/cancel")
+    def cancel_job(job_id: str):
+        try:
+            return service.cancel_job(job_id)
+        except KeyError as error:
+            raise HTTPException(404, error.args[0]) from None
+
+    @app.get("/api/gallery")
+    async def gallery(limit: int = 60):
+        limit = max(1, min(int(limit), 200))
+        return {"items": await run_in_threadpool(service.list_gallery, limit)}
+
+    @app.get("/api/reference-uploads")
+    def reference_uploads():
+        return {"items": service.reference_uploads()}
+
+    @app.post("/api/gallery/crop")
+    def crop_gallery_image(request: CropImageRequest):
+        try:
+            return service.crop_image(request.path, request.revision, request.x, request.y, request.width, request.height)
+        except FileNotFoundError:
+            raise HTTPException(404, "This item is no longer in the gallery.") from None
+        except PermissionError as error:
+            raise HTTPException(403, str(error)) from None
+        except (ValueError, OSError) as error:
+            raise HTTPException(400, str(error)) from None
+
+    @app.post("/api/gallery/{action}")
+    def image_action(action: str, image: GalleryImage):
+        try:
+            if action == "settings":
+                return service.image_settings(image.path, image.revision)
+            if action == "delete":
+                return service.delete_image(image.path, image.revision)
+            if action == "link":
+                return service.link_references(image.path, image.revision, image.references)
+            if action == "last-frame":
+                return service.extract_last_frame(image.path, image.revision)
+            if action == "frame":
+                return service.extract_frame(image.path, image.revision, image.timestamp)
+            raise HTTPException(404)
+        except FileNotFoundError:
+            raise HTTPException(404, "This item is no longer in the gallery.") from None
+        except PermissionError as error:
+            raise HTTPException(403, str(error)) from None
+        except (ValueError, OSError) as error:
+            raise HTTPException(400, str(error)) from None
+        except SessionUnavailable:
+            raise
+        except RuntimeError as error:
+            raise HTTPException(500, str(error)) from None
+
+    @app.get("/api/postprocess/catalog")
+    async def postprocess_catalog():
+        return await run_in_threadpool(service.list_postprocesses)
+
+    @app.post("/api/postprocess")
+    async def postprocess(request: PostprocessRequest):
+        return await submit(service.postprocess, request)
+
+    @app.get("/api/file")
+    def media_file(path: str, download: bool = False):
+        try:
+            file = service.resolve_safe_file(path)
+        except PermissionError as error:
+            raise HTTPException(403, str(error)) from None
+        except FileNotFoundError as error:
+            raise HTTPException(404, str(error)) from None
+        return FileResponse(file, filename=file.name if download else None, headers={"Cache-Control": "no-cache"})
+
+    @app.websocket("/api/events")
+    async def events(socket: WebSocket):
+        await socket.accept()
+        loop = asyncio.get_running_loop()
+        queue: asyncio.Queue = asyncio.Queue(maxsize=256)
+        # Only one queued preview per job. A slow client needs the newest clip,
+        # while progress, completion and gallery events keep their ordering.
+        previews = {}
+
+        def enqueue(event):
+            if event["type"] == "preview":
+                jid = event["id"]
+                if jid in previews:
+                    previews[jid] = event
+                    return
+                if queue.full():
+                    return
+                previews[jid] = event
+                queue.put_nowait({"type": "preview", "id": jid})
+            elif queue.full():
+                # Reconnect and resync instead of silently losing a terminal event.
+                send_task.cancel()
+            else:
+                queue.put_nowait(event)
+
+        async def sender():
+            while True:
+                event = await queue.get()
+                if event["type"] == "preview":
+                    event = previews.pop(event["id"])
+                await socket.send_text(json.dumps(event, default=str))
+
+        async def receiver():
+            async for _ in socket.iter_text():
+                pass
+
+        send_task = asyncio.create_task(sender())
+        recv_task = asyncio.create_task(receiver())
+        unsubscribe = service.subscribe(lambda ev: loop.call_soon_threadsafe(enqueue, ev))
+        try:
+            done, _ = await asyncio.wait([send_task, recv_task], return_when=asyncio.FIRST_COMPLETED)
+            if send_task.cancelled():
+                with suppress(WebSocketDisconnect, RuntimeError):
+                    await socket.close(code=1013)
+            for task in done:
+                with suppress(WebSocketDisconnect, RuntimeError, asyncio.CancelledError):
+                    task.result()
+        finally:
+            unsubscribe()
+            for task in (send_task, recv_task):
+                task.cancel()
+            await asyncio.gather(send_task, recv_task, return_exceptions=True)
+
+    return app

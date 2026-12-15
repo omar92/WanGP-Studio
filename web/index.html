@@ -1,0 +1,597 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>WanGP Studio</title>
+  <link rel="stylesheet" href="assets/css/studio.css">
+</head>
+<body>
+  <div class="studio-shell">
+    <header class="topbar">
+      <div class="topbar-left">
+        <div class="brand">
+          <span class="brand-dot" aria-hidden="true"></span>
+          <span class="brand-name">WanGP Studio</span>
+        </div>
+        <button type="button" id="compose-toggle" class="icon-btn" aria-expanded="true" title="Toggle creation panel">Create</button>
+        <nav class="mode-tabs" id="mode-tabs" aria-label="Media type">
+          <button type="button" class="mode-tab active" data-mode="video">Video</button>
+          <button type="button" class="mode-tab" data-mode="image">Image</button>
+          <button type="button" class="mode-tab" data-mode="audio">Audio</button>
+          <button type="button" class="mode-tab" data-mode="speech">Speech</button>
+          <button type="button" class="mode-tab" data-mode="3d">3D</button>
+        </nav>
+      </div>
+      <div class="topbar-right">
+        <button type="button" id="queue-pill" class="pill-btn" title="Toggle inspector &amp; queue">
+          <span class="pulse-dot" aria-hidden="true"></span>
+          <span id="queue-pill-label">Queue (0)</span>
+        </button>
+        <button type="button" id="inspector-toggle" class="icon-btn" aria-expanded="true" title="Toggle Inspector">Settings</button>
+        <button type="button" id="theme-toggle" class="icon-btn" title="Toggle light/dark theme">Theme</button>
+      </div>
+    </header>
+
+    <div class="workspace">
+    <section class="composer-dock" id="composer-dock">
+      <label class="field-stack task-field">Task
+        <select id="task" aria-label="Creation task"></select>
+      </label>
+      <div class="attachments-bar" id="attachments-bar">
+        <div class="attachment-triggers">
+          <button type="button" class="attach-btn" data-attach-slot="image_start">+ Start Frame</button>
+          <button type="button" class="attach-btn" data-attach-slot="image_end">+ End Frame</button>
+          <button type="button" class="attach-btn" data-attach-slot="image_refs">+ Reference</button>
+          <button type="button" class="attach-btn" data-attach-slot="video_source">+ Source Video</button>
+          <button type="button" class="attach-btn" data-attach-slot="audio_guide">+ Audio</button>
+          <button type="button" class="attach-btn" data-attach-slot="image_guide">+ Source image</button>
+          <button type="button" class="attach-btn" data-attach-slot="image_mask">+ Mask</button>
+          <button type="button" class="attach-btn hidden" id="paint-mask-btn">Paint mask</button>
+          <button type="button" class="attach-btn" data-attach-slot="video_guide">+ Original video</button>
+          <button type="button" class="attach-btn hidden" data-attach-slot="video_mask" title="Use an image or video as a mask">+ Video mask</button>
+          <input type="file" id="attach-file-input" class="sr-only">
+        </div>
+        <div class="attachment-chips" id="attachment-chips"></div>
+        <div class="hidden" id="recover-references">
+          <button type="button" class="small-btn" id="browse-uploads">Previous uploads</button>
+          <button type="button" class="small-btn" id="save-references">Remember references</button>
+          <button type="button" class="small-btn" id="save-set">Save set</button>
+          <select id="ref-sets" aria-label="Load a reference set"></select>
+          <button type="button" class="small-btn" id="remove-set" title="Forget this set without deleting its files">Forget set</button>
+          <div id="previous-uploads"></div>
+        </div>
+      </div>
+
+      <div class="prompt-row">
+        <div class="prompt-inputs">
+          <label for="prompt-input">Prompt</label>
+          <textarea id="prompt-input" rows="2" placeholder="Describe what you want to create… (Ctrl+Enter to generate)"></textarea>
+          <div id="preset-prompts"></div>
+          <input type="text" id="neg-prompt-input" class="neg-input hidden" placeholder="Negative prompt (things to avoid)…">
+        </div>
+        <div class="prompt-actions">
+          <button type="button" id="neg-toggle-btn" class="small-btn" title="Toggle negative prompt">Negative prompt</button>
+          <button type="button" id="enhance-btn" class="small-btn" disabled>✦ Enhance prompt</button>
+          <button type="button" id="undo-enhance" class="small-btn hidden">Undo</button>
+
+        </div>
+      </div>
+
+      <div class="controls-bar">
+        <button type="button" id="model-picker-btn" class="model-btn">
+          <span class="model-btn-tag">Model</span>
+          <span class="model-btn-name" id="active-model-name">Loading models…</span>
+          <span class="model-btn-meta" id="active-model-meta"></span>
+        </button>
+
+        <div class="profile-quick">
+          <button type="button" id="profile-open" disabled>
+            <span class="profile-label">Generation preset <span id="profile-state"></span></span>
+            <strong id="profile-current">Model defaults</strong>
+            <span id="profile-summary"></span>
+          </button>
+          <button type="button" id="profile-save" class="small-btn" title="Create a preset from current settings" disabled>Save as</button>
+        </div>
+        <div id="preset-actions" hidden>
+          <button class="small-btn" id="preset-update">Update preset</button>
+          <button class="small-btn" id="preset-version">Create new version</button>
+          <button class="small-btn" id="preset-diff">View changes</button>
+          <button class="small-btn" id="preset-reset">Reset all</button>
+        </div>
+        <div class="universal-controls" id="universal-controls">
+          <label class="chip-control" data-for-modes="video,image">
+            <span>Aspect</span>
+            <select id="aspect-select">
+              <option value="16:9">16:9</option>
+              <option value="9:16">9:16</option>
+              <option value="1:1">1:1</option>
+              <option value="4:3">4:3</option>
+              <option value="2.39:1">2.39:1</option>
+            </select>
+          </label>
+          <label class="chip-control" data-for-modes="video,image">
+            <span>Size</span>
+            <select id="res-tier-select">
+              <option value="480p">480p</option>
+              <option value="720p" selected>720p</option>
+              <option value="1080p">1080p</option>
+            </select>
+          </label>
+          <label class="chip-control" data-for-modes="video">
+            <span>Length</span>
+            <select id="duration-select">
+              <option value="3">3s</option>
+              <option value="5" selected>5s</option>
+              <option value="8">8s</option>
+              <option value="10">10s</option>
+              <option value="12">12s</option>
+              <option value="15">15s</option>
+            </select>
+          </label>
+          <label class="chip-control">
+            <span>Quality</span>
+            <select id="quality-select">
+              <option value="fast">Fast</option>
+              <option value="balanced" selected>Balanced</option>
+              <option value="high">High</option>
+            </select>
+          </label>
+          <label class="chip-control">
+            <span>Batch</span>
+            <select id="batch-select">
+              <option value="1" selected>1×</option>
+              <option value="2">2×</option>
+              <option value="3">3×</option>
+              <option value="4">4×</option>
+            </select>
+          </label>
+          <label class="chip-control seed-control">
+            <span>Seed</span>
+            <input type="number" id="seed-input" value="-1" min="-1" step="1">
+          </label>
+          <span class="readout muted" id="computed-readout"></span>
+        </div>
+
+        <div id="extend-controls" class="task-subpanel hidden">
+          <label class="chip-control">
+            <span>Overlap frames</span>
+            <input type="number" id="extend-keep-frames" min="1" max="2000" step="1" placeholder="Auto" title="Number of source video frames to condition on (blank = auto)">
+          </label>
+        </div>
+
+        <div id="video-edit-controls" class="task-subpanel hidden">
+          <label class="chip-control">
+            <span>Edit mode</span>
+            <select id="video-edit-mode" aria-label="Video edit mode"></select>
+          </label>
+          <label class="chip-control range-chip">
+            <span>Strength <strong id="video-edit-strength-val">0.75</strong></span>
+            <input type="range" id="video-edit-strength" min="0.05" max="1" step="0.01" value="0.75">
+          </label>
+        </div>
+
+        <div id="video-outpaint-controls" class="task-subpanel outpaint-panel hidden">
+          <div class="outpaint-head">
+            <span class="field-label">Outpaint framing</span>
+            <div class="segmented" role="group" aria-label="Outpaint mode">
+              <button type="button" id="outpaint-mode-ratio" class="small-btn active" aria-pressed="true">Target aspect</button>
+              <button type="button" id="outpaint-mode-margins" class="small-btn" aria-pressed="false">Custom margins</button>
+            </div>
+          </div>
+          <div class="outpaint-body">
+            <div class="outpaint-inputs">
+              <div id="outpaint-ratio-fields" class="outpaint-grid">
+                <label class="chip-control">
+                  <span>Target ratio</span>
+                  <select id="outpaint-ratio" aria-label="Outpaint target aspect ratio">
+                    <option value="16:9">16:9</option>
+                    <option value="9:16">9:16</option>
+                    <option value="1:1">1:1</option>
+                    <option value="4:3">4:3</option>
+                    <option value="2.39:1">2.39:1</option>
+                  </select>
+                </label>
+                <label class="chip-control">
+                  <span>Placement</span>
+                  <select id="outpaint-anchor" aria-label="Original video placement">
+                    <option value="0 0 50 50">Center</option>
+                    <option value="0 0 0 100">Left</option>
+                    <option value="0 0 100 0">Right</option>
+                    <option value="0 100 0 0">Top</option>
+                    <option value="100 0 0 0">Bottom</option>
+                  </select>
+                </label>
+              </div>
+              <div id="outpaint-margin-fields" class="hidden">
+                <div class="outpaint-grid">
+                  <label class="chip-control"><span>Top %</span><input type="number" id="outpaint-top" min="0" max="200" step="5" value="25"></label>
+                  <label class="chip-control"><span>Bottom %</span><input type="number" id="outpaint-bottom" min="0" max="200" step="5" value="25"></label>
+                  <label class="chip-control"><span>Left %</span><input type="number" id="outpaint-left" min="0" max="200" step="5" value="25"></label>
+                  <label class="chip-control"><span>Right %</span><input type="number" id="outpaint-right" min="0" max="200" step="5" value="25"></label>
+                </div>
+                <div class="outpaint-presets">
+                  <button type="button" class="small-btn" data-outpaint-preset="25 25 25 25">+25% all</button>
+                  <button type="button" class="small-btn" data-outpaint-preset="50 50 50 50">+50% all</button>
+                </div>
+              </div>
+            </div>
+            <div class="outpaint-preview-wrap" title="Expanded canvas framing preview">
+              <div class="outpaint-canvas" id="outpaint-preview">
+                <div class="outpaint-inner" id="outpaint-preview-inner">Video</div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+      <div class="submit-area">
+        <div id="attention" role="status"></div>
+        <button type="button" id="generate-btn" class="primary-btn" disabled>Generate</button>
+      </div>
+    </section>
+      <main class="stage" id="stage">
+        <div class="section-head stage-head">
+          <h3 id="preview-title">Preview</h3>
+          <label class="follow"><input type="checkbox" id="follow" checked> Follow generation</label>
+          <button type="button" id="star-result" class="small-btn hidden" aria-label="Favorite result" title="Favorite result">☆</button>
+          <a id="download-result" class="small-btn hidden" download>Save</a>
+          <button type="button" class="small-btn" id="focus-stage" title="Focus preview (Space)">Focus</button>
+        </div>
+        <div class="preview-stage">
+          <div id="preview"></div>
+          <img id="live-preview" class="hidden" alt="Media being generated">
+          <video id="live-preview-video" class="hidden" autoplay loop muted playsinline aria-label="Video being generated"></video>
+          <button type="button" id="live-mini" class="hidden" title="Return to live generation"><img alt="Live preview"><span></span></button>
+          <div class="zoom-tools hidden" id="zoom-tools">
+            <button type="button" id="zoom-out" aria-label="Zoom out">−</button>
+            <button type="button" id="actual" title="Actual pixels">100%</button>
+            <button type="button" id="zoom-in" aria-label="Zoom in">+</button>
+            <button type="button" id="fit">Fit</button>
+            <button type="button" id="wipe" class="hidden">Slider</button>
+          </div>
+          <input id="divider" type="range" min="0" max="100" value="50" class="hidden" aria-label="Comparison divider">
+        </div>
+        <div class="image-actions">
+          <button type="button" id="animate" class="small-btn image-only hidden">Animate</button>
+          <div class="action-menu image-only hidden" id="image-edit-menu">
+            <button type="button" class="small-btn menu-trigger" aria-expanded="false" aria-haspopup="menu">Edit ▾</button>
+            <div class="menu-popover hidden" role="menu">
+              <button type="button" role="menuitem" data-image-action="edit-refs">Edit with references</button>
+              <button type="button" role="menuitem" data-image-action="inpaint">Inpaint (paint mask)</button>
+              <button type="button" role="menuitem" data-image-action="outpaint">Outpaint canvas</button>
+              <button type="button" role="menuitem" data-image-action="img2img">Image to image / Control</button>
+              <button type="button" role="menuitem" data-image-action="to-3d">Turn into 3D</button>
+            </div>
+          </div>
+          <div class="action-menu image-only hidden" id="image-tools-menu">
+            <button type="button" class="small-btn menu-trigger" aria-expanded="false" aria-haspopup="menu">Tools ▾</button>
+            <div class="menu-popover hidden" role="menu">
+              <button type="button" role="menuitem" data-image-action="variation">Variations</button>
+              <button type="button" role="menuitem" data-image-action="upscale">Upscale / Face Refine</button>
+              <button type="button" role="menuitem" data-image-action="crop">Crop &amp; Resize</button>
+            </div>
+          </div>
+          <button type="button" id="extend-video-btn" class="small-btn video-only hidden" title="Continue this video">Extend</button>
+          <div class="action-menu video-only hidden" id="video-edit-menu">
+            <button type="button" class="small-btn menu-trigger" aria-expanded="false" aria-haspopup="menu">Edit ▾</button>
+            <div class="menu-popover hidden" role="menu">
+              <button type="button" role="menuitem" data-video-action="edit">Edit / Restyle video</button>
+              <button type="button" role="menuitem" data-video-action="outpaint">Outpaint canvas</button>
+              <button type="button" role="menuitem" data-video-action="grab-frame">Grab current frame</button>
+              <button type="button" role="menuitem" data-video-action="last-frame">Use last frame</button>
+            </div>
+          </div>
+          <div class="action-menu video-only hidden" id="video-tools-menu">
+            <button type="button" class="small-btn menu-trigger" aria-expanded="false" aria-haspopup="menu">Tools ▾</button>
+            <div class="menu-popover hidden" role="menu">
+              <button type="button" role="menuitem" data-video-action="upscale">Upscale / Interpolate</button>
+            </div>
+          </div>
+          <button type="button" class="small-btn restore-image hidden">Restore settings</button>
+          <button type="button" class="small-btn" id="compare">Compare</button>
+          <button type="button" class="small-btn" id="inspect" disabled>Full size</button>
+          <button type="button" class="small-btn delete-image hidden">Delete</button>
+        </div>
+        <div class="section-head history-head"><h3>History</h3>
+          <button type="button" id="only-stars" class="small-btn" aria-label="Show favorites only" title="Show favorites only" aria-pressed="false">☆</button>
+        <label class="search-wrap" aria-label="Search gallery">
+          <input type="search" id="gallery-search" placeholder="Filter gallery…">
+        </label>
+        <select id="gallery-filter" aria-label="Gallery media filter">
+          <option value="all">All media</option>
+          <option value="video">Videos</option>
+          <option value="image">Images</option>
+          <option value="audio">Audio</option>
+          <option value="3d">3D</option>
+        </select>
+        </div>
+        <div class="gallery-grid" id="gallery-grid"></div>
+        <div class="empty-state hidden" id="gallery-empty">
+          <h2>No results</h2>
+          <p>Clear the filters or write a prompt and press <strong>Generate</strong> (<kbd>Ctrl</kbd>+<kbd>Enter</kbd>).</p>
+        </div>
+      </main>
+
+      <aside class="inspector" id="inspector" aria-label="Model Settings and Queue">
+        <div class="panel-switch">
+          <button type="button" id="settings-tab" aria-pressed="true">Settings</button>
+          <button type="button" id="queue-tab" aria-pressed="false">Queue</button>
+          <button type="button" id="close-panel" aria-label="Close panel">×</button>
+        </div>
+        <section class="inspector-section" id="queue-section">
+          <div class="section-head">
+            <h3>Queue</h3>
+            <span class="muted" id="queue-summary">Idle</span>
+          </div>
+          <div class="job-list" id="job-list"></div>
+        </section>
+
+        <section class="inspector-section">
+          <div class="section-head">
+            <h3>Preset &amp; LoRAs</h3>
+            <button type="button" class="small-btn" id="manage-profiles">Browse</button>
+          </div>
+          <div id="profile-info"></div>
+          <div id="lora-box" class="lora-box">
+            <div class="section-subhead">
+              <span class="field-label">Creative LoRAs</span>
+              <span class="muted" id="lora-support-note"></span>
+            </div>
+            <div class="lora-add-row">
+              <select id="lora-select" aria-label="Choose LoRA"></select>
+              <button type="button" id="lora-add-btn" class="small-btn">Add</button>
+            </div>
+            <div id="active-loras" class="active-loras"></div>
+          </div>
+        </section>
+
+        <section class="inspector-section">
+          <div class="section-head">
+            <div>
+              <h3>Model settings</h3>
+              <span class="muted" id="tier3-model-label">No model selected</span>
+            </div>
+            <div class="section-actions">
+              <span class="badge hidden" id="modified-badge">0 modified</span>
+              <button type="button" id="reset-overrides-btn" class="small-btn">Reset</button>
+            </div>
+          </div>
+          <p class="helper-note">Changes here are remembered per model when you switch models.</p>
+          <div id="tier3-fields" class="tier3-fields"></div>
+        </section>
+      </aside>
+      <div class="grip" id="left-grip" title="Resize creation panel"></div>
+      <div class="grip" id="right-grip" title="Resize settings panel"></div>
+    </div>
+
+
+  </div>
+
+  <dialog id="ref-view" class="studio-dialog" closedby="any" aria-label="Reference preview">
+    <button type="button" class="small-btn" data-close-dialog="ref-view">Close</button>
+    <img alt="Reference preview">
+  </dialog>
+  <div class="toast-stack" id="toast-stack" aria-live="polite"></div>
+
+  <dialog class="studio-dialog" id="profiles" aria-labelledby="profile-title" closedby="any">
+    <div class="dialog-head">
+      <div><h1 id="profile-title">Generation presets</h1><span class="muted" id="profile-model"></span></div>
+      <button type="button" class="small-btn" id="profile-refresh">Refresh</button>
+      <button type="button" class="small-btn" id="profile-new">+ Create</button>
+      <button type="button" class="small-btn" data-close-dialog="profiles">Close</button>
+    </div>
+    <div class="dialog-toolbar">
+      <input type="search" placeholder="Search presets, solvers or LoRAs…" id="profile-search" aria-label="Search presets" autofocus>
+      <select id="profile-filter" aria-label="Preset category">
+        <option value="">All presets</option><option value="accelerator profile">Accelerators</option>
+        <option value="preset">Built-in presets</option><option value="user settings">WanGP user settings</option>
+        <option value="personal">My presets</option><option value="favorites">Favorites</option>
+        <option value="recent">Recently used</option><option value="changed">New and updated</option>
+      </select>
+      <button type="button" class="small-btn" id="profile-import">Import</button>
+      <input type="file" id="profile-file" accept=".json" hidden>
+    </div>
+    <div class="profile-body">
+      <div id="profile-list"></div>
+      <section id="profile-details"></section>
+    </div>
+    <div class="dialog-head profile-footer">
+      <span id="profile-message" role="status"></span>
+      <button type="button" id="apply-profile" class="primary-btn">Apply preset</button>
+    </div>
+  </dialog>
+  <dialog class="studio-dialog" id="profile-editor" aria-labelledby="editor-title">
+    <form id="profile-form">
+      <h2 id="editor-title">Save preset</h2>
+      <label class="field-stack">Name<input id="profile-name" required maxlength="85" autocomplete="off"></label>
+      <label class="field-stack">Notes<textarea id="profile-notes" rows="2" maxlength="500" placeholder="What works well with this preset?"></textarea></label>
+      <p id="profile-base" class="muted"></p>
+      <fieldset id="profile-parts">
+        <legend>Include in this preset</legend>
+        <label><input type="checkbox" value="fields" checked> Model settings</label>
+        <label><input type="checkbox" value="loras" checked> LoRAs and removals</label>
+        <label><input type="checkbox" value="size"> Aspect and size</label>
+        <label><input type="checkbox" value="duration"> Duration</label>
+        <label><input type="checkbox" value="prompt"> Prompts</label>
+        <label><input type="checkbox" value="seed"> Seed</label>
+        <label><input type="checkbox" value="refs"> Reference images</label>
+      </fieldset>
+      <p class="muted">Saved in this browser for the current model. Reference images are stored as links to files in outputs.</p>
+      <div class="section-head">
+        <button type="button" class="small-btn" data-close-dialog="profile-editor">Cancel</button>
+        <button type="submit" class="primary-btn">Save preset</button>
+      </div>
+    </form>
+  </dialog>
+  <!-- Smart Model Picker Dialog -->
+  <dialog id="model-picker" class="studio-dialog model-dialog" closedby="any" aria-labelledby="model-picker-title">
+    <div class="dialog-head">
+      <div>
+        <h1 id="model-picker-title">Select Model</h1>
+        <p class="muted" id="model-picker-subtitle">Filtered for your selected media type and attachments.</p>
+      </div>
+      <button type="button" class="icon-btn" data-close-dialog="model-picker" aria-label="Close model picker">Close</button>
+    </div>
+    <div class="dialog-toolbar">
+      <input type="search" id="model-search-input" placeholder="Search model name, family, speciality…" autofocus>
+      <label class="checkbox-inline"><input type="checkbox" id="installed"> Installed</label>
+      <label class="checkbox-inline"><input type="checkbox" id="favorites"> Favorites</label>
+      <label class="checkbox-inline">
+        <input type="checkbox" id="show-incompatible-toggle">
+        <span>Show incompatible</span>
+      </label>
+    </div>
+    <div class="model-list" id="model-list"></div>
+  </dialog>
+
+  <!-- Media Lightbox Dialog -->
+  <dialog id="lightbox" class="studio-dialog lightbox-dialog" closedby="any" aria-labelledby="lightbox-title">
+    <div class="dialog-head">
+      <h1 id="lightbox-title">Media Preview</h1>
+      <button type="button" class="icon-btn" data-close-dialog="lightbox" aria-label="Close preview">Close</button>
+    </div>
+    <div class="lightbox-body">
+      <div class="lightbox-media" id="lightbox-media"></div>
+      <div class="lightbox-meta">
+        <div id="lightbox-details" class="lightbox-details"></div>
+        <div class="lightbox-actions">
+          <button type="button" id="lb-remix-btn" class="primary-btn">Reuse prompt and seed</button>
+          <button type="button" class="small-btn restore-image">Restore settings</button>
+          <button type="button" class="small-btn delete-image">Delete</button>
+          <button type="button" id="lb-animate-btn" class="small-btn image-only hidden">Animate</button>
+          <div class="action-menu image-only hidden" id="lb-image-edit-menu">
+            <button type="button" class="small-btn menu-trigger" aria-expanded="false" aria-haspopup="menu">Edit ▾</button>
+            <div class="menu-popover hidden" role="menu">
+              <button type="button" role="menuitem" data-image-action="edit-refs">Edit with references</button>
+              <button type="button" role="menuitem" data-image-action="inpaint">Inpaint (paint mask)</button>
+              <button type="button" role="menuitem" data-image-action="outpaint">Outpaint canvas</button>
+              <button type="button" role="menuitem" data-image-action="img2img">Image to image / Control</button>
+              <button type="button" role="menuitem" data-image-action="to-3d">Turn into 3D</button>
+            </div>
+          </div>
+          <div class="action-menu image-only hidden" id="lb-image-tools-menu">
+            <button type="button" class="small-btn menu-trigger" aria-expanded="false" aria-haspopup="menu">Tools ▾</button>
+            <div class="menu-popover hidden" role="menu">
+              <button type="button" role="menuitem" data-image-action="variation">Variations</button>
+              <button type="button" role="menuitem" data-image-action="upscale">Upscale / Face Refine</button>
+              <button type="button" role="menuitem" data-image-action="crop">Crop &amp; Resize</button>
+            </div>
+          </div>
+          <button type="button" id="lb-extend-video-btn" class="small-btn video-only hidden">Extend</button>
+          <div class="action-menu video-only hidden" id="lb-video-edit-menu">
+            <button type="button" class="small-btn menu-trigger" aria-expanded="false" aria-haspopup="menu">Edit ▾</button>
+            <div class="menu-popover hidden" role="menu">
+              <button type="button" role="menuitem" data-video-action="edit">Edit / Restyle video</button>
+              <button type="button" role="menuitem" data-video-action="outpaint">Outpaint canvas</button>
+              <button type="button" role="menuitem" data-video-action="grab-frame">Grab current frame</button>
+              <button type="button" role="menuitem" data-video-action="last-frame">Use last frame</button>
+            </div>
+          </div>
+          <div class="action-menu video-only hidden" id="lb-video-tools-menu">
+            <button type="button" class="small-btn menu-trigger" aria-expanded="false" aria-haspopup="menu">Tools ▾</button>
+            <div class="menu-popover hidden" role="menu">
+              <button type="button" role="menuitem" data-video-action="upscale">Upscale / Interpolate</button>
+            </div>
+          </div>
+          <a id="lb-download-link" class="small-btn" download>Download</a>
+        </div>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- Inpaint Mask Painter Dialog -->
+  <dialog id="mask-painter" class="studio-dialog mask-dialog" aria-labelledby="mask-painter-title">
+    <div class="dialog-head">
+      <h1 id="mask-painter-title">Paint Inpaint Mask</h1>
+      <button type="button" class="icon-btn" data-close-dialog="mask-painter" aria-label="Close mask painter">Close</button>
+    </div>
+    <div class="dialog-toolbar mask-toolbar">
+      <div class="mask-tools-group">
+        <button type="button" id="mask-brush-btn" class="small-btn active" aria-pressed="true">Brush</button>
+        <button type="button" id="mask-eraser-btn" class="small-btn" aria-pressed="false">Eraser</button>
+        <label class="chip-control">
+          <span>Size</span>
+          <input type="range" id="mask-size" min="8" max="140" value="44">
+        </label>
+      </div>
+      <div class="mask-tools-group">
+        <button type="button" id="mask-undo-btn" class="small-btn">Undo</button>
+        <button type="button" id="mask-invert-btn" class="small-btn">Invert</button>
+        <button type="button" id="mask-clear-btn" class="small-btn">Clear</button>
+      </div>
+    </div>
+    <div class="mask-stage">
+      <div class="mask-canvas-wrap" id="mask-canvas-wrap">
+        <canvas id="mask-base-canvas"></canvas>
+        <canvas id="mask-draw-canvas"></canvas>
+      </div>
+    </div>
+    <div class="dialog-head profile-footer">
+      <span class="muted">Paint over areas to regenerate. The red overlay becomes white in the saved mask.</span>
+      <div class="mask-tools-group">
+        <button type="button" class="small-btn" data-close-dialog="mask-painter">Cancel</button>
+        <button type="button" id="mask-apply-btn" class="primary-btn">Apply Mask</button>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- Post-Process / Upscale Dialog -->
+  <dialog id="upscale-dialog" class="studio-dialog upscale-dialog" closedby="any" aria-labelledby="upscale-title">
+    <div class="dialog-head">
+      <div>
+        <h1 id="upscale-title">Upscale &amp; Post-Process</h1>
+        <p class="muted" id="upscale-target-name"></p>
+      </div>
+      <button type="button" class="icon-btn" data-close-dialog="upscale-dialog" aria-label="Close upscale dialog">Close</button>
+    </div>
+    <form id="upscale-form" class="upscale-body">
+      <label class="field-stack">
+        <span class="field-label">Processor</span>
+        <select id="upscale-process"></select>
+      </label>
+      <p class="muted" id="upscale-desc"></p>
+      <div id="upscale-params" class="tier3-fields"></div>
+      <div class="section-head">
+        <button type="button" class="small-btn" data-close-dialog="upscale-dialog">Cancel</button>
+        <button type="submit" id="upscale-run-btn" class="primary-btn">Run</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- Quick Crop & Resize Dialog -->
+  <dialog id="crop-dialog" class="studio-dialog crop-dialog" aria-labelledby="crop-title">
+    <div class="dialog-head">
+      <div>
+        <h1 id="crop-title">Crop &amp; Resize</h1>
+        <p class="muted" id="crop-target-name"></p>
+      </div>
+      <button type="button" class="icon-btn" data-close-dialog="crop-dialog" aria-label="Close crop dialog">Close</button>
+    </div>
+    <div class="dialog-toolbar crop-toolbar">
+      <div class="segmented" id="crop-aspect-btns" role="group" aria-label="Crop aspect ratio">
+        <button type="button" class="small-btn active" data-crop-aspect="" aria-pressed="true">Free</button>
+        <button type="button" class="small-btn" data-crop-aspect="16:9" aria-pressed="false">16:9</button>
+        <button type="button" class="small-btn" data-crop-aspect="9:16" aria-pressed="false">9:16</button>
+        <button type="button" class="small-btn" data-crop-aspect="1:1" aria-pressed="false">1:1</button>
+        <button type="button" class="small-btn" data-crop-aspect="4:3" aria-pressed="false">4:3</button>
+        <button type="button" class="small-btn" data-crop-aspect="2.39:1" aria-pressed="false">2.39:1</button>
+      </div>
+      <span class="muted" id="crop-size-readout"></span>
+    </div>
+    <div class="mask-stage">
+      <canvas id="crop-canvas"></canvas>
+    </div>
+    <div class="dialog-head profile-footer">
+      <span class="muted">Drag to move or drag corners to resize crop box.</span>
+      <div class="mask-tools-group">
+        <button type="button" class="small-btn" data-close-dialog="crop-dialog">Cancel</button>
+        <button type="button" id="crop-save-btn" class="small-btn">Save copy</button>
+        <button type="button" id="crop-animate-btn" class="primary-btn">Crop &amp; Animate</button>
+      </div>
+    </div>
+  </dialog>
+
+  <script type="module" src="assets/js/app.js"></script>
+</body>
+</html>

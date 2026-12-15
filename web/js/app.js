@@ -1,0 +1,3421 @@
+const STORAGE_OVERRIDES = 'studio.overridesByModel.v1';
+const STORAGE_MODELS = 'studio.lastModelByMode.v1';
+const STORAGE_THEME = 'studio.theme.v1';
+
+const STANDARD_RES = {
+  '16:9': { '480p': '832x480', '720p': '1280x720', '1080p': '1920x1088' },
+  '9:16': { '480p': '480x832', '720p': '720x1280', '1080p': '1088x1920' },
+  '1:1': { '480p': '720x720', '720p': '1024x1024', '1080p': '1440x1440' },
+  '4:3': { '480p': '832x624', '720p': '1104x832', '1080p': '1440x1088' },
+  '2.39:1': { '480p': '1152x480', '720p': '1280x544', '1080p': '1920x832' },
+};
+
+const CAP_REQUIREMENTS = [
+  ['image_guide', 'inpaint', 'Source image'],
+  ['image_mask', 'inpaint', 'Mask'],
+  ['video_guide', 'remake', 'Source video'],
+  ['video_mask', 'video_mask', 'Video mask'],
+  ['image_start', 'start_frame', 'Start Frame'],
+  ['image_end', 'end_frame', 'End Frame'],
+  ['image_refs', 'ref_images', 'Reference Images'],
+  ['video_source', 'source_video', 'Source Video'],
+  ['audio_guide', 'audio_drive', 'Audio Drive'],
+];
+
+function slotCapKey(slot, targetTask = task) {
+  if (slot === 'video_guide') {
+    if (targetTask?.[0] === 'Remake a video') return 'remake';
+    if (targetTask?.[0] === 'Outpaint a video') return 'video_outpaint';
+    return 'video_edit';
+  }
+  if (slot === 'image_guide') {
+    if (targetTask?.[0] === 'Outpaint image') return 'image_outpaint';
+    if (targetTask?.[0] === 'Image to image') return 'image_edit';
+    return 'inpaint';
+  }
+  return CAP_REQUIREMENTS.find(row => row[0] === slot)?.[1];
+}
+
+const state = {
+  mode: 'video',
+  models: [],
+  schemas: new Map(),
+  lastModelByMode: loadJson(STORAGE_MODELS, {}),
+  activeModel: null,
+  attachments: { image_start: null, image_end: null, image_refs: [], video_source: null, audio_guide: null },
+  loras: [],
+  presetId: '',
+  overridesByModel: loadJson(STORAGE_OVERRIDES, {}),
+  jobs: [],
+  gallery: [],
+  lightboxItem: null,
+  pendingAttachSlot: 'image_start',
+};
+
+const $ = (id) => document.getElementById(id);
+
+function loadJson(key, fallback) {
+  try {
+    const raw = localStorage.getItem(key);
+    return raw ? JSON.parse(raw) : fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+function saveJson(key, value) {
+  try {
+    localStorage.setItem(key, JSON.stringify(value));
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+async function api(path, opts = {}) {
+  let res = await fetch(path, opts);
+  if (res.status === 503 && !opts.method && (path === 'api/catalog' || path.startsWith('api/models/'))) {
+    toast('Waiting for WanGP to start…');
+    for (let attempt = 0; attempt < 3 && res.status === 503; attempt++) {
+      await new Promise(resolve => setTimeout(resolve, 2000));
+      res = await fetch(path, opts);
+    }
+  }
+  const text = await res.text();
+  let data = null;
+  try {
+    data = text ? JSON.parse(text) : null;
+  } catch {
+    data = text;
+  }
+  if (!res.ok) {
+    const msg = (data && data.detail) || (typeof data === 'string' && data) || `Request failed (${res.status})`;
+    throw new Error(msg);
+  }
+  return data;
+}
+
+function toast(message, kind = 'info') {
+  const el = document.createElement('div');
+  el.className = `toast ${kind === 'error' ? 'error' : ''}`;
+  el.textContent = message;
+  $('toast-stack').appendChild(el);
+  setTimeout(() => el.remove(), 4200);
+}
+
+// Theme preference
+function applyTheme() {
+  const theme = localStorage.getItem(STORAGE_THEME) || 'dark';
+  document.documentElement.dataset.theme = theme;
+  $('theme-toggle').textContent = theme === 'dark' ? 'Dark' : 'Light';
+}
+
+$('theme-toggle').addEventListener('click', () => {
+  const cur = document.documentElement.dataset.theme;
+  const next = cur === 'dark' ? 'light' : 'dark';
+  localStorage.setItem(STORAGE_THEME, next);
+  applyTheme();
+});
+
+// Native <dialog> wiring + light-dismiss fallback when closedBy is unsupported
+function setupDialogs() {
+  document.querySelectorAll('[data-close-dialog]').forEach((btn) => {
+    btn.addEventListener('click', () => $(btn.dataset.closeDialog)?.close());
+  });
+  for (const dialog of document.querySelectorAll('dialog[closedby="any"]')) {
+    dialog.addEventListener('close', () => {
+      dialog.returnValue = '';
+    });
+    if (!('closedBy' in HTMLDialogElement.prototype)) {
+      const outside = (e) => {
+        const r = dialog.getBoundingClientRect();
+        return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
+      };
+      let pressedOutside = false;
+      dialog.addEventListener('pointerdown', (e) => {
+        pressedOutside = outside(e);
+      });
+      dialog.addEventListener('pointerup', (e) => {
+        if (pressedOutside && outside(e)) dialog.close();
+      });
+    }
+  }
+}
+
+const tasks = {
+  video: [
+    ['Text to video', [], ['audio_guide']],
+    ['Animate an image', ['image_start'], ['image_end', 'image_refs', 'audio_guide']],
+    ['First and last frame', ['image_start', 'image_end'], ['audio_guide']],
+    ['Reference to video', ['image_refs'], ['image_start', 'audio_guide']],
+    ['Edit a video', ['video_guide'], ['video_mask', 'image_refs', 'audio_guide']],
+    ['Outpaint a video', ['video_guide'], ['video_mask', 'image_refs', 'audio_guide']],
+    ['Remake a video', ['video_guide', 'image_refs'], ['video_mask', 'audio_guide']],
+    ['Extend a video', ['video_source'], ['image_end', 'audio_guide']],
+    ['Audio-driven video', ['audio_guide'], ['image_start', 'image_refs']],
+  ],
+  image: [
+    ['Text to image', [], []],
+    ['Edit with references', ['image_refs'], []],
+    ['Image to image', ['image_guide'], ['image_refs']],
+    ['Inpaint', ['image_guide', 'image_mask'], []],
+    ['Outpaint image', ['image_guide'], []],
+  ],
+  audio: [['Text to audio', [], []], ['Audio variation', ['audio_guide'], []]],
+  speech: [['Text to speech', [], []], ['Voice reference', ['audio_guide'], []]],
+  '3d': [['Image to 3D', ['image_refs'], []], ['Text to 3D', [], []]],
+};
+const draftFields = ['prompt-input', 'neg-prompt-input', 'aspect-select', 'res-tier-select',
+  'duration-select', 'quality-select', 'seed-input', 'batch-select',
+  'extend-keep-frames', 'video-edit-mode', 'video-edit-strength',
+  'outpaint-ratio', 'outpaint-anchor', 'outpaint-top', 'outpaint-bottom', 'outpaint-left', 'outpaint-right'];
+const initial = Object.fromEntries(draftFields.map(id => [id, $(id).value]));
+const drafts = loadJson('studio.drafts.v2', {});
+const favorites = new Set(loadJson('studio.favorites', []));
+let task;
+let outpaintMode = 'ratio';
+let submitting = false;
+let enhancing = false;
+let undoEnhancement;
+let uploading = 0;
+
+function saveDraft() {
+  if (!task) return;
+  drafts[task[0]] = {
+    attachments: state.attachments,
+    restored: state.restored,
+    outpaintMode,
+    values: Object.fromEntries(draftFields.map(id => [id, $(id).value || $(id).dataset.pending || ''])),
+  };
+  drafts.last = { mode: state.mode, name: task[0] };
+  saveJson('studio.drafts.v2', drafts);
+}
+
+function hasInput(slot) {
+  const input = state.attachments[slot];
+  return slot === 'image_refs' ? input.length > 0 && input.every(item => item.path) : !!input?.path;
+}
+
+function addReference(item, replace = null) {
+  const refs = state.attachments.image_refs;
+  const index = replace ? refs.indexOf(replace) : refs.findIndex(ref => ref.missing);
+  if (index >= 0) refs[index] = item;
+  else refs.push(item);
+}
+
+function modelCompatibility(model) {
+  const caps = model.capabilities;
+  const missing = [];
+  if (task[0] === 'Text to 3D' && caps.ref_images) missing.push('Image reconstruction model');
+  if (caps.required_file) missing.push('Requires a specialized input file');
+  if (caps.remake && !task[1].includes('video_guide')) missing.push('Requires original video');
+  if (!task[1].length && caps.text === false) missing.push('Requires media');
+  for (const [slot, , label] of CAP_REQUIREMENTS) {
+    const key = slotCapKey(slot);
+    if ((task[1].includes(slot) || hasInput(slot)) && !caps[key]) missing.push('No ' + label);
+  }
+  if (caps.single_reference && state.attachments.image_refs.length > 1) missing.push('One reference only');
+  return { compatible: !missing.length, missing };
+}
+
+function isModelAvailable(model) {
+  return model.availability?.status === 'available';
+}
+
+function isFastModel(model) {
+  return Boolean(
+    (model?.accelerated && model.accelerated !== 'none')
+    || /turbo|distill|fast|lightning|flash|schnell/i.test(`${model?.model_type || ''} ${model?.name || ''}`),
+  );
+}
+
+function modelsForMode(mode = state.mode) {
+  return state.models.filter(m => m.media_type === mode);
+}
+
+function pickDefaultModel() {
+  const candidates = modelsForMode().filter(m => modelCompatibility(m).compatible);
+  const remembered = state.lastModelByMode[task[0]];
+  const score = m => 16 * (m.model_type === remembered) + 8 * isModelAvailable(m)
+    + 4 * isFastModel(m) + 2 * favorites.has(m.model_type) + Number(m.availability?.status === 'partial');
+  return candidates.sort((a, b) => score(b) - score(a))[0]?.model_type || null;
+}
+
+function inputsChanged() {
+  saveDraft();
+  rememberWork();
+  const current = getActiveModelRecord();
+  if (!current || !modelCompatibility(current).compatible) {
+    const next = pickDefaultModel();
+    if (next) {
+      selectModel(next, { save: false });
+      toast('Matched ' + getActiveModelRecord().name);
+      return;
+    }
+  }
+  renderAttachmentChips();
+  renderActiveModelBar();
+  renderReadout();
+}
+
+function getActiveModelRecord() {
+  return state.models.find((m) => m.model_type === state.activeModel) || null;
+}
+
+async function selectModel(modelType, { save = true } = {}) {
+  state.activeModel = modelType;
+  if (save && modelType) {
+    state.lastModelByMode[task[0]] = modelType;
+    saveJson(STORAGE_MODELS, state.lastModelByMode);
+  }
+  const tuning = loadJson('studio.tuning.' + modelType, {});
+  state.presetId = tuning.presets?.[task[0]] || '';
+  state.loras = tuning.byTask?.[task[0]] || tuning.loras || [];
+  for (const section of document.querySelectorAll('.inspector-section:not(#queue-section)')) {
+    section.classList.add('hidden');
+  }
+  renderActiveModelBar();
+  renderAttachmentChips();
+  renderTaskControls();
+
+  if (!modelType) {
+    schemaRequest++;
+    state.loadingProfiles = false;
+    renderActiveModelBar();
+    return;
+  }
+  await loadSchema(modelType);
+}
+
+function setMode(mode, name, restoredDraft) {
+  saveDraft();
+  task = tasks[mode].find(t => t[0] === name) || tasks[mode][0];
+  const options = tasks[mode].filter((t) => t[1].every(slot => {
+    const capability = slotCapKey(slot, t);
+    return modelsForMode(mode).some(model => model.capabilities[capability]);
+  }));
+  if (options.length && !options.includes(task)) task = options[0];
+  $('task').replaceChildren(...(options.length ? options : [task]).map(([label]) => new Option(label, label)));
+  $('task').value = task[0];
+  undoEnhancement = null;
+  $('undo-enhance').classList.add('hidden');
+  const draft = restoredDraft || drafts[task[0]];
+  state.restored = draft?.restored;
+  outpaintMode = draft?.outpaintMode || 'ratio';
+  const size = $('res-tier-select');
+  size.querySelector('[data-exact]')?.remove();
+  const exact = draft?.values['res-tier-select'];
+  if (/^\d+x\d+$/.test(exact)) {
+    const option = new Option(exact, exact);
+    option.dataset.exact = 'true';
+    size.add(option);
+  }
+  const dur = $('duration-select');
+  dur.querySelector('[data-exact]')?.remove();
+  const exactDur = draft?.values['duration-select'];
+  if (exactDur && ![...dur.options].some(o => o.value === String(exactDur))) {
+    const option = new Option(Number(Number(exactDur).toFixed(3)) + 's', String(exactDur));
+    option.dataset.exact = 'true';
+    dur.add(option);
+  }
+  state.attachments = structuredClone(draft?.attachments || { image_refs: [] });
+  for (const id of draftFields) $(id).value = draft?.values[id] ?? initial[id];
+  const editSel = $('video-edit-mode');
+  if (draft?.values['video-edit-mode']) editSel.dataset.pending = draft.values['video-edit-mode'];
+  else delete editSel.dataset.pending;
+  $('neg-prompt-input').classList.toggle('hidden', !$('neg-prompt-input').value);
+  $('prompt-input').placeholder = mode === 'speech' ? 'Enter the words to speak…'
+    : mode === 'video' ? 'Describe the scene, movement and camera…' : 'Describe what you want to create…';
+  for (const button of document.querySelectorAll('[data-attach-slot]')) {
+    const slot = button.dataset.attachSlot;
+    button.classList.toggle('hidden', !task[1].includes(slot) && !task[2].includes(slot));
+    button.classList.toggle('required', task[1].includes(slot));
+  }
+  state.mode = mode;
+  document.querySelectorAll('.mode-tab').forEach((btn) => {
+    btn.classList.toggle('active', btn.dataset.mode === mode);
+  });
+  document.querySelectorAll('[data-for-modes]').forEach((el) => {
+    const allowed = el.dataset.forModes.split(',');
+    el.classList.toggle('hidden', !allowed.includes(mode));
+  });
+  renderTaskControls();
+  saveDraft();
+  const nextModel = restoredDraft?.restored.model || pickDefaultModel();
+  return selectModel(nextModel, { save: !!restoredDraft });
+}
+
+function renderActiveModelBar() {
+  const m = getActiveModelRecord();
+  const negative = m?.capabilities.negative !== false;
+  $('quality-select').disabled = Boolean(m?.capabilities.fixed_steps || state.presetId ||
+    state.overridesByModel[tuningKey()]?.num_inference_steps != null);
+  $('quality-select').title = $('quality-select').disabled ? 'Step count set by the model, preset or advanced controls' : '';
+  $('neg-toggle-btn').disabled = !negative;
+  $('neg-prompt-input').disabled = !negative;
+  const missing = CAP_REQUIREMENTS.filter(([slot]) => task[1].includes(slot) && !hasInput(slot));
+  const conflict = m && modelCompatibility(m).missing.join(' · ');
+  const missingMask = state.attachments.video_mask?.missing;
+  const lost = missingMask || state.attachments.image_refs.some(item => item.missing);
+  renderProfileBar();
+  const issue = state.loadingProfiles ? 'Reading presets…' : currentSchema() ? profileFailure(activeProfile()) || (missingLora(activeProfile()) ? 'Remove or replace missing LoRAs in Settings.' : '') : '';
+  const message = issue || (missingMask ? 'Missing video mask · Replace or remove it.' : lost ? 'Missing reference · Select a replacement or remove the missing slot.' :
+    !m ? 'No matching model' : conflict || (missing.length
+    ? 'Add ' + missing.map(row => row[2].toLowerCase()).join(' and ') : ''));
+  $('attention').textContent = uploading ? 'Uploading…' : message;
+  $('enhance-btn').disabled = enhancing || uploading > 0 || !!issue || lost || !state.schemas.has(state.activeModel);
+  $('generate-btn').disabled = Boolean(enhancing || submitting || uploading || message || !state.schemas.has(state.activeModel));
+  $('model-picker-btn').title = m?.description || 'Choose a model';
+  $('active-model-name').textContent = m?.name || 'Choose model';
+  $('active-model-meta').textContent = m ? (isModelAvailable(m) ? 'Installed' : 'Download needed') : '';
+}
+
+function outputRequest() {
+  const taskName = task?.[0] || '';
+  const payload = {
+    model_type: state.activeModel,
+    task_name: taskName,
+    aspect: $('aspect-select').value,
+    resolution_tier: $('res-tier-select').value,
+    video_length: restoredFrames(),
+    duration_s: parseFloat($('duration-select').value || '5'),
+  };
+  if (taskName === 'Outpaint a video' || taskName === 'Outpaint image') {
+    payload.video_outpaint_mode = outpaintMode;
+    if (outpaintMode === 'ratio') {
+      payload.video_outpaint_ratio = $('outpaint-ratio').value;
+      payload.video_outpaint_margins = $('outpaint-anchor').value;
+    } else {
+      const m = ['top', 'bottom', 'left', 'right'].map(side => Math.max(0, parseInt($('outpaint-' + side).value || '0', 10) || 0));
+      payload.video_outpaint_margins = m.join(' ');
+    }
+  }
+  return payload;
+}
+
+let readoutVersion = 0;
+const requestReadout = debounce(async (version, body, fps) => {
+  try {
+    const result = await api('api/output-size', {method:'POST', headers:{'Content-Type':'application/json'}, body});
+    if (version !== readoutVersion) return;
+    const parts = [result.resolution];
+    if (result.adjusted_from) parts.push('Adjusted from ' + result.adjusted_from);
+    if (result.video_length) parts.push(result.video_length + 'f @ ' + fps + 'fps');
+    $('computed-readout').textContent = parts.join(' · ');
+  } catch (err) {
+    if (version === readoutVersion) $('computed-readout').textContent = err.message;
+  }
+}, 80);
+
+function renderReadout() {
+  const version = ++readoutVersion;
+  const model = getActiveModelRecord();
+  $('computed-readout').textContent = '';
+  if (!model || !['image','video'].includes(state.mode)) return;
+  const request = outputRequest();
+  if (request.video_outpaint_mode === 'margins') {
+    const key = state.mode + '_guide';
+    request.attachments = { [key]: state.attachments[key]?.path };
+  }
+  requestReadout(version, JSON.stringify(request), model.fps || 16);
+}
+
+function renderAttachmentChips() {
+  const container = $('attachment-chips');
+  container.innerHTML = '';
+  const model = getActiveModelRecord();
+  const caps = model?.capabilities || {};
+  const recovery = state.restored?.source;
+  document.querySelector('[data-attach-slot="video_mask"]').classList.toggle('hidden',
+    !task[2].includes('video_mask') || !caps.video_mask);
+  $('recover-references').classList.toggle('hidden', ![...task[1], ...task[2]].includes('image_refs'));
+  $('save-references').classList.toggle('hidden', !recovery);
+  $('save-set').disabled = !hasInput('image_refs') || uploading > 0;
+  $('save-references').disabled = !hasInput('image_refs') || !caps.ref_images || uploading > 0;
+  $('paint-mask-btn').classList.toggle('hidden', !(task && task[1].includes('image_mask') && hasInput('image_guide')));
+
+  const addChip = (label, slot, capKey, fileObj, onRemove) => {
+    const chip = document.createElement('span');
+    const ignored = model && !caps[capKey];
+    chip.className = `attach-chip ${ignored ? 'ignored' : ''}`;
+    chip.title = ignored ? `${label} is ignored by ${model.name}` : fileObj.name;
+    chip.innerHTML = `<strong>${label}:</strong> <span>${escapeHtml(fileObj.name)}</span>${ignored ? ' <span class="badge warn">Ignored</span>' : ''}`;
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.setAttribute('aria-label', `Remove ${label}`);
+    btn.textContent = '×';
+    btn.addEventListener('click', onRemove);
+    chip.slotName = slot;
+    chip.attachment = fileObj;
+    if (fileObj.missing) {
+      chip.classList.add('missing');
+      chip.replaceChildren();
+      const replace = document.createElement('button');
+      replace.type = 'button';
+      replace.textContent = slot === 'image_refs' ? 'Missing reference ' + label.split(' ')[1] : 'Missing ' + label;
+      replace.title = 'Choose replacement';
+      replace.onclick = () => {
+        state.pendingReplacement = fileObj;
+        chooseAttachment(slot);
+      };
+      const name = document.createElement('span');
+      name.textContent = fileObj.name;
+      chip.append(replace, name);
+    } else if (slot.startsWith('image')) {
+      const img = document.createElement('img');
+      img.src = 'api/file?path=' + encodeURIComponent(fileObj.path);
+      img.alt = label;
+      img.onerror = () => {
+        if (!chip.isConnected) return;
+        fileObj.missing = true;
+        delete fileObj.path;
+        renderAttachmentChips();
+        renderActiveModelBar();
+        saveDraft();
+      };
+      decorateReference(chip, img, fileObj, slot, label);
+    }
+    chip.appendChild(btn);
+    container.appendChild(chip);
+  };
+
+  for (const [slot, , label] of CAP_REQUIREMENTS) {
+    if (slot === 'image_refs') continue;
+    const capKey = slotCapKey(slot);
+    if (state.attachments[slot]) {
+      addChip(label, slot, capKey, state.attachments[slot], () => {
+        state.attachments[slot] = null;
+        inputsChanged();
+      });
+    }
+  }
+  state.attachments.image_refs.forEach((fileObj, idx) => {
+    addChip(`Ref ${idx + 1}`, 'image_refs', 'ref_images', fileObj, () => {
+      state.attachments.image_refs.splice(idx, 1);
+      inputsChanged();
+    });
+  });
+}
+
+function renderInspectorModel(schema) {
+  $('tier3-model-label').textContent = schema.name || schema.model_type;
+
+  const profile = activeProfile() || defaultProfile;
+  const locked = profile.inherited || profile.files;
+  renderInherited(profile);
+  renderPresetPrompts(profile);
+
+  // LoRAs
+  const loraBox = $('lora-box');
+  const loraSel = $('lora-select');
+  loraSel.innerHTML = '';
+  const supportsLora = Boolean(schema.capabilities?.loras);
+  loraBox.classList.toggle('hidden', !supportsLora);
+  if (supportsLora) {
+    const available = schema.loras || [];
+    $('lora-support-note').textContent = available.length ? `${available.length} available` : 'None installed';
+    for (const name of available) {
+      const opt = document.createElement('option');
+      opt.value = name;
+      opt.textContent = name + (locked.some(f => f.file === name) ? ' (preset)' : '');
+      loraSel.appendChild(opt);
+    }
+    $('lora-add-btn').disabled = available.length === 0;
+  }
+  renderActiveLoras();
+
+  // Tier 3 model-specific fields with per-model memory
+  const overrides = state.overridesByModel[tuningKey()] || {};
+  const container = $('tier3-fields');
+  container.innerHTML = '';
+  const fields = (schema.fields || []).filter(field => !sliderOwns(field.key));
+  if (!fields.length) {
+    container.innerHTML = '<p class="muted">No additional engine settings exposed for this model.</p>';
+  }
+  for (const field of fields) {
+    const hasOverride = Object.prototype.hasOwnProperty.call(overrides, field.key);
+    const base = Object.hasOwn(profile.values,field.key) ? profile.values[field.key] : field.default;
+    const val = hasOverride ? overrides[field.key] : base;
+    const wrap = document.createElement('div');
+    wrap.className = `tier3-field ${hasOverride ? 'modified' : ''}`;
+    const head = document.createElement('div');
+    head.className = 'tier3-head';
+    head.innerHTML = `<label class="field-label" for="t3-${field.key}">${escapeHtml(field.label || field.key)}</label>` +
+      (Object.hasOwn(profile.values,field.key) ? '<span class="badge delta">Preset</span>' : '') +
+      (field.custom ? '<span class="badge">Custom</span>' : '');
+    const undo = document.createElement('button');
+    undo.className = 'small-btn field-undo';
+    undo.textContent = 'Override · Reset to ' + fmt(base);
+    undo.onclick = () => {
+      delete state.overridesByModel[tuningKey()][field.key];
+      saveJson(STORAGE_OVERRIDES,state.overridesByModel);
+      renderInspectorModel(schema); renderActiveModelBar();
+    };
+    head.append(undo);
+    wrap.appendChild(head);
+
+    let input;
+    if (Array.isArray(field.choices) && field.choices.length) {
+      input = document.createElement('select');
+      for (const ch of field.choices) {
+        const opt = document.createElement('option');
+        const [label, value] = Array.isArray(ch) ? ch : [ch, ch];
+        opt.value = String(value);
+        opt.textContent = String(label || '(default)');
+        input.appendChild(opt);
+      }
+      input.value = val == null ? '' : String(val);
+      if (input.selectedIndex < 0) input.add(new Option(fmt(val),val,false,true));
+    } else if (field.type === 'boolean') {
+      input = document.createElement('input');
+      input.type = 'checkbox';
+      input.checked = Boolean(val);
+    } else if (field.type === 'integer' || field.type === 'number') {
+      input = document.createElement('input');
+      input.type = 'number';
+      if (field.min != null) input.min = String(field.min);
+      if (field.max != null) input.max = String(field.max);
+      if (field.step != null) input.step = String(field.step);
+      input.value = val == null ? '' : String(val);
+    } else {
+      input = document.createElement('input');
+      input.type = 'text';
+      input.value = val == null ? '' : String(val);
+    }
+    input.id = `t3-${field.key}`;
+    if (field.type !== 'boolean') input.className = 'tier3-control';
+
+    input.addEventListener('change', () => {
+      const choice = field.choices?.[input.selectedIndex];
+      const nextVal = choice !== undefined ? (Array.isArray(choice) ? choice[1] : choice)
+        : field.type === 'boolean'
+        ? input.checked
+        : field.type === 'integer'
+          ? parseInt(input.value, 10)
+          : field.type === 'number'
+            ? parseFloat(input.value)
+            : input.value;
+      const curMap = { ...(state.overridesByModel[tuningKey()] || {}) };
+      if (nextVal === base || (Number.isNaN(nextVal) && field.type !== 'string')) {
+        delete curMap[field.key];
+        if (Number.isNaN(nextVal)) input.value = base;
+        wrap.classList.remove('modified');
+      } else {
+        curMap[field.key] = nextVal;
+        wrap.classList.add('modified');
+      }
+      if (Object.keys(curMap).length) state.overridesByModel[tuningKey()] = curMap;
+      else delete state.overridesByModel[tuningKey()];
+      saveJson(STORAGE_OVERRIDES, state.overridesByModel);
+      updateModifiedBadge(schema.model_type);
+      renderActiveModelBar();
+    });
+    wrap.appendChild(input);
+    if (field.description) {
+      const desc = document.createElement('div');
+      desc.className = 'muted';
+      desc.textContent = field.description;
+      wrap.appendChild(desc);
+    }
+    container.appendChild(wrap);
+  }
+  updateModifiedBadge(schema.model_type);
+}
+
+function updateModifiedBadge(modelType) {
+  const count = Object.keys(state.overridesByModel[tuningKey()] || {}).filter(k => !sliderOwns(k)).length;
+  const badge = $('modified-badge');
+  badge.textContent = `${count} modified`;
+  badge.classList.toggle('hidden', count === 0);
+}
+
+function renderActiveLoras() {
+  const list = $('active-loras');
+  list.innerHTML = '';
+  const profile = activeProfile();
+  if (profile) for (const f of inheritedRows(profile)) list.appendChild(presetLoraRow(profile, f));
+  state.loras.forEach((entry, idx) => {
+    const row = document.createElement('div');
+    row.className = 'lora-row';
+    row.dataset.origin = activeProfile()?.loras?.some(l => l.file === entry.file) ? 'preset' : 'added';
+    row.innerHTML = `
+      <div class="section-head">
+        <span class="media-title">${escapeHtml(entry.file)}</span>
+        <button type="button" class="small-btn" aria-label="Remove LoRA">×</button>
+      </div>
+      <span class="muted"></span>`;
+    const old = activeProfile()?.loras?.find(l=>l.file===entry.file);
+    const label = row.querySelector('.muted');
+    const update = () => {
+      label.textContent = (!currentSchema().loras.includes(entry.file) ? 'Missing · ' : '') +
+        (old ? 'Preset' : 'Custom') + (state.presetId && old?.multiplier !== entry.multiplier ? ' · Override' : '');
+    };
+    update();
+    if (old) row.classList.add('preset-part');
+    if (Number.isFinite(Number(entry.multiplier)))
+      strengthControls(row,entry.multiplier,v => {entry.multiplier=v; update(); saveTuning();});
+    else label.textContent += ' · Schedule ' + entry.multiplier;
+    if (old) {
+      const reset = document.createElement('button');
+      reset.className = 'small-btn'; reset.textContent = 'Reset to ' + old.multiplier;
+      reset.onclick = () => {entry.multiplier=old.multiplier; renderActiveLoras(); saveTuning();};
+      row.append(reset);
+    }
+    row.querySelector('button').addEventListener('click', () => {
+      state.loras.splice(idx, 1);
+      renderActiveLoras();
+    });
+    list.appendChild(row);
+  });
+}
+
+// Model Picker Dialog
+function openModelPicker() {
+  renderModelPickerList();
+  $('model-picker').showModal();
+  $('model-search-input').focus();
+}
+
+function renderModelPickerList() {
+  const query = $('model-search-input').value.trim().toLowerCase();
+  const showIncompat = $('show-incompatible-toggle').checked;
+  const items = modelsForMode(state.mode)
+    .map((m) => ({ model: m, ...modelCompatibility(m), available: isModelAvailable(m) }))
+    .filter(({ model, compatible }) => {
+      if ($('installed').checked && !isModelAvailable(model)) return false;
+      if ($('favorites').checked && !favorites.has(model.model_type)) return false;
+      if (!showIncompat && !compatible) return false;
+      if (!query) return true;
+      const hay = `${model.name} ${model.model_type} ${model.family_label} ${model.description}`.toLowerCase();
+      return hay.includes(query);
+    })
+    .sort((a, b) => {
+      if (a.compatible !== b.compatible) return a.compatible ? -1 : 1;
+      if (a.available !== b.available) return a.available ? -1 : 1;
+      const fa = isFastModel(a.model), fb = isFastModel(b.model);
+      if (fa !== fb) return fa ? -1 : 1;
+      return String(a.model.name).localeCompare(String(b.model.name));
+    });
+
+  const groupMap = new Map();
+  for (const item of items) {
+    const family = item.model.family_label || item.model.family || 'Other';
+    let group = groupMap.get(family);
+    if (!group) {
+      group = { family, items: [], installedCount: 0, hasActive: false, hasFavorite: false };
+      groupMap.set(family, group);
+    }
+    group.items.push(item);
+    if (item.available) group.installedCount += 1;
+    if (item.model.model_type === state.activeModel) group.hasActive = true;
+    if (favorites.has(item.model.model_type)) group.hasFavorite = true;
+  }
+
+  const groups = [...groupMap.values()].sort((a, b) => {
+    const ai = a.installedCount > 0, bi = b.installedCount > 0;
+    if (ai !== bi) return ai ? -1 : 1;
+    if (a.hasActive !== b.hasActive) return a.hasActive ? -1 : 1;
+    if (a.hasFavorite !== b.hasFavorite) return a.hasFavorite ? -1 : 1;
+    return a.family.localeCompare(b.family);
+  });
+
+  $('model-picker-subtitle').textContent =
+    `${items.length} ${state.mode} model(s) across ${groups.length} ${groups.length === 1 ? 'family' : 'families'}`;
+
+  const list = $('model-list');
+  list.innerHTML = '';
+  for (const group of groups) {
+    const details = document.createElement('details');
+    details.className = 'model-group';
+    details.open = Boolean(
+      query || $('installed').checked || $('favorites').checked
+      || group.hasActive || group.installedCount > 0 || groups.length <= 2,
+    );
+    const summary = document.createElement('summary');
+    summary.className = 'model-group-head';
+    const countLabel = group.installedCount > 0
+      ? `${group.installedCount} installed / ${group.items.length}`
+      : `${group.items.length}`;
+    summary.innerHTML = `<span class="model-group-title">${escapeHtml(group.family)}</span>` +
+      `<span class="badge ${group.installedCount > 0 ? 'ok' : ''}">${escapeHtml(countLabel)}</span>`;
+    const grid = document.createElement('div');
+    grid.className = 'model-group-grid';
+
+    for (const { model, compatible, missing, available } of group.items) {
+      const card = document.createElement('button');
+      card.type = 'button';
+      card.className = `model-card ${model.model_type === state.activeModel ? 'selected' : ''} ${compatible ? '' : 'incompatible'}`;
+      const caps = model.capabilities || {};
+      const badges = [];
+      if (caps.start_frame) badges.push('<span class="badge">Start</span>');
+      if (caps.end_frame) badges.push('<span class="badge">End</span>');
+      if (caps.ref_images) badges.push('<span class="badge">Refs</span>');
+      if (caps.audio_drive) badges.push('<span class="badge">Audio</span>');
+      if (caps.video_edit) badges.push('<span class="badge">V2V Edit</span>');
+      if (caps.image_edit) badges.push('<span class="badge">Img2Img</span>');
+      if (caps.video_outpaint || caps.image_outpaint) badges.push('<span class="badge">Outpaint</span>');
+      if (caps.loras) badges.push('<span class="badge">LoRA</span>');
+      if (model.accelerated && model.accelerated !== 'none') badges.push('<span class="badge ok">Fast</span>');
+      if (!available) badges.push('<span class="badge warn">Download needed</span>');
+      if (!compatible) badges.push(`<span class="badge warn">${escapeHtml(missing.join(', '))}</span>`);
+      card.innerHTML = `
+        <div class="media-title">${escapeHtml(model.name || model.model_type)}</div>
+        <div class="model-badges">${badges.join('')}</div>
+      `;
+      card.addEventListener('click', () => {
+        selectModel(model.model_type);
+        $('model-picker').close();
+      });
+      const star = document.createElement('button');
+      star.type = 'button';
+      star.className = 'small-btn star';
+      star.textContent = favorites.has(model.model_type) ? '★' : '☆';
+      star.title = 'Toggle favorite';
+      star.onclick = () => {
+        if (favorites.has(model.model_type)) favorites.delete(model.model_type);
+        else favorites.add(model.model_type);
+        saveJson('studio.favorites', [...favorites]);
+        renderModelPickerList();
+      };
+      const row = document.createElement('div');
+      row.className = 'model-row';
+      row.append(card, star);
+      grid.appendChild(row);
+    }
+
+    details.append(summary, grid);
+    list.appendChild(details);
+  }
+  if (!groups.length) list.textContent = 'No matching models. Try clearing a filter.';
+}
+
+// Gallery & Lightbox
+let previewItem;
+let compareItem;
+function isLivePreviewVisible() {
+  return !$('live-preview').classList.contains('hidden') || !$('live-preview-video').classList.contains('hidden');
+}
+
+function renderLivePreview() {
+  const active = state.jobs.find(j => j.preview && isActiveJob(j));
+  const job = $('follow').checked && active;
+  const mini = $('live-mini');
+  mini.classList.toggle('hidden', !active || !!job);
+  if (active && !job) {
+    const poster = mini.querySelector('img');
+    poster.classList.toggle('hidden', !active.preview.image);
+    if (active.preview.image) poster.src = active.preview.image;
+    else poster.removeAttribute('src');
+    mini.querySelector('span').textContent = 'Live · ' + active.progress + '%';
+  } else mini.querySelector('img').removeAttribute('src');
+  const image = $('live-preview');
+  const liveVideo = $('live-preview-video');
+  const showVideo = !!(job && job.preview && job.preview.video);
+  image.classList.toggle('hidden', !job || showVideo);
+  liveVideo.classList.toggle('hidden', !showVideo);
+  const kind = !job ? previewItem?.kind : null;
+  document.querySelectorAll('.image-actions .image-only').forEach(button => {
+    button.classList.toggle('hidden', kind !== 'image');
+  });
+  document.querySelectorAll('.image-actions .video-only').forEach(button => {
+    button.classList.toggle('hidden', kind !== 'video');
+  });
+  if (kind !== 'video') closeActionMenus();
+  document.querySelectorAll('.image-actions .restore-image, .image-actions .delete-image').forEach(button => {
+    button.classList.toggle('hidden', !kind);
+  });
+  for (const id of ['star-result', 'download-result']) $(id).classList.toggle('hidden', !!job || !previewItem);
+  if (previewItem) {
+    $('download-result').href = 'api/file?download=true&path=' + encodeURIComponent(previewItem.path);
+    $('star-result').textContent = starred.has(previewItem.path) ? '★' : '☆';
+  }
+  $('preview-title').textContent = job ? `Generating · ${job.progress}%` : 'Preview';
+  $('inspect').disabled = $('compare').disabled = !!job || !previewItem;
+  updateView();
+  if (!showVideo && liveVideo.hasAttribute('src')) {
+    liveVideo.pause();
+    liveVideo.removeAttribute('src');
+    liveVideo.removeAttribute('poster');
+    liveVideo.load();
+  }
+  if (!job || showVideo) image.removeAttribute('src');
+  if (!job) return;
+  if (showVideo) {
+    if (job.preview.image) liveVideo.poster = job.preview.image;
+    else liveVideo.removeAttribute('poster');
+    if (liveVideo.getAttribute('src') !== job.preview.video) {
+      liveVideo.src = job.preview.video;
+      liveVideo.play().catch(() => {});
+    }
+  } else if (image.getAttribute('src') !== job.preview.image) image.src = job.preview.image;
+  $('preview').querySelectorAll('video:not(#live-preview-video), audio').forEach(el => el.pause());
+}
+
+function preview(item) {
+  previewItem = item;
+  const panel = $('preview');
+  panel.replaceChildren();
+  panel.classList.remove('wiping');
+  fitView();
+  renderLivePreview();
+  $('compare').disabled = isLivePreviewVisible() || (!compareItem && !item);
+  $('compare').textContent = compareItem ? 'Exit comparison' : 'Compare';
+  if (!item) {
+    panel.textContent = state.gallery.length ? 'No matching media' : 'Your preview will appear here';
+    return;
+  }
+  if (compareItem?.path === item.path) compareItem = item;
+  for (const source of new Set([compareItem, item])) {
+    if (!source) continue;
+    const url = 'api/file?path=' + encodeURIComponent(source.path);
+    const kind = { image: 'img', audio: 'audio', video: 'video' }[source.kind];
+    const element = document.createElement(kind || 'a');
+    if (kind) {
+      element.src = url;
+      element.controls = true;
+      element.alt = source.name;
+    } else {
+      element.href = url + '&download=1';
+      element.textContent = source.name;
+    }
+    if (kind === 'img') {
+      const frame = document.createElement('div');
+      frame.className = 'image-frame';
+      element.onload = updateView;
+      element.draggable = false;
+      frame.append(element);
+      panel.append(frame);
+    } else panel.append(element);
+  }
+  updateView();
+  for (const card of $('gallery-grid').children) {
+    card.classList.toggle('selected', card.dataset.id === item.id || card.dataset.id === compareItem?.id);
+  }
+}
+
+const KIND_ICONS = {
+  video: '<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M8 5.5v13l11-6.5z"/></svg>',
+  image: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="2"/><circle cx="8.5" cy="10" r="1.6" fill="currentColor" stroke="none"/><path d="M3 17l5-4 4 3 3-2 6 4"/></svg>',
+  audio: '<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="3" y="10" width="2.4" height="4" rx="1.2"/><rect x="7.5" y="7" width="2.4" height="10" rx="1.2"/><rect x="12" y="4" width="2.4" height="16" rx="1.2"/><rect x="16.5" y="8" width="2.4" height="8" rx="1.2"/><rect x="21" y="10.5" width="2" height="3" rx="1"/></svg>',
+  '3d': '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" aria-hidden="true"><path d="M12 3l8 4.5v9L12 21l-8-4.5v-9z"/><path d="M12 12l8-4.5M12 12L4 7.5M12 12v9"/></svg>',
+};
+const KIND_LABELS = { video: 'Video', image: 'Image', audio: 'Audio', '3d': '3D' };
+
+function renderGallery() {
+  const grid = $('gallery-grid');
+  const query = $('gallery-search').value.trim().toLowerCase();
+  const kindFilter = $('gallery-filter').value;
+  const items = state.gallery.filter((item) => {
+    if ($('only-stars').getAttribute('aria-pressed') === 'true' && !starred.has(item.path)) return false;
+    if (kindFilter !== 'all' && item.kind !== kindFilter) return false;
+    if (!query) return true;
+    const hay = `${item.name} ${item.settings?.prompt || ''} ${item.settings?.model_type || ''}`.toLowerCase();
+    return hay.includes(query);
+  });
+  $('gallery-empty').classList.toggle('hidden', items.length > 0);
+  grid.innerHTML = '';
+
+  for (const item of items) {
+    const card = document.createElement('article');
+    card.className = 'media-card';
+    card.dataset.id = item.id;
+    card.tabIndex = 0;
+    if (item.kind === 'image' || item.kind === 'video') {
+      card.draggable = true;
+      card.ondragstart = e => e.dataTransfer.setData('application/x-studio-gallery', item.path);
+    }
+    const url = `api/file?path=${encodeURIComponent(item.path)}`;
+    const thumb = document.createElement('div');
+    thumb.className = 'media-thumb';
+    if (item.kind === 'video') {
+      const video = document.createElement('video');
+      video.src = url;
+      video.muted = true;
+      video.loop = true;
+      video.playsInline = true;
+      video.preload = 'metadata';
+      card.addEventListener('mouseenter', () => video.play().catch(() => {}));
+      card.addEventListener('mouseleave', () => {
+        video.pause();
+        video.currentTime = 0;
+      });
+      thumb.appendChild(video);
+    } else if (item.kind === 'image') {
+      const img = document.createElement('img');
+      img.src = url;
+      img.draggable = false;
+      img.alt = item.name;
+      img.loading = 'lazy';
+      thumb.appendChild(img);
+    } else {
+      thumb.innerHTML = `<span class="badge">${escapeHtml(item.kind.toUpperCase())}</span>`;
+    }
+    const kindIcon = document.createElement('span');
+    kindIcon.className = 'kind-icon';
+    kindIcon.title = KIND_LABELS[item.kind] || item.kind;
+    kindIcon.setAttribute('aria-label', kindIcon.title);
+    kindIcon.innerHTML = KIND_ICONS[item.kind] || KIND_ICONS.image;
+    thumb.appendChild(kindIcon);
+    const foot = document.createElement('div');
+    foot.className = 'media-card-foot';
+    foot.innerHTML = `
+      <span class="media-title" title="${escapeHtml(item.settings?.prompt || item.name)}">${escapeHtml(item.settings?.prompt || item.name)}</span>
+      <span class="badge">${escapeHtml(item.settings?.model_type || item.kind)}</span>
+    `;
+    card.append(thumb, foot);
+    card.addEventListener('click', () => previewItem === item && !isLivePreviewVisible() ? openLightbox(item) : browse(item));
+    card.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        openLightbox(item);
+      }
+    });
+    grid.appendChild(card);
+  }
+  visibleItems = items;
+  const selected = items.find(item => item.path === previewItem?.path);
+  if (selected && selected.revision === previewItem.revision &&
+      $('preview').childElementCount === (compareItem && compareItem.path !== selected.path ? 2 : 1)) {
+    previewItem = selected;
+    for (const card of grid.children) card.classList.toggle('selected', [selected.id, compareItem?.id].includes(card.dataset.id));
+  } else preview(selected || items[0]);
+}
+
+function openLightbox(item) {
+  state.lightboxItem = item;
+  const url = `api/file?path=${encodeURIComponent(item.path)}`;
+  $('lightbox-title').textContent = item.name;
+  const media = $('lightbox-media');
+  media.innerHTML = '';
+  if (item.kind === 'video') {
+    const v = document.createElement('video');
+    v.src = url;
+    v.controls = true;
+    v.autoplay = true;
+    v.loop = true;
+    media.appendChild(v);
+  } else if (item.kind === 'image') {
+    const img = document.createElement('img');
+    img.src = url;
+    img.alt = item.name;
+    media.appendChild(img);
+  } else if (item.kind === 'audio') {
+    const a = document.createElement('audio');
+    a.src = url;
+    a.controls = true;
+    media.appendChild(a);
+  } else {
+    media.innerHTML = `<span class="badge">${escapeHtml(item.name)}</span>`;
+  }
+
+  const s = item.settings || {};
+  $('lightbox-details').innerHTML = `
+    <div><strong>Model:</strong> ${escapeHtml(s.model_type || 'Unknown')}</div>
+    ${s.resolution ? `<div><strong>Resolution:</strong> ${escapeHtml(s.resolution)}</div>` : ''}
+    ${s.seed != null ? `<div><strong>Seed:</strong> ${escapeHtml(String(s.seed))}</div>` : ''}
+    ${s.prompt ? `<div><strong>Prompt:</strong><p class="muted">${escapeHtml(s.prompt)}</p></div>` : ''}
+  `;
+  const isImage = item.kind === 'image';
+  const isVideo = item.kind === 'video';
+  document.querySelectorAll('#lightbox .video-only').forEach(button => {
+    button.classList.toggle('hidden', !isVideo);
+  });
+  document.querySelectorAll('#lightbox .image-only').forEach(button => {
+    button.classList.toggle('hidden', !isImage);
+  });
+  closeActionMenus();
+  $('lb-download-link').href = `${url}&download=1`;
+  $('lightbox').showModal();
+}
+
+// Jobs / Queue rendering
+function renderJobs() {
+  renderLivePreview();
+  const active = state.jobs.filter(isActiveJob);
+  const activeCount = active.length;
+  $('queue-pill-label').textContent = `Queue (${activeCount})`;
+  $('queue-pill').classList.toggle('active', activeCount > 0);
+  $('queue-summary').textContent = activeCount > 0 ? `${activeCount} active` : 'Idle';
+
+  const list = $('job-list');
+  list.innerHTML = '';
+  if (!state.jobs.length) {
+    list.innerHTML = '<div class="muted">No jobs submitted yet.</div>';
+    return;
+  }
+  const recent = state.jobs.filter(j => !isActiveJob(j)).slice(0, 8);
+  for (const job of [...active, ...recent]) {
+    const card = document.createElement('div');
+    card.className = 'job-card';
+    const isActive = isActiveJob(job);
+    card.innerHTML = `
+      <div class="job-head">
+        <strong class="media-title">${escapeHtml(job.model_name || job.model_type)}</strong>
+        <span class="badge ${job.status === 'error' ? 'warn' : job.status === 'done' ? 'ok' : ''}">${escapeHtml(job.status)}</span>
+      </div>
+      <div class="muted">${escapeHtml(job.status_text || job.phase || '')}</div>
+      ${isActive ? `<div class="progress-bar"><div class="progress-fill" style="width:${Number(job.progress || 0)}%"></div></div>` : ''}
+    `;
+    if (isActive && job.status !== 'cancelling') {
+      const cancelBtn = document.createElement('button');
+      cancelBtn.type = 'button';
+      cancelBtn.className = 'small-btn';
+      cancelBtn.textContent = 'Cancel';
+      cancelBtn.style.marginTop = '6px';
+      cancelBtn.addEventListener('click', () => api(`api/jobs/${job.id}/cancel`, { method: 'POST' }).catch((e) => toast(e.message, 'error')));
+      card.appendChild(cancelBtn);
+    }
+    list.appendChild(card);
+  }
+}
+
+// Upload & Generation
+// Keep file picker filters and drop routing aligned with Studio's upload suffixes.
+const uploadExtensions = {
+  image: ['.png', '.jpg', '.jpeg', '.webp', '.bmp', '.avif'],
+  video: ['.mp4', '.webm', '.mov', '.mkv', '.avi', '.gif'],
+  audio: ['.mp3', '.wav', '.ogg', '.flac', '.m4a', '.aac'],
+};
+
+function uploadKind(file) {
+  const name = file.name.toLowerCase();
+  const kind = Object.keys(uploadExtensions).find(key => uploadExtensions[key].some(ext => name.endsWith(ext)));
+  const mime = file.type?.split('/')[0];
+  // WanGP treats animated GIFs as video even when browsers identify them as images.
+  if (name.endsWith('.gif') && mime === 'image') return 'video';
+  return Object.hasOwn(uploadExtensions, mime) && mime !== kind ? null : kind;
+}
+
+function setAttachment(target, slot, file) {
+  if (slot === 'image_guide' && target.image_guide?.path && target.image_guide.path !== file.path)
+    target.image_mask = null;
+  target[slot] = file;
+}
+
+async function uploadFileForSlot(file, slot, replace = null) {
+  if (!task || ![...task[1], ...task[2]].includes(slot)) {
+    toast('Choose a task that accepts this input.', 'error');
+    return;
+  }
+  if (!slotKinds(slot).includes(uploadKind(file))) return toast('Choose a supported ' + slotKinds(slot).join(' or ') + ' file.', 'error');
+  const target = state.attachments;
+  const form = new FormData();
+  form.append('file', file);
+  uploading++;
+  renderActiveModelBar();
+  try {
+    const uploaded = await api('api/upload', { method: 'POST', body: form });
+    if (target !== state.attachments) return toast('Task changed. Drop the file again.');
+    if (slot === 'image_refs') addReference(uploaded, replace);
+    else setAttachment(target, slot, uploaded);
+  } finally {
+    uploading--;
+    inputsChanged();
+  }
+}
+
+function restoredFrames() {
+  const saved = state.restored;
+  return state.mode === 'video' && saved?.model === state.activeModel &&
+    Number($('duration-select').value) === saved.duration ? saved.frames : undefined;
+}
+
+function sliderOwns(key) {
+  return key === 'denoising_strength' && ['Edit a video', 'Image to image'].includes(task?.[0]);
+}
+
+function generationPayload() {
+  const changes = {...activeProfile()?.fields, ...state.overridesByModel[tuningKey()]};
+  const taskName = task?.[0] || '';
+  const payload = {
+    ...outputRequest(),
+    image_controls: state.restored?.model === state.activeModel ? state.restored.controls : {},
+    reference_mode: state.restored?.model === state.activeModel ? state.restored.referenceMode : '',
+    prompt: $('prompt-input').value,
+    negative_prompt: $('neg-prompt-input').disabled ? '' : $('neg-prompt-input').value,
+    quality: state.presetId ? 'balanced' : $('quality-select').value,
+    seed: parseInt($('seed-input').value || '-1', 10),
+    batch_size: parseInt($('batch-select').value || '1', 10),
+    preset_id: (activeProfile()?.base ?? state.presetId) || null,
+    preset_revision: activeProfile()?.revision || null,
+    attachments: Object.fromEntries(CAP_REQUIREMENTS.map(([slot]) => [
+      slot, slot === 'image_refs' ? state.attachments.image_refs.map(x => x.path) : state.attachments[slot]?.path,
+    ])),
+    loras: state.loras,
+    preset_lora_edits: patch.edits,
+    advanced_overrides: Object.fromEntries(state.schemas.get(state.activeModel).fields
+      .filter(field => !sliderOwns(field.key) && Object.hasOwn(changes, field.key))
+      .map(field => [field.key, changes[field.key]])),
+  };
+  if (taskName === 'Extend a video') {
+    const keepRaw = $('extend-keep-frames').value.trim();
+    if (keepRaw) payload.keep_frames_video_source = parseInt(keepRaw, 10);
+  } else if (taskName === 'Edit a video') {
+    if ($('video-edit-mode').value) payload.video_edit_mode = $('video-edit-mode').value;
+    payload.denoising_strength = parseFloat($('video-edit-strength').value || '0.75');
+  } else if (taskName === 'Image to image') {
+    if ($('video-edit-mode').value) payload.image_edit_mode = $('video-edit-mode').value;
+    payload.denoising_strength = parseFloat($('video-edit-strength').value || '0.75');
+  }
+  return payload;
+}
+
+async function enhancePrompt() {
+  const input = $('prompt-input');
+  const button = $('enhance-btn');
+  if (button.disabled) return;
+  if (!input.value.trim()) {
+    input.focus();
+    toast('Enter a prompt to enhance.');
+    return;
+  }
+  const original = input.value;
+  const attachments = state.attachments;
+  const body = JSON.stringify(generationPayload());
+  enhancing = true;
+  button.textContent = 'Enhancing…';
+  renderActiveModelBar();
+  try {
+    const result = await api('api/enhance', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body,
+    });
+    if (attachments !== state.attachments || !state.schemas.has(state.activeModel) ||
+        body !== JSON.stringify(generationPayload())) {
+      toast('The draft changed. Enhance again to use the current inputs.');
+      return;
+    }
+    undoEnhancement = { original, enhanced: result.prompt };
+    input.value = result.prompt;
+    $('undo-enhance').classList.remove('hidden');
+    saveDraft();
+  } catch (error) {
+    toast(error.message === 'Not Found' ? 'Restart Wan2GP to load the Studio prompt enhancer.' : error.message, 'error');
+  } finally {
+    enhancing = false;
+    button.textContent = '✦ Enhance prompt';
+    renderActiveModelBar();
+  }
+}
+
+async function submitGeneration() {
+  if (!state.activeModel) {
+    toast('Select a model first.', 'error');
+    return;
+  }
+  const btn = $('generate-btn');
+  if (btn.disabled || submitting) return;
+  if ((!isModelAvailable(getActiveModelRecord()) || activeProfile()?.files.some(f => f.status === 'download')) &&
+      !confirm('The model or preset may need downloads. Continue with generation?')) return;
+  submitting = true;
+  btn.disabled = true;
+  try {
+    const payload = generationPayload();
+    for (const key of Object.values(promptKeys)) {
+      if (key === 'negative_prompt' && $('neg-prompt-input').disabled) continue;
+      payload[key] = [...new Set([payload[key],patch.prompts[key]].map(s=>s?.trim()).filter(Boolean))].join(' ');
+    }
+    const res = await api('api/generate', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    for (const job of res.jobs || []) {
+      upsertJob(job);
+    }
+    if (res.error) toast(res.error, 'error');
+    else toast(`Queued ${res.jobs?.length || 1} job(s).`);
+  } catch (err) {
+    toast(err.message, 'error');
+  } finally {
+    submitting = false;
+    renderActiveModelBar();
+  }
+}
+
+function upsertJob(job) {
+  const idx = state.jobs.findIndex((j) => j.id === job.id);
+  if (idx >= 0 && ['done', 'error', 'cancelled'].includes(state.jobs[idx].status)) return;
+  if (idx >= 0 && (job.status === 'queued' ||
+      (state.jobs[idx].status === 'cancelling' && job.status === 'running'))) return;
+  if (idx >= 0 && ['running', 'cancelling'].includes(job.status)) job.preview = state.jobs[idx].preview;
+  if (job.status === 'done' && job.media_type === 'image' && $('follow').checked) compareItem = null;
+  if (idx >= 0) state.jobs[idx] = job;
+  else state.jobs.unshift(job);
+  renderJobs();
+}
+
+async function refreshGallery(outputName) {
+  try {
+    const data = await api('api/gallery');
+    state.gallery = data.items || [];
+    renderGallery();
+    const output = state.gallery.find(item => item.name === outputName);
+    if (output && $('follow').checked && visibleItems.includes(output)) browseOutput(output);
+  } catch {
+    toast('Could not refresh recent generations.', 'error');
+  }
+}
+
+function debounce(fn, delay = 120) {
+  let timer;
+  return (...args) => {
+    clearTimeout(timer);
+    timer = setTimeout(() => fn(...args), delay);
+  };
+}
+
+function isActiveJob(job) {
+  return ['queued', 'running', 'cancelling'].includes(job.status);
+}
+
+// The snapshot owns membership. Keep jobs added or updated while it was in flight.
+// Preview events can arrive before the first snapshot containing their job.
+function reconcileJobs(incoming, before, previews) {
+  const jobs = new Map(incoming.map(job => [job.id, job]));
+  for (const local of state.jobs) {
+    const remote = jobs.get(local.id);
+    if (before.get(local.id) === local || (remote && !isActiveJob(remote))) continue;
+    if (remote?.status === 'cancelling' && isActiveJob(local)) continue;
+    jobs.set(local.id, {...local, preview: isActiveJob(local) ? local.preview ?? remote?.preview : null});
+  }
+  for (const [id, preview] of previews) {
+    const job = jobs.get(id);
+    if (job && isActiveJob(job)) job.preview = preview;
+  }
+  return [...jobs.values()].sort((a, b) => b.created_at - a.created_at);
+}
+
+function connectEvents() {
+  const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+  const basePath = location.pathname.endsWith('/') ? location.pathname : `${location.pathname}/`;
+  const ws = new WebSocket(`${proto}//${location.host}${basePath}api/events`);
+  let pendingPreviews = new Map();
+  ws.addEventListener('open', async () => {
+    const before = new Map(state.jobs.map(job => [job.id, job]));
+    try {
+      const data = await api('api/jobs');
+      if (ws.readyState !== WebSocket.OPEN) return;
+      state.jobs = reconcileJobs(data.jobs, before, pendingPreviews);
+      renderJobs();
+    } catch {
+      ws.close(); // Retry the snapshot on a new connection.
+    } finally {
+      pendingPreviews = null;
+    }
+  });
+  ws.addEventListener('message', (ev) => {
+    try {
+      const msg = JSON.parse(ev.data);
+      if (msg.type === 'preview') {
+        const preview = {image: msg.image || null, video: msg.video || null};
+        pendingPreviews?.set(msg.id, preview);
+        const job = state.jobs.find(j => j.id === msg.id);
+        if (job && ['queued', 'running'].includes(job.status)) {
+          job.preview = preview;
+          renderLivePreview();
+        }
+      }
+      if (msg.type === 'job' && msg.job) upsertJob(msg.job);
+      if (msg.type === 'deleted') removeGalleryImage(msg.path);
+      if (msg.type === 'gallery') refreshGallery(msg.image);
+    } catch {
+      // ignore malformed event
+    }
+  });
+  ws.addEventListener('close', () => setTimeout(connectEvents, 2500));
+}
+
+function escapeHtml(str) {
+  return String(str ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+function saveTuning() {
+  if (!state.activeModel) return;
+  const key = 'studio.tuning.' + state.activeModel;
+  const { presets = {}, byTask = {} } = loadJson(key, {});
+  presets[task[0]] = state.presetId;
+  byTask[task[0]] = state.loras;
+  saveJson(key, { presets, byTask });
+  rememberWork();
+  renderProfileBar();
+}
+
+function removeGalleryImage(path) {
+  if (state.lightboxItem?.path === path) $('lightbox').close();
+  if (compareItem?.path === path) compareItem = null;
+  if (starred.delete(path)) saveJson('studio.starred', [...starred]);
+  for (const ref of state.attachments.image_refs) {
+    if (ref.path === path) {
+      ref.missing = true;
+      delete ref.path;
+    }
+  }
+  for (const [slot, file] of Object.entries(state.attachments)) {
+    if (slot === 'image_refs' || file?.path !== path) continue;
+    state.attachments[slot] = slot === 'video_mask' ? {missing:true, name:file.name} : null;
+    if (slot === 'image_guide') state.attachments.image_mask = null;
+  }
+  if (task) {
+    renderAttachmentChips();
+    renderActiveModelBar();
+    renderReadout();
+    saveDraft();
+  }
+  state.gallery = state.gallery.filter(item => item.path !== path);
+  renderGallery();
+}
+
+async function restoreSettings(saved, item) {
+  const model = state.models.find(m => m.model_type === saved.model_type);
+  if (!model) throw new Error('The saved model is unavailable.');
+  const targetMode = saved.media_type || model.media_type;
+  const schema = state.schemas.get(model.model_type) || await api('api/models/' + encodeURIComponent(model.model_type));
+  state.schemas.set(model.model_type, schema);
+  const needsRes = targetMode === 'image' || targetMode === 'video';
+  const resolution = [saved.resolution, schema.defaults?.resolution, STANDARD_RES['16:9']['720p']]
+    .find(value => typeof value === 'string' && /^\d{2,5}x\d{2,5}$/.test(value)
+      && value.split('x').every(n => Number(n) >= 16 && Number(n) <= 16384));
+  const [width, height] = resolution.split('x').map(Number);
+  const distance = aspect => {
+    const [w, h] = aspect.split(':').map(Number);
+    return Math.abs(width / height - w / h);
+  };
+  const aspect = Object.keys(STANDARD_RES).sort((a, b) => distance(a) - distance(b))[0];
+  const tier = Object.keys(STANDARD_RES[aspect]).find(key => STANDARD_RES[aspect][key] === resolution);
+  const values = {
+    ...initial,
+    'prompt-input': saved.prompt || '',
+    'neg-prompt-input': saved.negative_prompt || '',
+    'seed-input': String(saved.seed ?? -1),
+    'aspect-select': aspect,
+    'res-tier-select': targetMode === 'video' ? resolution : needsRes ? (tier || resolution) : initial['res-tier-select'],
+    'duration-select': targetMode === 'video' && saved.duration_s ? String(saved.duration_s) : initial['duration-select'],
+    'extend-keep-frames': saved.keep_frames_video_source != null ? String(saved.keep_frames_video_source) : '',
+    'video-edit-mode': saved.video_edit_mode || saved.image_edit_mode || '',
+    'video-edit-strength': saved.denoising_strength != null ? String(saved.denoising_strength) : initial['video-edit-strength'],
+  };
+  let restoredOutpaintMode = 'ratio';
+  if (saved.task === 'Outpaint a video' || saved.task === 'Outpaint image') {
+    restoredOutpaintMode = saved.video_outpaint_mode || 'ratio';
+    if (restoredOutpaintMode === 'ratio') {
+      if (saved.video_outpaint_ratio) values['outpaint-ratio'] = saved.video_outpaint_ratio;
+      if (saved.video_outpaint_margins && [...$('outpaint-anchor').options].some(o => o.value === saved.video_outpaint_margins)) {
+        values['outpaint-anchor'] = saved.video_outpaint_margins;
+      }
+    } else if (saved.video_outpaint_margins) {
+      const parts = String(saved.video_outpaint_margins).split(/\s+/);
+      if (parts.length === 4) {
+        ['outpaint-top', 'outpaint-bottom', 'outpaint-left', 'outpaint-right'].forEach((id, i) => {
+          values[id] = parts[i];
+        });
+      }
+    }
+  }
+  const overrides = {};
+  for (const field of schema.fields) {
+    if (!sliderOwns(field.key) && saved.fields[field.key] != null) overrides[field.key] = saved.fields[field.key];
+  }
+  state.overridesByModel[model.model_type] = overrides;
+  saveJson(STORAGE_OVERRIDES, state.overridesByModel);
+  const restored = { model: model.model_type, controls: saved.controls, referenceMode: saved.reference_mode };
+  if (targetMode === 'video') {
+    restored.frames = saved.video_length;
+    restored.duration = saved.duration_s;
+  }
+  if (saved.attachments.image_refs?.length || ['Edit with references', 'Reference to video', 'Remake a video', 'Image to 3D'].includes(saved.task)) {
+    if (!saved.attachments.image_refs?.length) saved.attachments.image_refs = [{ missing: true, name: '' }];
+    if (saved.attachments.image_refs.some(ref => ref.missing)) {
+      restored.source = { path: item.path, revision: item.revision };
+    }
+  }
+  await setMode(targetMode, saved.task, {
+    values, restored, outpaintMode: restoredOutpaintMode, attachments: { image_refs: [], ...saved.attachments },
+  });
+  state.presetId = '';
+  patch = presetBase(defaultProfile);
+  state.loras = saved.loras.filter(lora => schema.loras.includes(lora.file));
+  saveTuning();
+  renderInspectorModel(schema);
+  renderActiveModelBar();
+  const missing = saved.loras.filter(lora => !schema.loras.includes(lora.file));
+  const notices = [saved.variation ? 'Variation ready · Press Generate to use a random seed' : 'Settings restored'];
+  if (needsRes && saved.resolution && resolution !== saved.resolution) notices.push('Using fallback size ' + resolution);
+  if (missing.length) notices.push('Missing LoRAs: ' + missing.map(l => l.file).join(', '));
+  if ($('attention').textContent) notices.push($('attention').textContent);
+  toast(notices.join(' · '));
+}
+
+async function imageAction(button, isVariation = false) {
+  const item = button.closest('#lightbox') ? state.lightboxItem : previewItem;
+  if (!item) return;
+  const deleting = button.classList.contains('delete-image');
+  if (!item.revision) return alert('Restart Wan2GP to load the new Studio gallery actions.');
+  if (deleting && !confirm('Move “' + item.name + '” to outputs/.studio-trash?')) return;
+  button.disabled = true;
+  try {
+    const data = await api('api/gallery/' + (deleting ? 'delete' : 'settings'), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ path: item.path, revision: item.revision }),
+    });
+    if (deleting) {
+      removeGalleryImage(item.path);
+      toast('Moved to Studio trash.');
+    } else {
+      if (isVariation || button.id === 'variation') Object.assign(data, {seed:-1, variation:true});
+      setFocus(false);
+      showComposer(true);
+      await restoreSettings(data, item);
+      $('lightbox').close();
+    }
+  } catch (error) {
+    if ($('lightbox').open) alert(error.message);
+    else toast(error.message, 'error');
+  } finally {
+    button.disabled = false;
+  }
+}
+
+function slotKinds(slot) {
+  return slot === 'video_mask' ? ['image', 'video'] : [slot.split('_')[0]];
+}
+
+function chooseAttachment(slot) {
+  state.pendingAttachSlot = slot;
+  const input = $('attach-file-input');
+  input.value = '';
+  input.accept = slotKinds(slot).flatMap(kind => [kind + '/*', ...uploadExtensions[kind]]).join(',');
+  input.click();
+}
+
+function bindEvents() {
+  document.querySelectorAll('.restore-image, .delete-image').forEach(button => {
+    button.onclick = () => imageAction(button);
+  });
+  $('inspect').onclick = () => openLightbox(previewItem);
+  $('compare').onclick = () => {
+    compareItem = compareItem ? null : previewItem;
+    if (compareItem) toast('Choose a second result below.');
+    preview(previewItem);
+  };
+  $('lightbox').onclose = () => $('lightbox-media').replaceChildren();
+  $('task').onchange = () => setMode(state.mode, $('task').value);
+  for (const id of draftFields) $(id).addEventListener('input', () => {
+    saveDraft(); rememberWork(); renderProfileBar();
+  });
+  for (const id of ['installed', 'favorites']) $(id).onchange = renderModelPickerList;
+  $('inspector').addEventListener('change', saveTuning);
+  $('lora-box').addEventListener('click', () => { saveTuning(); renderActiveModelBar(); });
+  document.querySelectorAll('.mode-tab').forEach((btn) => {
+    btn.addEventListener('click', () => setMode(btn.dataset.mode));
+  });
+  $('model-picker-btn').addEventListener('click', openModelPicker);
+  $('model-search-input').addEventListener('input', debounce(renderModelPickerList));
+  $('show-incompatible-toggle').addEventListener('change', renderModelPickerList);
+  $('aspect-select').addEventListener('change', () => {
+    clearExactSize();
+    saveDraft();
+    renderReadout();
+  });
+  $('res-tier-select').addEventListener('change', renderReadout);
+  $('duration-select').addEventListener('change', renderReadout);
+  $('gallery-search').addEventListener('input', debounce(renderGallery));
+  $('gallery-filter').addEventListener('change', renderGallery);
+  $('neg-toggle-btn').addEventListener('click', () => $('neg-prompt-input').classList.toggle('hidden'));
+  $('enhance-btn').onclick = enhancePrompt;
+  $('undo-enhance').onclick = () => {
+    if (undoEnhancement && $('prompt-input').value === undoEnhancement.enhanced) {
+      $('prompt-input').value = undoEnhancement.original;
+      saveDraft();
+    }
+    undoEnhancement = null;
+    $('undo-enhance').classList.add('hidden');
+  };
+  $('prompt-input').addEventListener('input', () => {
+    $('undo-enhance').classList.toggle('hidden', $('prompt-input').value !== undoEnhancement?.enhanced);
+  });
+  $('generate-btn').addEventListener('click', submitGeneration);
+  $('prompt-input').addEventListener('keydown', (e) => {
+    if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+      e.preventDefault();
+      submitGeneration();
+    }
+  });
+
+  setupWorkspace();
+
+  setupProfiles();
+  $('lora-add-btn').addEventListener('click', () => {
+    const file = $('lora-select').value;
+    if (!file) return;
+    const profile = activeProfile();
+    const presetRow = profile && inheritedRows(profile).find(f => f.file === file);
+    if (presetRow) {
+      // Adding a LoRA that is part of the preset overrides that preset entry
+      // in place (strength kept) instead of creating a duplicate row.
+      patch.edits = patch.edits.filter(e => e.index !== presetRow.index);
+      patch.edits.push({index:presetRow.index, file, strength:presetRow.strength});
+      rememberWork();
+      renderActiveLoras();
+      renderActiveModelBar();
+      toast('Preset LoRA overridden: ' + file + ' (strength kept, adjust or reset it below)');
+      return;
+    }
+    if (state.loras.some((l) => l.file === file)) {
+      toast('LoRA already added: ' + file);
+      return;
+    }
+    state.loras.push({ file, multiplier: 1.0 });
+    renderActiveLoras();
+  });
+  $('reset-overrides-btn').addEventListener('click', () => {
+    if (!state.activeModel) return;
+    delete state.overridesByModel[tuningKey()];
+    state.restored = null;
+    saveDraft();
+    saveJson(STORAGE_OVERRIDES, state.overridesByModel);
+    const schema = state.schemas.get(state.activeModel);
+
+    saveTuning();
+    if (schema) renderInspectorModel(schema);
+    renderActiveModelBar();
+  });
+
+  // Attachment upload triggers + drag-and-drop
+  $('browse-uploads').onclick = async () => {
+    const list = $('previous-uploads');
+    if (list.childNodes.length) return list.replaceChildren();
+    try {
+      const { items } = await api('api/reference-uploads');
+      if (!items.length) list.textContent = 'No previous uploads found.';
+      for (const item of items) {
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.className = 'small-btn';
+        const img = document.createElement('img');
+        img.src = 'api/file?path=' + encodeURIComponent(item.path);
+        img.draggable = false;
+        img.alt = item.name;
+        img.loading = 'lazy';
+        button.append(img);
+        button.onclick = () => {
+          addReference({ ...item });
+          inputsChanged();
+        };
+        list.append(button);
+      }
+    } catch (error) {
+      toast(error.message, 'error');
+    }
+  };
+  $('save-references').onclick = async () => {
+    const restored = state.restored;
+    if (!restored?.source || !hasInput('image_refs')) return;
+    try {
+      await api('api/gallery/link', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ...restored.source, references: state.attachments.image_refs.map(ref => ref.path) }),
+      });
+      delete restored.source;
+      saveDraft();
+      renderAttachmentChips();
+      toast('References saved for this image.');
+    } catch (error) {
+      toast(error.message, 'error');
+    }
+  };
+  document.querySelectorAll('[data-attach-slot]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      state.pendingReplacement = null;
+      chooseAttachment(btn.dataset.attachSlot);
+    });
+  });
+  $('attach-file-input').addEventListener('change', async (e) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    try {
+      await uploadFileForSlot(file, state.pendingAttachSlot, state.pendingReplacement);
+    } catch (err) {
+      toast(err.message, 'error');
+    }
+  });
+  const dock = $('composer-dock');
+  dock.addEventListener('dragover', (e) => {
+    e.preventDefault();
+    dock.classList.add('drag-over');
+  });
+  dock.addEventListener('dragleave', () => dock.classList.remove('drag-over'));
+  dock.addEventListener('drop', e => {
+    e.preventDefault();
+    dock.classList.remove('drag-over');
+    const path = e.dataTransfer.getData('application/x-studio-gallery');
+    const item = state.gallery.find(media => media.path === path);
+    const file = e.dataTransfer.files[0];
+    if (!item && !file) return;
+    const chip = e.target.closest('.attach-chip');
+    receiveMedia(file, item, chip?.slotName || e.target.closest('[data-attach-slot]')?.dataset.attachSlot, chip?.attachment);
+  });
+  document.addEventListener('paste', e => {
+    if (document.querySelector('dialog[open]')) return;
+    const file = [...e.clipboardData.files].find(f => uploadKind(f) === 'image');
+    if (!file) return;
+    e.preventDefault();
+    setFocus(false);
+    showComposer(true);
+    receiveMedia(file);
+  });
+
+  // Lightbox actions
+  $('lb-remix-btn').addEventListener('click', () => {
+    const s = state.lightboxItem?.settings;
+    if (!s?.prompt && s?.seed == null) return toast('No saved prompt or seed.');
+    const found = state.models.find(m => m.model_type === s.model_type);
+    if (found && found.media_type !== state.mode) setMode(found.media_type);
+    if (found && modelCompatibility(found).compatible) selectModel(found.model_type);
+    $('prompt-input').value = s.prompt || '';
+    $('neg-prompt-input').value = s.negative_prompt || '';
+    $('neg-prompt-input').classList.toggle('hidden', !s.negative_prompt);
+    $('seed-input').value = String(s.seed ?? -1);
+    saveDraft();
+    $('lightbox').close();
+    toast('Loaded prompt & settings into Studio.');
+  });
+}
+
+const workspace = document.querySelector('.workspace');
+let visibleItems = [];
+const view = { scale: 1, x: 0, y: 0 };
+
+function updateView() {
+  const panel = $('preview');
+  const images = [...panel.querySelectorAll('img')];
+  const ready = images.length && images.length === panel.children.length && !isLivePreviewVisible();
+  $('zoom-tools').classList.toggle('hidden', !ready);
+  $('wipe').classList.toggle('hidden', images.length !== 2);
+  const wiping = ready && images.length === 2 && panel.classList.contains('wiping');
+  $('divider').classList.toggle('hidden', !wiping);
+  $('wipe').textContent = wiping ? 'Side by side' : 'Slider';
+  panel.style.setProperty('--split', $('divider').value + '%');
+  for (const img of images) {
+    img.style.transform = 'translate(' + view.x + 'px,' + view.y + 'px) scale(' + view.scale + ')';
+  }
+  const img = images.at(-1);
+  if (img?.naturalWidth) {
+    const fit = Math.min(img.clientWidth / img.naturalWidth, img.clientHeight / img.naturalHeight);
+    $('actual').textContent = Math.round(100 * fit * view.scale) + '%';
+  }
+}
+
+function zoom(scale, x = 0, y = 0) {
+  scale = Math.min(64, Math.max(.1, scale));
+  const ratio = scale / view.scale;
+  view.x = x + (view.x - x) * ratio;
+  view.y = y + (view.y - y) * ratio;
+  view.scale = scale;
+  updateView();
+}
+
+function fitView() {
+  Object.assign(view, {scale: 1, x: 0, y: 0});
+  updateView();
+}
+
+function showComposer(open) {
+  workspace.classList.toggle('fold-create', !open);
+  $('compose-toggle').setAttribute('aria-expanded', open);
+  if (open && matchMedia('(max-width:720px)').matches) $('composer-dock').scrollIntoView();
+}
+
+function showPanel(name) {
+  workspace.classList.toggle('inspector-collapsed', !name);
+  $('inspector-toggle').setAttribute('aria-expanded', !!name);
+  if (!name) return;
+  $('inspector').classList.toggle('show-queue', name === 'queue');
+  for (const tab of ['queue', 'settings']) $(tab + '-tab').setAttribute('aria-pressed', tab === name);
+  $('inspector').scrollTop = 0;
+  if (matchMedia('(max-width:720px)').matches) $('inspector').scrollIntoView();
+}
+
+function setFocus(active) {
+  $('stage').classList.toggle('focus', active);
+  $('focus-stage').textContent = active ? 'Exit focus' : 'Focus';
+  $('composer-dock').inert = $('inspector').inert = document.querySelector('.topbar').inert = active;
+}
+
+function browse(item) {
+  if (!item) return;
+  if (isLivePreviewVisible()) $('follow').checked = false;
+  browseOutput(item);
+}
+
+function browseOutput(item) {
+  preview(item);
+  [...$('gallery-grid').children].find(card => card.dataset.id === item.id)?.scrollIntoView({block:'nearest',inline:'nearest'});
+}
+
+const starred = new Set(loadJson('studio.starred', []));
+const refSets = loadJson('studio.referenceSets', []);
+
+function setupLibrary() {
+  $('star-result').onclick = () => {
+    if (!previewItem) return;
+    if (!starred.delete(previewItem.path)) starred.add(previewItem.path);
+    saveJson('studio.starred', [...starred]);
+    renderLivePreview();
+    if ($('only-stars').getAttribute('aria-pressed') === 'true') renderGallery();
+  };
+  $('only-stars').onclick = e => {
+    const enabled = e.currentTarget.getAttribute('aria-pressed') !== 'true';
+    e.currentTarget.setAttribute('aria-pressed', enabled);
+    e.currentTarget.textContent = enabled ? '★' : '☆';
+    renderGallery();
+  };
+  const strip = $('gallery-grid');
+  strip.addEventListener('wheel', e => {
+    if (e.deltaX || e.ctrlKey || !e.deltaY) return;
+    const old = strip.scrollLeft;
+    strip.scrollLeft += e.deltaY;
+    if (old !== strip.scrollLeft) e.preventDefault();
+  }, {passive:false});
+  const picker = $('ref-sets');
+  function listSets() {
+    picker.replaceChildren(new Option('Load set…', ''), ...refSets.map((set,i) => new Option(set.name, i)));
+    picker.classList.toggle('hidden', !refSets.length);
+    $('remove-set').classList.add('hidden');
+  }
+  listSets();
+  $('save-set').onclick = () => {
+    const name = prompt('Name this reference set')?.trim();
+    if (!name) return;
+    if (refSets.some(set => set.name === name)) return toast('Choose a different set name.', 'error');
+    const refs = state.attachments.image_refs.map(({name,path}) => ({name,path}));
+    refSets.push({name,refs});
+    saveJson('studio.referenceSets', refSets);
+    listSets();
+    toast('Saved reference set in this browser.');
+  };
+  picker.onchange = () => {
+    $('remove-set').classList.toggle('hidden', !picker.value);
+    if (!picker.value) return;
+    state.attachments.image_refs = structuredClone(refSets[picker.value].refs);
+    inputsChanged();
+  };
+  $('remove-set').onclick = () => {
+    if (!picker.value || !confirm('Forget this set? Original files will stay in your outputs.')) return;
+    refSets.splice(Number(picker.value), 1);
+    saveJson('studio.referenceSets', refSets);
+    listSets();
+  };
+}
+
+function setupWorkspace() {
+  setupLibrary();
+  matchMedia('(max-width:1060px)').addEventListener('change', e => { if (e.matches) showPanel(null); });
+  $('compose-toggle').onclick = () => showComposer(workspace.classList.contains('fold-create'));
+  $('queue-pill').onclick = $('queue-tab').onclick = () => showPanel('queue');
+  $('settings-tab').onclick = () => showPanel('settings');
+  $('close-panel').onclick = () => showPanel(null);
+  $('inspector-toggle').onclick = () => showPanel(workspace.classList.contains('inspector-collapsed') ||
+    $('inspector').classList.contains('show-queue') ? 'settings' : null);
+  for (const side of ['left','right']) {
+    const grip = $(side + '-grip');
+    const key = side === 'left' ? '--create-width' : '--settings-width';
+    const saved = loadJson('studio.' + key, null);
+    if (saved) workspace.style.setProperty(key, saved);
+    grip.onpointerdown = e => grip.setPointerCapture(e.pointerId);
+    grip.onpointermove = e => {
+      if (!grip.hasPointerCapture(e.pointerId)) return;
+      const w = side === 'left' ? e.clientX : innerWidth - e.clientX;
+      workspace.style.setProperty(key, w + 'px');
+    };
+    grip.onlostpointercapture = () => saveJson('studio.' + key, workspace.style.getPropertyValue(key));
+    grip.ondblclick = () => { workspace.style.removeProperty(key); saveJson('studio.' + key, null); };
+  }
+  $('focus-stage').onclick = () => setFocus(!$('stage').classList.contains('focus'));
+  $('follow').onchange = renderLivePreview;
+  $('live-mini').onclick = () => { $('follow').checked = true; renderLivePreview(); };
+  const panel = $('preview');
+  new ResizeObserver(updateView).observe(panel);
+  $('fit').onclick = panel.ondblclick = fitView;
+  $('zoom-in').onclick = () => zoom(view.scale * 1.25);
+  $('zoom-out').onclick = () => zoom(view.scale / 1.25);
+  $('actual').onclick = () => {
+    const img = panel.querySelector('.image-frame:last-child img');
+    if (img?.naturalWidth) {
+      fitView();
+      zoom(Math.max(img.naturalWidth / img.clientWidth, img.naturalHeight / img.clientHeight));
+    }
+  };
+  $('wipe').onclick = () => {
+    panel.classList.toggle('wiping');
+    $('divider').value = 50;
+    fitView();
+  };
+  $('divider').oninput = updateView;
+  panel.onwheel = e => {
+    if ($('zoom-tools').classList.contains('hidden')) return;
+    e.preventDefault();
+    const box = (e.target.closest('.image-frame') || panel).getBoundingClientRect();
+    zoom(view.scale * Math.exp(-e.deltaY * .0015), e.clientX - box.left - box.width/2, e.clientY - box.top - box.height/2);
+  };
+  let drag;
+  panel.onpointerdown = e => {
+    if (e.target.tagName !== 'IMG' || e.button !== 0) return;
+    panel.setPointerCapture(e.pointerId);
+    drag = [e.clientX - view.x, e.clientY - view.y];
+  };
+  panel.onpointermove = e => {
+    if (!panel.hasPointerCapture(e.pointerId)) return;
+    view.x = e.clientX - drag[0];
+    view.y = e.clientY - drag[1];
+    updateView();
+  };
+  document.addEventListener('keydown', e => {
+    if (document.querySelector('dialog[open]') || e.ctrlKey || e.metaKey || e.altKey) return;
+    if (e.key === 'Escape') setFocus(false);
+    if (e.target.closest('input,textarea,select,video,audio,[contenteditable]')) return;
+    if (e.key === ' ' && !e.target.closest('button,.media-card')) {
+      e.preventDefault();
+      $('focus-stage').click();
+    }
+    if (['ArrowLeft','ArrowRight'].includes(e.key)) {
+      e.preventDefault();
+      browse(visibleItems[visibleItems.indexOf(previewItem) + (e.key === 'ArrowLeft' ? -1 : 1)]);
+    }
+  });
+  for (const btn of [$('animate'), $('lb-animate-btn')]) {
+    btn.disabled = true;
+    btn.dataset.modeRequired = 'video';
+    btn.dataset.capRequired = 'start_frame';
+    btn.onclick = () => {
+      const item = btn.closest('#lightbox') ? state.lightboxItem : previewItem;
+      sendImageToTask(item, 'video', 'Animate an image', 'image_start');
+    };
+  }
+  $('paint-mask-btn').onclick = openMaskPainter;
+  $('extend-video-btn').onclick = () => sendVideoToTask(previewItem, 'Extend a video', 'video_source');
+  $('lb-extend-video-btn').onclick = () => sendVideoToTask(state.lightboxItem, 'Extend a video', 'video_source');
+  setupActionMenus();
+  setupTaskControls();
+  setupCropDialog();
+  setupMaskPainter();
+  setupUpscaleDialog();
+  const paths = {
+    'compose-toggle':'M3 4h18v16H3z M10 4v16', 'inspector-toggle':'M3 4h18v16H3z M14 4v16',
+    animate:'M5 4l15 8-15 8z',
+    inspect:'M3 9V3h6 M15 3h6v6 M21 15v6h-6 M9 21H3v-6',
+    'generate-btn':'M12 2l3 7 7 3-7 3-3 7-3-7-7-3 7-3z',
+  };
+  for (const [id,path] of Object.entries(paths)) {
+    $(id).insertAdjacentHTML('afterbegin', '<svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.7"><path d="' + path + '"/></svg>');
+  }
+}
+
+function decorateReference(chip, img, file, slot, label) {
+  chip.classList.add('visual');
+  chip.replaceChildren(img);
+  const title = document.createElement('strong');
+  title.textContent = label;
+  chip.append(title);
+  img.tabIndex = 0;
+  img.setAttribute('role', 'button');
+  img.onclick = () => {
+    $('ref-view').querySelector('img').src = img.src;
+    $('ref-view').showModal();
+  };
+  img.onkeydown = e => { if (e.key === 'Enter') img.click(); };
+  const swap = document.createElement('button');
+  swap.type = 'button';
+  swap.title = 'Replace ' + label;
+  swap.textContent = '↺';
+  swap.onclick = () => { state.pendingReplacement = file; chooseAttachment(slot); };
+  chip.append(swap);
+  if (slot !== 'image_refs') return;
+  chip.draggable = true;
+  img.draggable = false;
+  chip.ondragstart = e => e.dataTransfer.setData('application/x-studio-index', state.attachments.image_refs.indexOf(file));
+  chip.ondragover = e => { e.preventDefault(); chip.classList.add('over'); };
+  chip.ondragleave = () => chip.classList.remove('over');
+  chip.ondrop = e => {
+    chip.classList.remove('over');
+    if (!e.dataTransfer.types.includes('application/x-studio-index')) return;
+    e.stopPropagation();
+    e.preventDefault();
+    $('composer-dock').classList.remove('drag-over');
+    const refs = state.attachments.image_refs;
+    const from = Number(e.dataTransfer.getData('application/x-studio-index'));
+    const to = refs.indexOf(file);
+    if (!refs[from] || to < 0) return;
+    refs.splice(to, 0, refs.splice(from, 1)[0]);
+    inputsChanged();
+  };
+}
+
+async function receiveMedia(file, item, slot, replacement) {
+  if (!task) return;
+  const kind = item?.kind || uploadKind(file);
+  if (!kind) return toast('Choose a supported image, video or audio file.', 'error');
+  if (!slot) {
+    if (kind === 'video') slot = task[1].includes('video_guide') ? 'video_guide' : 'video_source';
+    else if (kind === 'audio') slot = 'audio_guide';
+    else if (task[1].includes('image_guide')) slot = (task[1].includes('image_mask') && hasInput('image_guide')) ? 'image_mask' : 'image_guide';
+    else if (task[1].includes('image_refs') || state.mode === 'image') slot = 'image_refs';
+    else slot = hasInput('image_start') && task[1].includes('image_end') ? 'image_end' : 'image_start';
+  }
+  if (!slotKinds(slot).includes(kind)) return toast('Wrong media type for this input.', 'error');
+  if (state.mode === 'video' && !task[1].length && slot === 'image_start') setMode('video', 'Animate an image');
+  if (state.mode === 'video' && !task[1].length && slot === 'video_source') setMode('video', 'Extend a video');
+  if (state.mode === 'image' && !task[1].length && slot === 'image_refs') setMode('image', 'Edit with references');
+  if (![...task[1], ...task[2]].includes(slot)) return toast('Choose a task that accepts this input.', 'error');
+  if (item) {
+    const ref = {path:item.path, name:item.name};
+    if (slot === 'image_refs') addReference(ref, replacement);
+    else setAttachment(state.attachments, slot, ref);
+    inputsChanged();
+  } else {
+    try { await uploadFileForSlot(file, slot, replacement); }
+    catch (error) { toast(error.message, 'error'); }
+  }
+}
+
+// The server owns native profile contents. Personal presets only store a base ID,
+// exposed field values, creative LoRAs and explicitly selected draft inputs.
+const profileStore = 'studio.personal.v1';
+const profileStars = new Set(loadJson('studio.profileStars', []));
+const personal = loadJson(profileStore, []);
+let inspecting = '', comparison = null, editing = null, schemaRequest = 0;
+const defaultProfile = {id:'', name:'Model defaults', type:'default', values:{}, files:[]};
+const profileTypes = {'accelerator profile':'Accelerator', preset:'Built-in', 'user settings':'WanGP user', personal:'My preset', default:'Default'};
+const currentSchema = () => state.schemas.get(state.activeModel);
+const tuningKey = () => state.presetId ? JSON.stringify([state.activeModel, state.presetId]) : state.activeModel;
+const profileKey = id => JSON.stringify([state.activeModel, id]);
+const profileLabel = key => currentSchema()?.fields.find(field => field.key === key)?.label || key.replaceAll('_',' ');
+const fmt = value => value == null || value === '' ? 'Default' : String(value);
+
+const promptKeys = {'prompt-input':'prompt','neg-prompt-input':'negative_prompt'};
+const working = loadJson('studio.working.v1', {});
+let patch = {prompts:{}, edits:[]};
+function presetBase(p) {
+  const prompts = {};
+  for (const [id,key] of Object.entries(promptKeys)) prompts[key] = p.draft?.[id] ?? p.prompts?.[key] ?? '';
+  return {prompts, edits:structuredClone(p.edits || [])};
+}
+function rememberWork() {
+  const p = activeProfile();
+  if (!p || state.loadingProfiles) return;
+  const values = {};
+  for (const id of Object.keys(p.draft || {})) if (!promptKeys[id]) values[id] = $(id).value;
+  if (sliderOwns('denoising_strength')) values['video-edit-strength'] = $('video-edit-strength').value;
+  const refs = p.refs?.length ? state.attachments.image_refs : undefined;
+  working[tuningKey()] = structuredClone({patch, loras:state.loras, values, refs, revision:p.revision});
+  saveJson('studio.working.v1', working);
+}
+function restoreWork(p, reset=false) {
+  const w = working[tuningKey()];
+  const saved = !reset && w?.revision === p.revision ? w : null;
+  patch = structuredClone(saved?.patch || presetBase(p));
+  state.loras = structuredClone(saved?.loras ?? p.loras ?? []);
+  if (p.refs?.length && [...task[1],...task[2]].includes('image_refs'))
+    state.attachments.image_refs = structuredClone(saved?.refs ?? p.refs);
+  return {...p.draft,...saved?.values};
+}
+function inheritedRows(p) {
+  return (p.inherited || p.files).map((f,index) => {
+    const edit = patch.edits.find(e => e.index === index && e.file === f.file);
+    const scheduled = /[,;:]/.test(f.multiplier);
+    const original = scheduled ? 1 : Number(f.multiplier);
+    return {...f,index,scheduled,original,removed:!!edit?.removed,strength:edit?.strength ?? original};
+  });
+}
+function missingLora(p) {
+  return p && (inheritedRows(p).some(f => !f.removed && f.status === 'missing') ||
+    state.loras.some(f => !currentSchema().loras.includes(f.file)));
+}
+function differences(p) {
+  if (!p) return [];
+  const lines = [];
+  const base = presetBase(p);
+  for (const key of Object.values(promptKeys)) if (patch.prompts[key] !== base.prompts[key])
+    lines.push(key.replace('_',' ') + (patch.prompts[key] ? ' edited' : ' removed'));
+  for (const f of inheritedRows(p)) {
+    const old = base.edits.find(e => e.index === f.index && e.file === f.file);
+    const a = old?.removed ? 'removed' : old?.strength ?? f.original;
+    const b = f.removed ? 'removed' : f.strength;
+    if (a !== b) lines.push(f.file + '  ' + a + ' → ' + b);
+  }
+  const old = p.loras || [];
+  for (const file of new Set([...old,...state.loras].map(l => l.file))) {
+    const a = old.find(l => l.file === file)?.multiplier;
+    const b = state.loras.find(l => l.file === file)?.multiplier;
+    if (a !== b) lines.push(file + '  ' + (a ?? 'added') + ' → ' + (b ?? 'removed'));
+  }
+  for (const [k,v] of Object.entries(state.overridesByModel[tuningKey()] || {}))
+    if (!sliderOwns(k)) lines.push(profileLabel(k) + '  ' + fmt(p.values[k] ?? currentSchema().defaults[k]) + ' → ' + v);
+  const draft = {...p.draft};
+  if (sliderOwns('denoising_strength') && p.values.denoising_strength != null)
+    draft['video-edit-strength'] = String(p.values.denoising_strength);
+  for (const [id,v] of Object.entries(draft)) if (!promptKeys[id] && $(id).value !== v)
+    lines.push(id + '  ' + v + ' → ' + $(id).value);
+  if (p.refs?.length && JSON.stringify(p.refs.map(r=>r.path)) !== JSON.stringify(state.attachments.image_refs.map(r=>r.path)))
+    lines.push('Reference images changed');
+  return lines;
+}
+function renderPresetPrompts(p) {
+  const box = $('preset-prompts');
+  box.replaceChildren();
+  const base = presetBase(p);
+  for (const key of Object.values(promptKeys)) {
+    if (key === 'negative_prompt' && $('neg-prompt-input').disabled) continue;
+    if (!base.prompts[key] && !patch.prompts[key]) continue;
+    const row = document.createElement('div');
+    row.className = 'preset-part';
+    const name = key === 'prompt' ? 'Preset prompt' : 'Preset negative prompt';
+    row.innerHTML = '<div class="section-head"><span></span><button class="small-btn" type="button">×</button></div><textarea rows="2"></textarea>';
+    const input = row.querySelector('textarea'), btn = row.querySelector('button');
+    input.setAttribute('aria-label',name);
+    input.value = patch.prompts[key];
+    function update() {
+      row.querySelector('span').textContent = name + (input.value !== base.prompts[key] ? ' · Override' : '');
+      btn.textContent = input.hidden ? 'Restore' : '×';
+      btn.title = input.hidden ? 'Restore ' + name : 'Remove ' + name;
+    }
+    input.hidden = !input.value;
+    input.oninput = () => { patch.prompts[key] = input.value; update(); rememberWork(); renderProfileBar(); };
+    btn.onclick = () => {
+      patch.prompts[key] = input.hidden ? base.prompts[key] : '';
+      rememberWork(); renderPresetPrompts(p); renderProfileBar();
+    };
+    update(); box.append(row);
+  }
+}
+function renderInherited(p) {
+  $('profile-info').textContent = p.name;
+}
+function presetLoraRow(p, f) {
+    const base = presetBase(p);
+    const row = document.createElement('div');
+    row.className = 'lora-row preset-part';
+    row.dataset.origin = 'preset';
+    const old = base.edits.find(e => e.index === f.index && e.file === f.file);
+    const initialValue = old?.strength ?? f.original;
+    const edit = patch.edits.find(e => e.index === f.index && e.file === f.file);
+    const changed = !!old?.removed !== f.removed || (!f.removed && initialValue !== f.strength) ||
+      (!!edit && !edit.removed && !old) || (!!edit && !!old && edit.strength !== old.strength);
+    row.innerHTML = '<div class="section-head"><span></span><button class="small-btn" type="button"></button></div><strong></strong><div class="muted"></div>';
+    row.querySelector('span').textContent = 'Preset · ' + (f.removed ? 'Removed' : f.status) + (changed ? ' · Override' : '');
+    row.querySelector('strong').textContent = f.file;
+    row.querySelector('.muted').textContent = f.scheduled ? 'Schedule gain × (' + f.multiplier + ')' : 'Strength';
+    function set(edit, redraw=true) {
+      patch.edits = patch.edits.filter(e => e.index !== f.index);
+      if (edit) patch.edits.push({index:f.index,file:f.file,...edit});
+      rememberWork();
+      if (redraw) renderActiveLoras();
+      renderActiveModelBar();
+    }
+    const remove = row.querySelector('button');
+    remove.textContent = f.removed ? 'Restore' : '×';
+    remove.title = f.removed ? 'Restore LoRA' : 'Remove preset LoRA';
+    remove.onclick = () => {
+      if (!f.removed && (p.accelerator || p.type === 'accelerator profile'))
+        toast('Accelerator removed. You may need more sampling steps.', 'error');
+      set(f.removed ? null : {removed:true});
+    };
+    if (!f.removed) {
+      strengthControls(row,f.strength, v => {
+        set(v === f.original && !edit ? null : {strength:v},false);
+        row.querySelector('span').textContent = 'Preset · ' + f.status + ' · Override';
+      });
+    }
+    const reset = document.createElement('button');
+    reset.className = 'small-btn';
+    reset.textContent = 'Reset to ' + (old?.removed ? 'removed' : initialValue);
+    reset.onclick = () => set(old);
+    row.append(reset);
+    return row;
+}
+function strengthControls(row,value,change) {
+  const group = document.createElement('div');
+  group.className = 'strength-controls';
+  group.innerHTML = '<input type="range" min="-5" max="5" step="0.05" aria-label="Strength"><input type="number" min="-5" max="5" step="any" aria-label="Exact strength">';
+  const [slider,number] = group.children;
+  slider.value = number.value = value;
+  slider.oninput = () => { number.value = slider.value; change(+slider.value); };
+  number.oninput = () => { if (number.value && number.validity.valid) {slider.value = number.value; change(+number.value);} };
+  number.onchange = () => { if (!number.value || !number.validity.valid) number.value = slider.value; };
+  row.append(group);
+}
+
+function profiles() {
+  const schema = currentSchema();
+  const native = [defaultProfile, ...(schema?.presets || [])];
+  const mine = personal.filter(p => p.model === state.activeModel).map(p => {
+    const base = native.find(row => row.id === p.base);
+    const files = (p.loras || []).map(l => ({...l, status:schema.loras.includes(l.file) ? 'installed' : 'missing'}));
+    const unknown = Object.keys(p.fields || {}).filter(k => !schema.fields.some(field => field.key === k));
+    const error = !base ? 'Base preset unavailable' : base.error || (unknown.length ? 'Unsupported settings: ' + unknown.join(', ') : '');
+    return {...p, type:'personal', error, values:{...base?.values, ...p.fields}, files:[...base?.files || [], ...files],
+      prompts:base?.prompts, accelerator:base?.type === "accelerator profile", baseName:base?.name, revision:base?.revision, inherited:base?.files || []};
+  });
+  return [...native,...mine];
+}
+
+function activeProfile() {
+  return currentSchema() && profiles().find(p => p.id === state.presetId);
+}
+
+function profileFailure(p) {
+  if (!p) return 'Preset unavailable. Choose another preset.';
+  if (p.error) return p.error;
+
+  if (p.refs?.length && ![...task[1],...task[2]].includes('image_refs')) return 'Choose a task that accepts references.';
+  return '';
+}
+
+function fileStatus(p) {
+  const files = p.files.filter((f,index) => !p.edits?.some(e=>e.index===index && e.file===f.file && e.removed));
+  return profileFailure(p) || (files.some(f=>f.status==='missing') ? 'Missing LoRA' : '') || (files.some(file => file.status === 'download') ? 'Download needed' : 'Ready');
+}
+
+function profileSummary(values, count) {
+  return [values.num_inference_steps && values.num_inference_steps + ' steps', values.sample_solver,
+    values.guidance_scale != null && 'CFG ' + values.guidance_scale, count && count + ' LoRA' + (count > 1 ? 's' : '')]
+    .filter(Boolean).join(' · ') || 'Use model settings';
+}
+
+function renderProfileBar() {
+  const schema = currentSchema();
+  const p = activeProfile();
+  $('profile-open').disabled = $('manage-profiles').disabled = !schema;
+  $('profile-save').disabled = !p || !!p.error;
+  $('profile-current').textContent = p?.name || (schema ? 'Choose another preset' : 'Loading presets…');
+  const overrides = state.overridesByModel[tuningKey()] || {};
+  const diff = differences(p);
+  $('preset-actions').hidden = !p?.id || !diff.length;
+  $('profile-state').textContent = p ? (diff.length ? diff.length + (diff.length===1?' override':' overrides') : fileStatus(p)) : '';
+  $('profile-state').classList.toggle('notice',!!diff.length);
+  const values = {...schema?.defaults,...p?.values,...overrides};
+  $('profile-summary').textContent = p ? profileSummary(values,inheritedRows(p).filter(f=>!f.removed).length + state.loras.length) : '';
+  for (const id of draftFields) {
+    const value = id === 'video-edit-strength' && sliderOwns('denoising_strength') ? p?.values?.denoising_strength : p?.draft?.[id];
+    const changed = !promptKeys[id] && value != null && String(value) !== $(id).value;
+    $(id).classList.toggle('preset-changed',changed);
+    let badge = $('override-' + id);
+    if (changed && !badge) {
+      badge = document.createElement('button');
+      badge.type = 'button'; badge.className = 'small-btn field-undo';
+      badge.id = 'override-' + id;
+      $(id).after(badge);
+    }
+    if (changed) {
+      badge.textContent = 'Override · Reset to ' + value;
+      badge.onclick = event => {
+        event.preventDefault();
+        $(id).value = value;
+        $(id).dispatchEvent(new Event('input',{bubbles:true}));
+        $(id).dispatchEvent(new Event('change',{bubbles:true}));
+      };
+    } else badge?.remove();
+  }
+}
+
+function rememberProfiles(schema) {
+  const key = 'studio.seen.' + state.activeModel;
+  const previous = loadJson(key, null);
+  const next = {};
+  for (const p of schema.presets || []) {
+    if (previous && p.revision && previous[p.id] !== p.revision)
+      p.change = previous[p.id] ? 'Updated' : 'New';
+    else p.change = currentSchema()?.presets?.find(old => old.id === p.id)?.change;
+    next[p.id] = p.revision;
+  }
+  saveJson(key, next);
+}
+
+function profileNotes(p) {
+  const steps = p.values.num_inference_steps;
+  const base = currentSchema().defaults.num_inference_steps;
+  const lines = [];
+  if (p.recommended) lines.push('WanGP recommends this accelerator for the selected model.');
+  if (p.baseName) lines.push('Based on ' + p.baseName + '.');
+  if (steps && base && base !== steps) lines.push('Uses ' + steps + ' sampling steps instead of ' + base +
+    (steps < base ? '. Fewer steps can shorten generation. Actual speed depends on the model and hardware.' : '. More sampling steps may take longer.'));
+  if (p.type === 'accelerator profile' && p.files.length) lines.push('The accelerator pairs its sampling settings with the listed LoRAs. Changing the step count may affect results.');
+  if (p.files.some(f => f.status === 'download')) lines.push('WanGP may download these files when you generate.');
+  if (p.type === 'personal' && p.baseRevision && p.baseRevision !== p.revision) lines.push('The linked profile has changed since this copy was saved.');
+  if (p.type === 'default') lines.push('Uses this model’s defaults. The Quality control can adjust the step count.');
+  if (p.type === 'user settings') lines.push('This WanGP configuration may contain additional saved job settings.');
+  if (p.notes) lines.unshift(p.notes);
+  return lines.join(' ');
+}
+
+function profileDetails(p, other) {
+  const schema = currentSchema();
+  const defaults = {...schema.defaults, ...schema.defaults.custom_settings};
+  const keys = new Set([...Object.keys(other?.values || {}), ...Object.keys(p.values)]);
+  const explanations = {
+    num_inference_steps:'Number of sampling iterations.',
+    guidance_scale:'How strongly the prompt guides sampling.',
+    flow_shift:'Changes the timing of the denoising steps.',
+    sample_solver:'Method used to update the sample each step.',
+    custom_sigmas:'Custom sequence of noise levels.',
+    merge_loras:'When adapter weights are combined with the model.',
+    skip_steps_cache_type:'Reuses calculations across sampling steps.',
+  };
+  const rows = [...keys].map(k => {
+    const before = other?.values[k] ?? defaults[k];
+    const after = p.values[k] ?? defaults[k];
+    const tip = Object.hasOwn(explanations,k) ? explanations[k] : '';
+    return '<tr><td>' + escapeHtml(profileLabel(k)) + (tip ? '<small>' + tip + '</small>' : '') + '</td><td>' + escapeHtml(fmt(before)) +
+      '</td><td class="' + (before !== after ? 'delta' : '') + '">' + escapeHtml(fmt(after)) + '</td></tr>';
+  }).join('');
+  const files = row => row.files.map(f => '<div class="file-line">' + escapeHtml(f.file) +
+    '<br><b>× ' + escapeHtml(f.multiplier) + ' · ' + escapeHtml(f.status) + '</b></div>').join('') || 'None';
+  const options = [...Object.keys(p.draft || {}), ...(p.refs?.length ? [p.refs.length + ' reference(s)'] : [])];
+  return '<h2>' + escapeHtml(p.name) + '</h2><p>' + escapeHtml(profileNotes(p)) + '</p>' +
+    (rows ? '<table><thead><tr><th>Setting</th><th>' + escapeHtml(other?.name || 'Default') +
+      '</th><th>Selected</th></tr></thead><tbody>' + rows + '</tbody></table>' : '') +
+    '<h3>LoRAs</h3>' + files(p) + (other ? '<h3>' + escapeHtml(other.name) + ' · LoRAs</h3>' + files(other) : '') +
+    (options.length ? '<p>Also applies ' + escapeHtml(options.join(', ')) + '</p>' : '');
+}
+
+function renderProfileBrowser() {
+  const all = profiles();
+  let p = all.find(row => row.id === inspecting) || defaultProfile;
+  const category = $('profile-filter').value;
+  const recent = loadJson('studio.recent.' + state.activeModel, []);
+  const term = $('profile-search').value.trim().toLowerCase();
+  const rows = all.filter(row => {
+    const match = !category || category === row.type || (category === 'favorites' && profileStars.has(profileKey(row.id))) ||
+      (category === 'recent' && recent.includes(row.id)) || (category === 'changed' && row.change);
+    return match && [row.name,row.notes,row.values.sample_solver,...row.files.map(f => f.file)].join(' ').toLowerCase().includes(term);
+  });
+  if (category === 'recent') rows.sort((a,b) => recent.indexOf(a.id) - recent.indexOf(b.id));
+  if (rows.length && !rows.includes(p)) p = rows[0];
+  inspecting = p.id;
+  const list = $('profile-list');
+  list.replaceChildren();
+  if (!rows.length) list.textContent = 'No matching presets.';
+  for (const row of rows) {
+    const card = document.createElement('div');
+    card.className = 'profile-row' + (row.id === inspecting ? ' chosen' : '');
+    const star = profileStars.has(profileKey(row.id));
+    const status = fileStatus(row);
+    card.innerHTML = '<button type="button" class="profile-pick"><small>' + escapeHtml(profileTypes[row.type]) +
+      (row.recommended ? ' · Recommended' : '') + (row.id === state.presetId ? ' · Active' : '') + (row.change ? ' · ' + row.change : '') +
+      '</small><strong>' + escapeHtml(row.name) + '</strong><span>' +
+      escapeHtml(profileSummary({...currentSchema().defaults,...row.values},row.files.length)) +
+      '</span><small class="' + (status === 'Ready' ? 'delta' : 'notice') + '">' + escapeHtml(status) +
+      '</small></button><button type="button" aria-label="Favorite preset" class="profile-star">' + (star ? '★' : '☆') + '</button>';
+    card.firstChild.onclick = () => {
+      inspecting = row.id;
+      renderProfileBrowser();
+      $('profile-details').scrollTop = 0;
+    };
+    card.lastChild.onclick = () => {
+      const key = profileKey(row.id);
+      if (star) profileStars.delete(key); else profileStars.add(key);
+      saveJson('studio.profileStars', [...profileStars]);
+      renderProfileBrowser();
+    };
+    list.append(card);
+  }
+  const other = comparison === p.id ? null : all.find(row => row.id === comparison);
+  const details = $('profile-details');
+  if (!rows.length) {
+    details.replaceChildren();
+    $('profile-message').textContent = 'Clear the search or choose a different category.';
+    $('apply-profile').disabled = true;
+    return;
+  }
+  details.innerHTML = profileDetails(p, other);
+  const tools = document.createElement('div');
+  tools.className = 'profile-tools';
+  details.append(tools);
+  function action(label, fn) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'small-btn';
+    btn.textContent = label;
+    btn.onclick = fn;
+    tools.append(btn);
+  }
+  action(comparison === null ? 'Compare' : 'Clear comparison', () => {
+    comparison = comparison === null ? p.id : null;
+    renderProfileBrowser();
+  });
+  if (!p.error) action('Duplicate', () => editProfile(p, 'duplicate'));
+  if (p.type === 'personal') {
+    action('Edit', () => editProfile(p, 'edit'));
+    action('Export', () => exportPersonal(p.id));
+    action('Delete', () => {
+      if (!confirm('Delete this personal preset?')) return;
+      const next = personal.filter(item => item.id !== p.id);
+      if (!storePersonal(next)) return;
+      if (state.presetId === p.id) applyProfile(defaultProfile);
+      inspecting = '';
+      renderProfileBrowser();
+    });
+  }
+  $('profile-message').textContent = profileFailure(p) ||
+    (comparison === p.id ? 'Choose a second preset to compare.' : 'Applies to ' + currentSchema().name);
+  $('apply-profile').disabled = !!profileFailure(p) || !!state.loadingProfiles;
+}
+function personalId() {
+  return 'personal:' + crypto.getRandomValues(new Uint32Array(4)).join('-');
+}
+
+function storePersonal(next) {
+  try {
+    localStorage.setItem(profileStore, JSON.stringify(next));
+    personal.splice(0, personal.length, ...next);
+    return true;
+  } catch {
+    alert('Preset storage is full or unavailable. Export older presets before removing any.');
+    return false;
+  }
+}
+
+function applyProfile(p, keepDraft = false, reset = false) {
+  const schema = currentSchema();
+  if (!schema || !p || profileFailure(p)) return;
+  state.presetId = p.id;
+  state.restored = null;
+  if (reset || keepDraft) {
+    delete state.overridesByModel[tuningKey()];
+    saveJson(STORAGE_OVERRIDES, state.overridesByModel);
+  }
+  const draft = restoreWork(p,reset || keepDraft);
+  state.loras = state.loras.filter(l => !(p.inherited || p.files).some(f => f.file === l.file));
+  if (!keepDraft) {
+    if (sliderOwns('denoising_strength') && p.values?.denoising_strength != null) {
+      $('video-edit-strength').value = p.values.denoising_strength;
+      $('video-edit-strength-val').textContent = Number($('video-edit-strength').value).toFixed(2);
+    }
+
+    for (const [key,value] of Object.entries(draft)) {
+      if (promptKeys[key]) continue;
+      if (key === 'res-tier-select' && /^\d+x\d+$/.test(value)) {
+        $(key).querySelector('[data-exact]')?.remove();
+        const option = new Option(value,value);
+        option.dataset.exact = 'true';
+        $(key).add(option);
+      }
+      $(key).value = value;
+    }
+    $('video-edit-strength-val').textContent = Number($('video-edit-strength').value).toFixed(2);
+    $('neg-prompt-input').classList.toggle('hidden', !$('neg-prompt-input').value);
+  }
+  const key = 'studio.recent.' + state.activeModel;
+  saveJson(key, [p.id, ...loadJson(key, []).filter(id => id !== p.id)].slice(0,10));
+  saveTuning();
+  saveDraft();
+  renderAttachmentChips();
+  renderInspectorModel(schema);
+  renderActiveModelBar();
+  renderReadout();
+}
+
+const draftGroups = {size:['aspect-select','res-tier-select'], duration:['duration-select'],
+  prompt:['prompt-input','neg-prompt-input'], seed:['seed-input']};
+
+function editProfile(p, mode) {
+  if (!p || p.error) return;
+  const mine = personal.find(row => row.id === p.id);
+  const live = ['version','override','new'].includes(mode) || (mode === 'edit' && p.id === state.presetId);
+  const schema = currentSchema();
+  const fields = {...p.fields, ...(live ? state.overridesByModel[tuningKey()] : {})};
+  if (live && sliderOwns('denoising_strength') && schema.fields.some(f => f.key === 'denoising_strength')) {
+    fields.denoising_strength = Number($('video-edit-strength').value);
+  }
+  if (live && !p.id && schema.fields.some(field => field.key === 'num_inference_steps') && !$('quality-select').disabled && $('quality-select').value !== 'balanced') {
+    const steps = schema.defaults.num_inference_steps || 20;
+    fields.num_inference_steps = $('quality-select').value === 'fast' ? Math.max(4,Math.round(steps*.6)) : Math.min(80,Math.round(steps*1.4));
+  }
+  editing = {
+    id:mode === 'edit' ? p.id : personalId(),
+    model:state.activeModel, base:p.base ?? p.id, baseRevision:p.revision,
+    fields, loras:live ? state.loras : mine?.loras || [],
+    refs:live ? state.attachments.image_refs : mine?.refs || [],
+    draft:live ? Object.fromEntries(draftFields.map(key => [key,$(key).value])) : mine?.draft || {},
+    edits:structuredClone(live ? patch.edits : mine?.edits || []),
+    live,
+  };
+  if (live && p.id) for (const [id,key] of Object.entries(promptKeys)) {
+    if (p.prompts?.[key] || p.draft?.[id] != null) editing.draft[id] = patch.prompts[key];
+    else if (p.prompts?.prompt || p.prompts?.negative_prompt) editing.draft[id] = '';
+  }
+  $('editor-title').textContent = mode === 'edit' ? 'Edit preset' : 'Create preset';
+  $('profile-name').value = mode === 'edit' ? p.name : mode === 'duplicate' ? p.name + ' copy' : '';
+  if (mode === 'version' || mode === 'override') {
+    let n = 2;
+    let name = mode === 'override' ? p.name + ' (personal)' : p.name + ' v2';
+    while (personal.some(x=>x.model===editing.model && x.name===name)) name = p.name + ' v' + (++n);
+    $('profile-name').value = name;
+    $('editor-title').textContent = mode === 'override' ? 'Update as personal preset' : 'Create new version';
+  }
+  $('profile-notes').value = p.notes || '';
+  $('profile-base').textContent = 'Linked to ' + (p.baseName || p.name) + '. The original WanGP file stays unchanged. ' +
+    (live ? 'Uses your current adjustments.' : 'Apply first to adjust settings in the inspector.');
+  for (const box of $('profile-parts').querySelectorAll('input')) {
+    const keys = draftGroups[box.value];
+    box.disabled = box.value === 'refs' ? !editing.refs.length || editing.refs.some(r => !r.path) :
+      keys ? !keys.every(key => key in editing.draft) || (box.value === 'duration' && state.mode !== 'video') ||
+        (box.value === 'size' && !['image','video'].includes(state.mode)) : false;
+    box.checked = !box.disabled && (box.value === 'prompt' && live && p.id ?
+      !!(p.prompts?.prompt || p.prompts?.negative_prompt || mine?.draft?.['prompt-input'] != null) : keys ? keys.some(k => k in (mine?.draft || {})) :
+      box.value === 'refs' ? !!mine?.refs?.length : true);
+  }
+  $('profile-editor').showModal();
+  $('profile-name').focus();
+}
+
+function savePersonal(e) {
+  e.preventDefault();
+  const name = $('profile-name').value.trim();
+  if (!name || personal.some(p => p.model === editing.model && p.id !== editing.id && p.name.toLowerCase() === name.toLowerCase()))
+    return alert('Choose a unique preset name.');
+  const {id, model, base, baseRevision} = editing;
+  const record = {id, model, base, baseRevision, name, notes:$('profile-notes').value.trim(), draft:{}};
+  for (const box of $('profile-parts').querySelectorAll('input:checked')) {
+    const keys = draftGroups[box.value];
+    if (keys) for (const key of keys) record.draft[key] = editing.draft[key];
+    else record[box.value] = structuredClone(editing[box.value]);
+  }
+  if (record.loras) record.edits = editing.edits;
+  if (!storePersonal([...personal.filter(p => p.id !== id), record])) return;
+  if (!editing.live) {
+    delete working[JSON.stringify([model,id])];
+    saveJson('studio.working.v1',working);
+  }
+  $('profile-editor').close();
+  inspecting = id;
+  const p = profiles().find(item => item.id === id);
+  if (editing.live) applyProfile(p, true);
+  if ($('profiles').open) {
+    $('profile-search').value = $('profile-filter').value = '';
+    renderProfileBrowser();
+  }
+  toast('Saved ' + name);
+}
+
+function exportPersonal(id) {
+  const p = personal.find(row => row.id === id);
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([JSON.stringify(p,null,2)],{type:'application/json'}));
+  a.download = p.name + '.studio.json';
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+}
+
+async function importPersonal(file) {
+  try {
+    if (!file || file.size > 512000) throw Error();
+    const raw = JSON.parse(await file.text());
+    const schema = currentSchema();
+    if (raw.model !== state.activeModel || ![defaultProfile,...schema.presets].some(p => p.id === raw.base)) throw Error();
+    const fields = raw.fields || {};
+    const loras = raw.loras || [];
+    const refs = raw.refs || [];
+    const draft = raw.draft || {};
+    for (const [key,value] of Object.entries(fields)) {
+      const f = schema.fields.find(field => field.key === key);
+      if (!f || !['boolean','number','string'].includes(typeof value)) throw Error();
+    }
+    if (!Array.isArray(loras) || !loras.every(l => typeof l.file === 'string' && Number.isFinite(Number(l.multiplier)))) throw Error();
+    if (!Array.isArray(refs) || !refs.every(r => typeof r.path === 'string' && typeof r.name === 'string')) throw Error();
+    for (const [key,value] of Object.entries(draft)) {
+      if (!Object.values(draftGroups).flat().includes(key) || typeof value !== 'string') throw Error();
+      if ($(key).tagName === 'SELECT' && ![...$(key).options].some(opt => opt.value === value) &&
+        !(key === 'res-tier-select' && /^\d+x\d+$/.test(value))) throw Error();
+    }
+    const edits = raw.edits || [];
+    if (!Array.isArray(edits) || !edits.every(e=>Number.isInteger(e.index) && typeof e.file==='string' &&
+      (e.removed === true || (Number.isFinite(e.strength) && Math.abs(e.strength)<=5)))) throw Error();
+    const item = {edits,id:personalId(), model:raw.model, base:raw.base, fields, draft,
+      name:String(raw.name || 'Imported').slice(0,80), notes:String(raw.notes || '').slice(0,500),
+      refs:refs.map(({path,name}) => ({path,name})), loras:loras.map(({file,multiplier}) => ({file,multiplier:Number(multiplier)}))};
+    if (personal.some(p => p.name === item.name && p.model === item.model)) item.name += ' copy';
+    if (!storePersonal([...personal,item])) return;
+    inspecting = item.id;
+    $('profile-search').value = $('profile-filter').value = '';
+    renderProfileBrowser();
+  } catch { alert('Choose a Studio JSON preset for this model with an available base profile.'); }
+}
+
+async function loadSchema(model, refresh = false) {
+  const request = ++schemaRequest;
+  state.loadingProfiles = true;
+  renderActiveModelBar();
+  $('profile-refresh').disabled = $('apply-profile').disabled = true;
+  try {
+    const schema = await api('api/models/' + encodeURIComponent(model), {cache:'no-store'});
+    schema.presets = (schema.presets || []).filter(p => p.values && p.files);
+    if (request !== schemaRequest || model !== state.activeModel) return;
+    rememberProfiles(schema);
+    state.schemas.set(model, schema);
+    const p = activeProfile();
+    if (!refresh && p && !state.restored) {
+      if (p.id || working[tuningKey()]) {
+        const draft = restoreWork(p);
+        for (const [id,value] of Object.entries(draft)) if (!promptKeys[id]) $(id).value = value;
+      } else patch = presetBase(p);
+      renderAttachmentChips();
+    } else if (!p || state.restored) patch = presetBase(p || defaultProfile);
+    renderInspectorModel(schema);
+    document.querySelectorAll('.inspector-section').forEach(el => el.classList.remove('hidden'));
+    if (!p) toast('The selected preset is unavailable. Choose another preset.', 'error');
+  } catch (error) {
+    if (request !== schemaRequest) return;
+    if (refresh) alert('Could not refresh presets. ' + error.message);
+    else toast(error.message, 'error');
+  } finally {
+    if (request === schemaRequest) {
+      state.loadingProfiles = false;
+      $('profile-refresh').disabled = false;
+      renderActiveModelBar();
+      if ($('profiles').open) renderProfileBrowser();
+    }
+  }
+}
+
+function setupProfiles() {
+  $('preset-update').onclick = () => {
+    const p = activeProfile();
+    editProfile(p,p.type === 'personal' ? 'edit' : 'override');
+  };
+  $('preset-version').onclick = () => editProfile(activeProfile(),'version');
+  $('preset-reset').onclick = () => applyProfile(activeProfile(),false,true);
+  $('preset-diff').onclick = () => alert(differences(activeProfile()).join('\n'));
+  $('manage-profiles').onclick = $('profile-open').onclick = () => {
+    inspecting = state.presetId;
+    comparison = null;
+    $('profile-search').value = $('profile-filter').value = '';
+    $('profile-model').textContent = currentSchema().name;
+    renderProfileBrowser();
+    $('profiles').showModal();
+    $('profile-list').querySelector('.chosen')?.scrollIntoView({block:'nearest'});
+    loadSchema(state.activeModel,true);
+  };
+  $('profile-refresh').onclick = () => loadSchema(state.activeModel,true);
+  $('profile-search').oninput = $('profile-filter').onchange = renderProfileBrowser;
+  $('apply-profile').onclick = () => {
+    const p = profiles().find(row => row.id === inspecting);
+    if (!p || profileFailure(p) || state.loadingProfiles) return;
+    applyProfile(p);
+    $('profiles').close();
+    toast('Applied ' + p.name);
+  };
+  $('profile-new').onclick = $('profile-save').onclick = () => editProfile(activeProfile() || defaultProfile,'new');
+  $('profile-form').onsubmit = savePersonal;
+  $('profile-import').onclick = () => $('profile-file').click();
+  $('profile-file').onchange = e => {
+    const file = e.target.files[0];
+    if (file) importPersonal(file);
+    e.target.value = '';
+  };
+}
+
+// Inpaint Mask Painter ------------------------------------------------------------------------------------------------
+const maskState = { mode: 'brush', history: [], pointer: null, baseline: document.createElement('canvas') };
+
+// Work in strips to avoid allocating full-size pixel buffers for large images.
+function maskPixels(ctx, operation) {
+  const {width, height} = ctx.canvas;
+  for (let y = 0; y < height; y += 128) {
+    const pixels = ctx.getImageData(0, y, width, Math.min(128, height - y));
+    const d = pixels.data;
+    for (let i = 0; i < d.length; i += 4) {
+      if (operation === 'export') {
+        d[i] = d[i+1] = d[i+2] = d[i+3] > 20 ? 255 : 0;
+        d[i+3] = 255;
+      } else {
+        const selected = operation === 'invert' ? d[i+3] <= 20 :
+          d[i+3] > 20 && d[i] + d[i+1] + d[i+2] >= 384;
+        d[i] = 239;
+        d[i+1] = d[i+2] = 68;
+        d[i+3] = selected ? 255 : 0;
+      }
+    }
+    ctx.putImageData(pixels, 0, y);
+  }
+}
+
+async function openMaskPainter() {
+  const target = state.attachments;
+  if (!target.image_guide?.path) return toast('Add a source image first.', 'error');
+  const base = $('mask-base-canvas');
+  const draw = $('mask-draw-canvas');
+  const load = async file => {
+    const img = new Image();
+    img.src = 'api/file?path=' + encodeURIComponent(file.path);
+    await img.decode();
+    return img;
+  };
+  const source = target.image_guide;
+  const mask = target.image_mask;
+  try {
+    const [img, previous] = await Promise.all([load(source), mask?.path ? load(mask) : null]);
+    if (target !== state.attachments || source !== target.image_guide || mask !== target.image_mask || $('mask-painter').open) return;
+    base.width = draw.width = maskState.baseline.width = img.naturalWidth;
+    base.height = draw.height = maskState.baseline.height = img.naturalHeight;
+    base.getContext('2d').drawImage(img, 0, 0);
+    const ctx = draw.getContext('2d');
+    if (previous) {
+      ctx.drawImage(previous, 0, 0, draw.width, draw.height);
+      maskPixels(ctx, 'import');
+      maskState.baseline.getContext('2d').drawImage(draw, 0, 0);
+    }
+    maskState.history = [];
+    maskState.pointer = null;
+    $('mask-brush-btn').click();
+    $('mask-painter').showModal();
+  } catch {
+    toast('Could not open the source or existing mask. Check the attachments.', 'error');
+  }
+}
+
+function setupMaskPainter() {
+  const draw = $('mask-draw-canvas');
+  const ctx = draw.getContext('2d', {willReadFrequently:true});
+  const baseline = maskState.baseline.getContext('2d', {willReadFrequently:true});
+  const dialog = $('mask-painter');
+  dialog.onclose = () => {
+    maskState.history = [];
+    maskState.pointer = null;
+    draw.width = maskState.baseline.width = $('mask-base-canvas').width = 0;
+  };
+  dialog.oncancel = e => { if ($('mask-apply-btn').disabled) e.preventDefault(); };
+  for (const mode of ['brush', 'eraser']) {
+    $('mask-' + mode + '-btn').onclick = () => {
+      maskState.mode = mode;
+      for (const tool of ['brush','eraser']) {
+        const button = $('mask-' + tool + '-btn');
+        button.classList.toggle('active', mode === tool);
+        button.setAttribute('aria-pressed', String(mode === tool));
+      }
+    };
+  }
+
+  function paint(context, action, start = 0) {
+    if (action.mode === 'clear') return context.clearRect(0,0,draw.width,draw.height);
+    if (action.mode === 'invert') return maskPixels(context, 'invert');
+    const pts = action.points;
+    context.save();
+    context.globalCompositeOperation = action.mode === 'eraser' ? 'destination-out' : 'source-over';
+    context.lineWidth = action.width;
+    context.lineCap = context.lineJoin = 'round';
+    context.fillStyle = context.strokeStyle = '#ef4444';
+    if (!start) {
+      context.beginPath();
+      context.arc(pts[0],pts[1],action.width / 2,0,Math.PI * 2);
+      context.fill();
+    }
+    if (pts.length > 2) {
+      context.beginPath();
+      context.moveTo(pts[start], pts[start+1]);
+      for (let i = start + 2; i < pts.length; i += 2) context.lineTo(pts[i],pts[i+1]);
+      context.stroke();
+    }
+    context.restore();
+  }
+
+  function record(action) {
+    const history = maskState.history;
+    // Fold old operations into one baseline, regardless of the source resolution.
+    while (history.length >= 25 || history.reduce((n,a) => n + (a.points?.length || 0), 0) > 200000)
+      paint(baseline, history.shift());
+    history.push(action);
+    paint(ctx, action);
+  }
+  const point = e => {
+    const r = draw.getBoundingClientRect();
+    return [(e.clientX-r.left)*draw.width/r.width, (e.clientY-r.top)*draw.height/r.height];
+  };
+  draw.onpointerdown = e => {
+    if (e.button !== 0 || maskState.pointer != null) return;
+    draw.setPointerCapture(e.pointerId);
+    maskState.pointer = e.pointerId;
+    record({mode:maskState.mode, width:Number($('mask-size').value)*draw.width/draw.getBoundingClientRect().width, points:point(e)});
+  };
+  draw.onpointermove = e => {
+    if (maskState.pointer !== e.pointerId) return;
+    const action = maskState.history.at(-1);
+    const start = action.points.length - 2;
+    action.points.push(...point(e));
+    paint(ctx, action, start);
+  };
+  draw.onlostpointercapture = draw.onpointerup = draw.onpointercancel = e => {
+    if (maskState.pointer === e.pointerId) maskState.pointer = null;
+  };
+  $('mask-undo-btn').onclick = () => {
+    if (maskState.pointer != null || !maskState.history.pop()) return;
+    ctx.clearRect(0,0,draw.width,draw.height);
+    ctx.drawImage(maskState.baseline,0,0);
+    for (const action of maskState.history) paint(ctx,action);
+  };
+  for (const mode of ['clear','invert']) {
+    $('mask-' + mode + '-btn').onclick = () => {
+      if (maskState.pointer == null) record({mode});
+    };
+  }
+  $('mask-apply-btn').onclick = async () => {
+    const controls = dialog.querySelectorAll('button');
+    controls.forEach(b => b.disabled = true);
+    const out = document.createElement('canvas');
+    try {
+      out.width = draw.width;
+      out.height = draw.height;
+      const output = out.getContext('2d', {willReadFrequently:true});
+      output.drawImage(draw,0,0);
+      maskPixels(output,'export');
+      const blob = await new Promise(resolve => out.toBlob(resolve,'image/png'));
+      if (!blob) throw Error('Failed to encode mask PNG.');
+      await uploadFileForSlot(new File([blob], 'inpaint-mask.png', {type:'image/png'}), 'image_mask');
+      dialog.close();
+      toast('Mask applied.');
+    } catch (error) {
+      alert(error.message);
+    } finally {
+      out.width = 0;
+      controls.forEach(b => b.disabled = false);
+    }
+  };
+}
+
+// Video Tools, Framing & Action Menus ----------------------------------------------------------------------------
+function closeActionMenus() {
+  for (const menu of document.querySelectorAll('.action-menu')) {
+    menu.querySelector('.menu-trigger')?.setAttribute('aria-expanded', 'false');
+    menu.querySelector('.menu-popover')?.classList.add('hidden');
+  }
+}
+
+function setupActionMenus() {
+  document.addEventListener('click', (e) => {
+    const trigger = e.target.closest('.action-menu .menu-trigger');
+    if (trigger) {
+      e.stopPropagation();
+      const menu = trigger.closest('.action-menu');
+      const popover = menu.querySelector('.menu-popover');
+      const open = popover.classList.contains('hidden');
+      closeActionMenus();
+      if (open) {
+        popover.classList.remove('hidden');
+        trigger.setAttribute('aria-expanded', 'true');
+      }
+      return;
+    }
+    const videoBtn = e.target.closest('.action-menu .menu-popover button[data-video-action]');
+    if (videoBtn) {
+      e.stopPropagation();
+      const action = videoBtn.dataset.videoAction;
+      const inLightbox = Boolean(videoBtn.closest('#lightbox'));
+      const item = inLightbox ? state.lightboxItem : previewItem;
+      closeActionMenus();
+      if (!item) return;
+      if (action === 'edit') sendVideoToTask(item, 'Edit a video', 'video_guide');
+      else if (action === 'outpaint') sendVideoToTask(item, 'Outpaint a video', 'video_guide');
+      else if (action === 'grab-frame') grabVideoFrame(item, inLightbox);
+      else if (action === 'last-frame') useLastFrame(item);
+      else if (action === 'upscale') openUpscaleDialog(item);
+      return;
+    }
+    const imgBtn = e.target.closest('.action-menu .menu-popover button[data-image-action]');
+    if (imgBtn) {
+      e.stopPropagation();
+      const action = imgBtn.dataset.imageAction;
+      const inLightbox = Boolean(imgBtn.closest('#lightbox'));
+      const item = inLightbox ? state.lightboxItem : previewItem;
+      closeActionMenus();
+      if (!item) return;
+      if (action === 'edit-refs') sendImageToTask(item, 'image', 'Edit with references', 'image_refs');
+      else if (action === 'inpaint') sendImageToTask(item, 'image', 'Inpaint', 'image_guide', true);
+      else if (action === 'outpaint') sendImageToTask(item, 'image', 'Outpaint image', 'image_guide');
+      else if (action === 'img2img') sendImageToTask(item, 'image', 'Image to image', 'image_guide');
+      else if (action === 'to-3d') sendImageToTask(item, '3d', 'Image to 3D', 'image_refs');
+      else if (action === 'variation') imageAction(imgBtn, true);
+      else if (action === 'upscale') openUpscaleDialog(item);
+      else if (action === 'crop') openCropDialog(item);
+      return;
+    }
+    if (!e.target.closest('.action-menu')) closeActionMenus();
+  });
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') closeActionMenus();
+  });
+}
+
+function renderTaskControls() {
+  const name = task?.[0] || '';
+  const isEditTask = name === 'Edit a video' || name === 'Image to image';
+  const isOutpaintTask = name === 'Outpaint a video' || name === 'Outpaint image';
+  $('extend-controls').classList.toggle('hidden', name !== 'Extend a video');
+  $('video-edit-controls').classList.toggle('hidden', !isEditTask);
+  $('video-outpaint-controls').classList.toggle('hidden', !isOutpaintTask);
+  $('aspect-select').closest('.chip-control')?.classList.toggle('hidden', isOutpaintTask);
+
+  if (isEditTask) {
+    const sel = $('video-edit-mode');
+    const prev = sel.value || sel.dataset.pending || '';
+    const modes = name === 'Image to image'
+      ? (getActiveModelRecord()?.image_edit_modes || [])
+      : (getActiveModelRecord()?.video_edit_modes || []);
+    const fallbackLabel = name === 'Image to image' ? 'Control Image' : 'Control Video';
+    const options = modes.length ? modes : [{ label: fallbackLabel, value: 'V' }];
+    sel.replaceChildren(...options.map(m => new Option(m.label, m.value)));
+    if (prev && options.some(m => m.value === prev)) {
+      sel.value = prev;
+      delete sel.dataset.pending;
+    } else {
+      const preferred = name === 'Image to image' ? ['V', 'VG', 'UV'] : ['GV', 'VGI', 'UVI', 'VU', 'VG', 'V'];
+      const def = preferred.find(v => options.some(m => m.value === v));
+      sel.value = def || options[0].value;
+    }
+    $('video-edit-strength-val').textContent = Number($('video-edit-strength').value || 0.75).toFixed(2);
+  }
+  if (isOutpaintTask) {
+    $('outpaint-mode-ratio').classList.toggle('active', outpaintMode === 'ratio');
+    $('outpaint-mode-ratio').setAttribute('aria-pressed', String(outpaintMode === 'ratio'));
+    $('outpaint-mode-margins').classList.toggle('active', outpaintMode === 'margins');
+    $('outpaint-mode-margins').setAttribute('aria-pressed', String(outpaintMode === 'margins'));
+    $('outpaint-ratio-fields').classList.toggle('hidden', outpaintMode !== 'ratio');
+    $('outpaint-margin-fields').classList.toggle('hidden', outpaintMode !== 'margins');
+    renderOutpaintPreview();
+  }
+  renderReadout();
+}
+
+function renderOutpaintPreview() {
+  const canvas = $('outpaint-preview');
+  const inner = $('outpaint-preview-inner');
+  let top = 0, bottom = 0, left = 0, right = 0, outerW = 160, outerH = 90;
+  if (outpaintMode === 'margins') {
+    top = Math.max(0, parseInt($('outpaint-top').value || '0', 10) || 0);
+    bottom = Math.max(0, parseInt($('outpaint-bottom').value || '0', 10) || 0);
+    left = Math.max(0, parseInt($('outpaint-left').value || '0', 10) || 0);
+    right = Math.max(0, parseInt($('outpaint-right').value || '0', 10) || 0);
+    outerW = 100 + left + right;
+    outerH = 100 + top + bottom;
+    const scale = Math.min(82 / Math.max(1, outerW), 72 / Math.max(1, outerH));
+    canvas.style.width = Math.round(outerW * scale) + 'px';
+    canvas.style.height = Math.round(outerH * scale) + 'px';
+    inner.style.left = (100 * left / outerW).toFixed(1) + '%';
+    inner.style.top = (100 * top / outerH).toFixed(1) + '%';
+    inner.style.width = (100 * 100 / outerW).toFixed(1) + '%';
+    inner.style.height = (100 * 100 / outerH).toFixed(1) + '%';
+    return;
+  }
+  const [rw, rh] = ($('outpaint-ratio').value || '16:9').split(':').map(Number);
+  const ratio = (rw > 0 && rh > 0) ? rw / rh : 16 / 9;
+  const scale = Math.min(82 / ratio, 72);
+  canvas.style.width = Math.round(ratio * scale) + 'px';
+  canvas.style.height = Math.round(scale) + 'px';
+  const anchor = $('outpaint-anchor').value;
+  inner.style.width = '54%';
+  inner.style.height = '54%';
+  inner.style.left = anchor === '0 0 0 100' ? '4%' : anchor === '0 0 100 0' ? '42%' : '23%';
+  inner.style.top = anchor === '0 100 0 0' ? '4%' : anchor === '100 0 0 0' ? '42%' : '23%';
+}
+
+function clearExactSize() {
+  const size = $('res-tier-select');
+  if (size.selectedOptions[0]?.hasAttribute('data-exact')) size.value = '720p';
+  size.querySelector('[data-exact]')?.remove();
+}
+
+function setupTaskControls() {
+  $('video-edit-mode').addEventListener('change', () => {
+    delete $('video-edit-mode').dataset.pending;
+    saveDraft();
+  });
+  $('video-edit-strength').addEventListener('input', () => {
+    $('video-edit-strength-val').textContent = Number($('video-edit-strength').value || 0.75).toFixed(2);
+    saveDraft();
+    renderProfileBar();
+  });
+  for (const [id, mode] of [['outpaint-mode-ratio', 'ratio'], ['outpaint-mode-margins', 'margins']]) {
+    $(id).addEventListener('click', () => {
+      if (mode !== outpaintMode) clearExactSize();
+      outpaintMode = mode;
+      renderTaskControls();
+      saveDraft();
+    });
+  }
+  for (const id of ['outpaint-ratio', 'outpaint-anchor', 'outpaint-top', 'outpaint-bottom', 'outpaint-left', 'outpaint-right']) {
+    $(id).addEventListener('input', () => {
+      if (id !== 'outpaint-anchor') clearExactSize();
+      renderOutpaintPreview(); renderReadout(); saveDraft();
+    });
+  }
+  for (const btn of document.querySelectorAll('[data-outpaint-preset]')) {
+    btn.addEventListener('click', () => {
+      clearExactSize();
+      const parts = btn.dataset.outpaintPreset.split(' ');
+      ['outpaint-top', 'outpaint-bottom', 'outpaint-left', 'outpaint-right'].forEach((id, i) => {
+        $(id).value = parts[i];
+      });
+      renderOutpaintPreview();
+      renderReadout();
+      saveDraft();
+    });
+  }
+}
+
+async function sendImageToTask(item, mode, taskName, slot, openMask = false) {
+  if (!item || !task) return;
+  const capKey = slotCapKey(slot, [taskName]);
+  if (!modelsForMode(mode).some(m => m.capabilities[capKey])) {
+    return toast(`No ${mode} model supports "${taskName}".`, 'error');
+  }
+  setFocus(false);
+  showComposer(true);
+  await setMode(mode, taskName);
+  const file = { path: item.path, name: item.name };
+  if (slot === 'image_refs') state.attachments.image_refs = [file];
+  else setAttachment(state.attachments, slot, file);
+  inputsChanged();
+  if ($('lightbox').open) $('lightbox').close();
+  if (openMask) openMaskPainter();
+  else $('prompt-input').focus();
+}
+
+const cropState = { item: null, img: null, natW: 0, natH: 0, aspect: null, rect: { x: 0, y: 0, w: 0, h: 0 }, drag: null };
+
+function parseCropAspect(text) {
+  if (!text) return null;
+  const [a, b] = text.split(':').map(Number);
+  return a > 0 && b > 0 ? a / b : null;
+}
+
+function fitCropAspectRect(aspect) {
+  const { natW, natH } = cropState;
+  if (!natW || !natH) return;
+  if (!aspect) {
+    cropState.rect = { x: 0, y: 0, w: natW, h: natH };
+    return;
+  }
+  let w = natW, h = Math.round(natW / aspect);
+  if (h > natH) {
+    h = natH;
+    w = Math.round(natH * aspect);
+  }
+  w = Math.max(16, Math.min(natW, w));
+  h = Math.max(16, Math.min(natH, h));
+  cropState.rect = { x: Math.round((natW - w) / 2), y: Math.round((natH - h) / 2), w, h };
+}
+
+function drawCropCanvas() {
+  const canvas = $('crop-canvas');
+  const ctx = canvas.getContext('2d');
+  const { img, natW, natH, rect } = cropState;
+  if (!img || !natW || !natH) return;
+  const cw = canvas.width, ch = canvas.height;
+  const sx = cw / natW, sy = ch / natH;
+  ctx.clearRect(0, 0, cw, ch);
+  ctx.drawImage(img, 0, 0, cw, ch);
+  const dx = rect.x * sx, dy = rect.y * sy, dw = rect.w * sx, dh = rect.h * sy;
+  ctx.fillStyle = 'rgba(0, 0, 0, 0.56)';
+  ctx.fillRect(0, 0, cw, dy);
+  ctx.fillRect(0, dy + dh, cw, ch - (dy + dh));
+  ctx.fillRect(0, dy, dx, dh);
+  ctx.fillRect(dx + dw, dy, cw - (dx + dw), dh);
+  ctx.strokeStyle = 'rgba(255, 255, 255, 0.28)';
+  ctx.lineWidth = 1;
+  for (const t of [1 / 3, 2 / 3]) {
+    ctx.beginPath();
+    ctx.moveTo(dx + dw * t, dy);
+    ctx.lineTo(dx + dw * t, dy + dh);
+    ctx.moveTo(dx, dy + dh * t);
+    ctx.lineTo(dx + dw, dy + dh * t);
+    ctx.stroke();
+  }
+  ctx.strokeStyle = '#60a5fa';
+  ctx.lineWidth = 2;
+  ctx.strokeRect(dx, dy, dw, dh);
+  ctx.fillStyle = '#ffffff';
+  for (const [hx, hy] of [[dx, dy], [dx + dw, dy], [dx, dy + dh], [dx + dw, dy + dh]]) {
+    ctx.fillRect(hx - 4, hy - 4, 8, 8);
+    ctx.strokeRect(hx - 4, hy - 4, 8, 8);
+  }
+  $('crop-size-readout').textContent = `${Math.round(rect.w)} × ${Math.round(rect.h)} px`;
+}
+
+function openCropDialog(item) {
+  if (!item || item.kind !== 'image') return;
+  cropState.item = item;
+  cropState.aspect = null;
+  for (const btn of document.querySelectorAll('#crop-aspect-btns button')) {
+    const active = btn.dataset.cropAspect === '';
+    btn.classList.toggle('active', active);
+    btn.setAttribute('aria-pressed', String(active));
+  }
+  $('crop-target-name').textContent = item.name;
+  const img = new Image();
+  img.onload = () => {
+    if (cropState.item !== item) return;
+    cropState.img = img;
+    cropState.natW = img.naturalWidth;
+    cropState.natH = img.naturalHeight;
+    const canvas = $('crop-canvas');
+    const scale = Math.min(1, 780 / img.naturalWidth, 460 / img.naturalHeight);
+    canvas.width = Math.max(16, Math.round(img.naturalWidth * scale));
+    canvas.height = Math.max(16, Math.round(img.naturalHeight * scale));
+    fitCropAspectRect(null);
+    drawCropCanvas();
+    $('crop-dialog').showModal();
+  };
+  img.onerror = () => toast('Could not load image for cropping.', 'error');
+  img.src = `api/file?path=${encodeURIComponent(item.path)}`;
+}
+
+function setupCropDialog() {
+  const canvas = $('crop-canvas');
+  const toNat = (e) => {
+    const box = canvas.getBoundingClientRect();
+    return {
+      x: Math.max(0, Math.min(cropState.natW, (e.clientX - box.left) * (cropState.natW / box.width))),
+      y: Math.max(0, Math.min(cropState.natH, (e.clientY - box.top) * (cropState.natH / box.height))),
+    };
+  };
+  for (const btn of document.querySelectorAll('#crop-aspect-btns button')) {
+    btn.addEventListener('click', () => {
+      for (const b of document.querySelectorAll('#crop-aspect-btns button')) {
+        b.classList.toggle('active', b === btn);
+        b.setAttribute('aria-pressed', String(b === btn));
+      }
+      cropState.aspect = parseCropAspect(btn.dataset.cropAspect);
+      fitCropAspectRect(cropState.aspect);
+      drawCropCanvas();
+    });
+  }
+  canvas.addEventListener('pointerdown', (e) => {
+    if (e.button !== 0 || !cropState.natW) return;
+    canvas.setPointerCapture(e.pointerId);
+    const pt = toNat(e);
+    const { x, y, w, h } = cropState.rect;
+    const hit = 18 * (cropState.natW / Math.max(1, canvas.getBoundingClientRect().width));
+    const corners = [
+      ['nw', x, y],
+      ['ne', x + w, y],
+      ['sw', x, y + h],
+      ['se', x + w, y + h],
+    ];
+    const corner = corners.find(([, cx, cy]) => Math.hypot(pt.x - cx, pt.y - cy) <= hit);
+    if (corner) {
+      cropState.drag = { mode: corner[0], start: pt, orig: { ...cropState.rect } };
+    } else if (pt.x >= x && pt.x <= x + w && pt.y >= y && pt.y <= y + h) {
+      cropState.drag = { mode: 'move', start: pt, orig: { ...cropState.rect } };
+    } else {
+      cropState.drag = { mode: 'draw', start: pt, orig: { ...cropState.rect } };
+    }
+  });
+  canvas.addEventListener('pointermove', (e) => {
+    if (!cropState.drag || !canvas.hasPointerCapture(e.pointerId)) return;
+    const pt = toNat(e);
+    const { mode, start, orig } = cropState.drag;
+    const { natW, natH, aspect } = cropState;
+    if (mode === 'move') {
+      const nx = Math.max(0, Math.min(natW - orig.w, orig.x + (pt.x - start.x)));
+      const ny = Math.max(0, Math.min(natH - orig.h, orig.y + (pt.y - start.y)));
+      cropState.rect = { x: nx, y: ny, w: orig.w, h: orig.h };
+      drawCropCanvas();
+      return;
+    }
+    const anchorX = mode === 'draw' ? start.x : (mode.includes('w') ? orig.x + orig.w : orig.x);
+    const anchorY = mode === 'draw' ? start.y : (mode.includes('n') ? orig.y + orig.h : orig.y);
+    const dirX = mode === 'draw' ? (pt.x >= anchorX ? 1 : -1) : (mode.includes('w') ? -1 : 1);
+    const dirY = mode === 'draw' ? (pt.y >= anchorY ? 1 : -1) : (mode.includes('n') ? -1 : 1);
+    const maxW = dirX > 0 ? natW - anchorX : anchorX;
+    const maxH = dirY > 0 ? natH - anchorY : anchorY;
+    let w = Math.max(16, Math.min(maxW, Math.abs(pt.x - anchorX)));
+    let h = Math.max(16, Math.min(maxH, Math.abs(pt.y - anchorY)));
+    if (aspect) {
+      if (w / h > aspect) h = w / aspect;
+      else w = h * aspect;
+      if (w > maxW) { w = maxW; h = w / aspect; }
+      if (h > maxH) { h = maxH; w = h * aspect; }
+      if (w < 16) { w = 16; h = w / aspect; }
+      if (h < 16) { h = 16; w = h * aspect; }
+    }
+    const x = dirX > 0 ? anchorX : anchorX - w;
+    const y = dirY > 0 ? anchorY : anchorY - h;
+    cropState.rect = {
+      x: Math.max(0, Math.min(natW - 16, x)),
+      y: Math.max(0, Math.min(natH - 16, y)),
+      w: Math.max(16, Math.min(natW, w)),
+      h: Math.max(16, Math.min(natH, h)),
+    };
+    drawCropCanvas();
+  });
+  const endDrag = () => { cropState.drag = null; };
+  canvas.addEventListener('pointerup', endDrag);
+  canvas.addEventListener('pointercancel', endDrag);
+
+  async function runCrop(animateAfter) {
+    const item = cropState.item;
+    if (!item) return;
+    const saveBtn = $('crop-save-btn'), animBtn = $('crop-animate-btn');
+    saveBtn.disabled = animBtn.disabled = true;
+    try {
+      const { x, y, w, h } = cropState.rect;
+      const cropped = await api('api/gallery/crop', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          path: item.path,
+          revision: item.revision,
+          x: Math.round(x),
+          y: Math.round(y),
+          width: Math.round(w),
+          height: Math.round(h),
+        }),
+      });
+      $('crop-dialog').close();
+      if ($('lightbox').open) $('lightbox').close();
+      await refreshGallery(cropped.name);
+      if (animateAfter) {
+        await sendImageToTask(cropped, 'video', 'Animate an image', 'image_start');
+        toast('Cropped image set as Start Frame.');
+      } else {
+        toast('Saved cropped image.');
+      }
+    } catch (err) {
+      toast(err.message, 'error');
+    } finally {
+      saveBtn.disabled = animBtn.disabled = false;
+    }
+  }
+  $('crop-save-btn').onclick = () => runCrop(false);
+  $('crop-animate-btn').onclick = () => runCrop(true);
+}
+
+async function sendVideoToTask(item, taskName, slot) {
+  if (!item || item.kind !== 'video') return;
+  const capKey = slotCapKey(slot, [taskName]);
+  if (!modelsForMode('video').some(m => m.capabilities[capKey])) {
+    return toast(`No video model supports "${taskName}".`, 'error');
+  }
+  setFocus(false);
+  showComposer(true);
+  await setMode('video', taskName);
+  state.attachments[slot] = { path: item.path, name: item.name };
+  inputsChanged();
+  if ($('lightbox').open) $('lightbox').close();
+  $('prompt-input').focus();
+}
+
+async function grabVideoFrame(item, fromLightbox) {
+  if (!item || item.kind !== 'video') return;
+  try {
+    if (!modelsForMode('video').some(m => m.capabilities.start_frame)) {
+      throw Error('No video model accepts a start frame.');
+    }
+    const videoEl = fromLightbox
+      ? $('lightbox-media').querySelector('video')
+      : [...$('preview').querySelectorAll('video')].at(-1);
+    const timestamp = videoEl && Number.isFinite(videoEl.currentTime) ? videoEl.currentTime : 0;
+    const frame = await api('api/gallery/frame', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ path: item.path, revision: item.revision, timestamp }),
+    });
+    setFocus(false);
+    showComposer(true);
+    await setMode('video', 'Animate an image');
+    state.attachments.image_start = { path: frame.path, name: frame.name };
+    inputsChanged();
+    if ($('lightbox').open) $('lightbox').close();
+    $('prompt-input').focus();
+    toast(`Grabbed frame (${timestamp.toFixed(1)}s) as Start Frame.`);
+  } catch (err) {
+    toast(err.message, 'error');
+  }
+}
+
+async function useLastFrame(item) {
+  if (!item || item.kind !== 'video') return;
+  try {
+    if (!modelsForMode('video').some(m => m.capabilities.start_frame))
+      throw Error('No video model accepts a start frame.');
+    const frame = await api('api/gallery/last-frame', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ path: item.path, revision: item.revision }),
+    });
+    setFocus(false);
+    showComposer(true);
+    await setMode('video', 'Animate an image');
+    state.attachments.image_start = { path: frame.path, name: frame.name };
+    inputsChanged();
+    if ($('lightbox').open) $('lightbox').close();
+    $('prompt-input').focus();
+    toast('Extracted last frame as Start Frame.');
+  } catch (err) {
+    toast(err.message, 'error');
+  }
+}
+
+let upscaleTarget = null;
+let postprocessCatalog = null;
+
+async function openUpscaleDialog(item) {
+  if (!item || !['image', 'video'].includes(item.kind)) return;
+  upscaleTarget = item;
+  try {
+    const catalog = await api('api/postprocess/catalog', {cache:'no-store'});
+    if (upscaleTarget !== item) return;
+    postprocessCatalog = catalog;
+    const list = postprocessCatalog[item.kind] || [];
+    if (!list.length) return toast(`No enabled upscalers found for ${item.kind}.`, 'error');
+    $('upscale-target-name').textContent = item.name;
+    const select = $('upscale-process');
+    select.replaceChildren(...list.map(p => new Option(p.label || p.id, p.id)));
+    renderUpscaleParams(list);
+    $('upscale-dialog').showModal();
+  } catch (err) {
+    toast(err.message, 'error');
+  }
+}
+
+function renderUpscaleParams(list) {
+  const proc = list.find(p => p.id === $('upscale-process').value) || list[0];
+  $('upscale-desc').textContent = proc?.description || '';
+  const box = $('upscale-params');
+  box.innerHTML = '';
+  for (const param of proc?.parameters || []) {
+    if (param.media_type && param.media_type !== 'image') continue;
+    const wrap = document.createElement('label');
+    wrap.className = 'field-stack';
+    const title = document.createElement('span');
+    title.className = 'field-label';
+    title.textContent = param.name.replaceAll('_', ' ');
+    let input;
+    if (param.media_type === 'image') {
+      input = document.createElement('input');
+      input.type = 'file';
+      input.multiple = param.type === 'array';
+      input.accept = uploadExtensions.image.join(',');
+      input.required = param.required !== false;
+      title.textContent += input.required ? ' (required)' : ' (optional)';
+    } else if (Array.isArray(param.enum) && param.enum.length) {
+      input = document.createElement('select');
+      for (const val of param.enum) input.add(new Option(String(val), String(val)));
+      if (param.default != null) input.value = String(param.default);
+    } else if (param.type === 'boolean') {
+      input = document.createElement('input');
+      input.type = 'checkbox';
+      input.checked = Boolean(param.default);
+    } else if (param.type === 'number' || param.type === 'integer') {
+      input = document.createElement('input');
+      input.type = 'number';
+      if (param.minimum != null) input.min = String(param.minimum);
+      if (param.maximum != null) input.max = String(param.maximum);
+      input.step = param.type === 'integer' ? '1' : 'any';
+      if (param.default != null) input.value = String(param.default);
+    } else {
+      input = document.createElement('input');
+      input.type = 'text';
+      if (param.default != null) input.value = String(param.default);
+    }
+    if (param.description) input.title = param.description;
+    if (param.required !== false && input.type !== 'checkbox') input.required = true;
+    input.dataset.paramName = param.name;
+    input.dataset.paramType = param.type || 'string';
+    wrap.append(title, input);
+    box.appendChild(wrap);
+  }
+}
+
+function setupUpscaleDialog() {
+  $('upscale-process').onchange = () => {
+    if (!upscaleTarget || !postprocessCatalog) return;
+    renderUpscaleParams(postprocessCatalog[upscaleTarget.kind] || []);
+  };
+  $('upscale-form').onsubmit = async (e) => {
+    e.preventDefault();
+    if (!upscaleTarget) return;
+    const target = upscaleTarget;
+    const processId = $('upscale-process').value;
+    const files = [];
+    const params = {};
+    for (const el of $('upscale-params').querySelectorAll('[data-param-name]')) {
+      const name = el.dataset.paramName;
+      const type = el.dataset.paramType;
+      if (el.type === 'file') {
+        for (const file of el.files) files.push({name,file});
+        continue;
+      }
+      if (!el.required && el.value === '' && el.type !== 'checkbox') continue;
+      if (el.type === 'checkbox') params[name] = el.checked;
+      else if (type === 'integer') params[name] = parseInt(el.value, 10);
+      else if (type === 'number') params[name] = parseFloat(el.value);
+      else params[name] = el.value;
+    }
+    const btn = $('upscale-run-btn');
+    btn.disabled = true;
+    $('upscale-process').disabled = true;
+    try {
+      for (const {name,file} of files) {
+        if (uploadKind(file) !== 'image') throw Error('Choose a supported reference image.');
+        const body = new FormData();
+        body.append('file',file);
+        const uploaded = await api('api/upload', {method:'POST',body});
+        if (upscaleTarget !== target || !$('upscale-dialog').open) return;
+        (params[name] ??= []).push(uploaded.path);
+      }
+      const res = await api('api/postprocess', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          path: target.path,
+          revision: target.revision,
+          process_id: processId,
+          parameters: params,
+        }),
+      });
+      for (const job of res.jobs || []) upsertJob(job);
+      $('upscale-dialog').close();
+      if ($('lightbox').open) $('lightbox').close();
+      toast('Post-process queued.');
+    } catch (err) {
+      if ($('upscale-dialog').open) alert(err.message);
+      else toast(err.message, 'error');
+    } finally {
+      $('upscale-process').disabled = false;
+      btn.disabled = false;
+    }
+  };
+}
+
+async function init() {
+  applyTheme();
+  if (matchMedia('(max-width: 1060px)').matches) {
+    document.querySelector('.workspace').classList.add('inspector-collapsed');
+    $('inspector-toggle').setAttribute('aria-expanded', 'false');
+  }
+  setupDialogs();
+  bindEvents();
+  try {
+    refreshGallery();
+    const catData = await api('api/catalog');
+    state.models = catData.models || [];
+    for (const button of document.querySelectorAll('[data-cap-required]')) {
+      button.disabled = !modelsForMode(button.dataset.modeRequired).some(m => m.capabilities[button.dataset.capRequired]);
+      if (button.disabled) button.title = 'No compatible model available';
+    }
+
+    renderJobs();
+    setMode(drafts.last?.mode || 'video', drafts.last?.name);
+    connectEvents();
+  } catch (err) {
+    toast(`Studio failed to load: ${err.message}`, 'error');
+  }
+}
+
+init();
