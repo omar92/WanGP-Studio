@@ -21,9 +21,19 @@ ASSET = re.compile(r"(?:js|css)/[\w.-]+\.(?:js|css)|[\w.-]+\.(?:svg|png|webp|ico
 
 
 class GenerateRequest(BaseModel):
+    soundtrack_mode: str = Field(default="auto", pattern="^(auto|mix|replace)$")
+    soundtrack_volume: int = Field(default=35, ge=0, le=100)
+    soundtrack_download: bool = False
+    video_source_revision: str | None = Field(default=None, max_length=32)
+    song_draft: bool = False
+    audio_prompt_type: str | None = None
+    model_mode: str | int | None = None
+    alt_prompt: str | None = Field(default=None, max_length=20000)
+    audio_duration: float | None = Field(default=None, ge=0)
+    audio_scale: float | None = Field(default=None, ge=0, le=1)
     model_type: str = Field(max_length=200)
     prompt: str = Field(default="", max_length=20_000)
-    negative_prompt: str = Field(default="", max_length=5_000)
+    negative_prompt: str | None = Field(default=None, max_length=5_000)
     aspect: str = "16:9"
     resolution_tier: str = Field(default="720p", max_length=32)
     duration_s: float = Field(default=5.0, gt=0, le=600)
@@ -59,7 +69,32 @@ class GenerateRequest(BaseModel):
     video_outpaint_margins: str = ""
 
 
+class VideoExport(BaseModel):
+    path: str
+    revision: str
+    preset: str = ""
+    quality: int | None = Field(default=None, ge=12, le=35)
+
+
+class VideoCut(BaseModel):
+    path: str
+    revision: str
+    start: float = Field(ge=0, allow_inf_nan=False)
+    end: float = Field(gt=0, allow_inf_nan=False)
+    x: int = Field(ge=0)
+    y: int = Field(ge=0)
+    width: int = Field(ge=2)
+    height: int = Field(ge=2)
+    output_width: int = Field(ge=2, le=8192)
+    output_height: int = Field(ge=2, le=8192)
+    audio: bool = True
+    rotate: int = Field(default=0, ge=0, le=270, multiple_of=90)
+    flip: bool = False
+
+
 class CropImageRequest(BaseModel):
+    rotate: int = Field(default=0, ge=0, le=270, multiple_of=90)
+    flip: bool = False
     path: str
     revision: str
     x: int = Field(ge=0)
@@ -85,7 +120,13 @@ class DeleteBatchRequest(BaseModel):
     items: list[GalleryImage] = Field(min_length=1, max_length=200)
 
 
+class SecondaryProcessor(BaseModel):
+    process_id: str
+    parameters: dict[str, Any] = Field(default_factory=dict)
+
+
 class PostprocessRequest(BaseModel):
+    secondary: SecondaryProcessor | None = None
     path: str
     revision: str
     process_id: str
@@ -138,6 +179,10 @@ def create_app(service, *, title: str = "WanGP Studio") -> FastAPI:
     @app.get("/api/catalog")
     async def catalog():
         return await run_in_threadpool(service.list_catalog)
+
+    @app.get("/api/models/{model_type}/download-size")
+    async def download_size(model_type: str):
+        return await run_in_threadpool(service.download_size, model_type)
 
     @app.get("/api/models/{model_type}")
     async def model_schema(model_type: str):
@@ -201,6 +246,20 @@ def create_app(service, *, title: str = "WanGP Studio") -> FastAPI:
         except KeyError as error:
             raise HTTPException(404, error.args[0]) from None
 
+    @app.get("/api/soundtracks/{job_id}/{kind}")
+    def preview_soundtrack(job_id: str, kind: str):
+        try:
+            return FileResponse(service.soundtrack_preview(job_id, kind), headers={"Cache-Control": "no-store"})
+        except (KeyError, ValueError):
+            raise HTTPException(404, "Soundtrack preview is no longer available.") from None
+
+    @app.post("/api/soundtracks/{job_id}/{action}")
+    def finish_soundtrack(job_id: str, action: str):
+        try:
+            return service.finish_soundtrack(job_id, action)
+        except (KeyError, ValueError, OSError) as exc:
+            raise HTTPException(400, str(exc)) from None
+
     @app.get("/api/gallery")
     async def gallery(limit: int = 60, q: str = "", kind: str = "all"):
         limit = max(1, min(int(limit), 1000))
@@ -213,7 +272,7 @@ def create_app(service, *, title: str = "WanGP Studio") -> FastAPI:
     @app.post("/api/gallery/crop")
     def crop_gallery_image(request: CropImageRequest):
         try:
-            return service.crop_image(request.path, request.revision, request.x, request.y, request.width, request.height, request.output_width, request.output_height)
+            return service.crop_image(request.path, request.revision, request.x, request.y, request.width, request.height, request.output_width, request.output_height, request.rotate, request.flip)
         except FileNotFoundError:
             raise HTTPException(404, "This item is no longer in the gallery.") from None
         except PermissionError as error:
@@ -254,6 +313,12 @@ def create_app(service, *, title: str = "WanGP Studio") -> FastAPI:
                 return service.link_references(image.path, image.revision, image.references)
             if action == "last-frame":
                 return service.extract_last_frame(image.path, image.revision)
+            if action == "frame-times":
+                return {"times": service.video_times(image.path, image.revision)}
+            if action == "save-frame":
+                if image.timestamp is None:
+                    raise ValueError("Choose a frame first.")
+                return service.save_frame(image.path, image.revision, image.timestamp)
             if action == "frame":
                 return service.extract_frame(image.path, image.revision, image.timestamp)
             raise HTTPException(404)
@@ -285,6 +350,29 @@ def create_app(service, *, title: str = "WanGP Studio") -> FastAPI:
         except FileNotFoundError as error:
             raise HTTPException(404, str(error)) from None
         return FileResponse(file, filename=file.name if download else None, headers={"Cache-Control": "no-cache"})
+
+    @app.post("/api/video/export-options")
+    async def export_options(request: VideoExport):
+        return await submit(lambda spec: service.export_options(spec["path"], spec["revision"]), request)
+
+    @app.post("/api/video/export")
+    async def export_video(request: VideoExport):
+        return await submit(service.export_video, request)
+
+    @app.post("/api/video/cut")
+    async def cut_video(request: VideoCut):
+        return await submit(service.crop_video, request)
+
+    @app.get("/api/video/details")
+    def video_details(path: str, revision: str):
+        try:
+            return service.video_details(path, revision)
+        except PermissionError as error:
+            raise HTTPException(403, str(error)) from None
+        except FileNotFoundError:
+            raise HTTPException(404, "Video no longer available.") from None
+        except (OSError, ValueError) as error:
+            raise HTTPException(400, str(error)) from None
 
     @app.get("/api/media-meta")
     async def media_meta(path: str):

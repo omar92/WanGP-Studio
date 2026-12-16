@@ -18,6 +18,40 @@ from shared.utils.loras_mutipliers import parse_loras_multipliers
 from shared.utils.setting_names import settings_error
 
 
+class DownloadSizeTests(TestCase):
+    def test_remaining_download(self):
+        from plugins.studio import download_size as sizes
+
+        host = Mock()
+        host.get_model_def.return_value = {"VAE_URLs": ["https://example.org/vae"]}
+        deps = host._get_dropdown_deps.return_value
+        deps.get_model_recursive_prop.return_value = []
+        deps.get_local_model_filename.return_value = "installed"
+        host.get_base_model_type.return_value = "demo"
+        handler = Mock()
+        handler.query_model_files.return_value = []
+        host.model_types_handlers = {"demo": handler}
+        session = Mock()
+        session._ensure_runtime.return_value.module = host
+        service = StudioService(session_override=session)
+        files = [{"filename": "https://example.org/" + name} for name in ("int8", "encoder", "encoder")]
+        sizes._file_size.cache_clear()
+        self.addCleanup(sizes._file_size.cache_clear)
+        with patch.object(sizes.constants, "HF_HUB_OFFLINE", False), patch.object(
+                sizes.model_dropdowns, "get_missing_core_file_entries_for_status", return_value=files
+        ), patch.object(sizes.requests, "head") as head:
+            from unittest.mock import MagicMock
+            response = MagicMock()
+            response.__enter__.return_value = SimpleNamespace(status_code=200, headers={"Content-Length": "100"})
+            head.side_effect = [response, TimeoutError(), response]
+            client = TestClient(create_app(service))
+            url = "/api/models/demo/download-size"
+            self.assertIsNone(client.get(url).json()["download_size_bytes"])
+            self.assertEqual(client.get(url).json()["download_size_bytes"], 200)
+            self.assertEqual(head.call_count, 3)
+            self.assertTrue(head.call_args.kwargs["allow_redirects"])
+
+
 def _png_bytes(size=(8, 8)):
     """Real PNG bytes: upload_attachment decode-checks images since v0.8.1."""
     buffer = io.BytesIO()
@@ -49,6 +83,7 @@ class StudioTests(TestCase):
             "model_type": "example", "seed": 42, "batch_size": 2, "preset_id": "example",
             "image_controls": {"repeat_generation": 4, "batch_size": 4},
         })
+        self.assertEqual([j["seed"] for j in result["jobs"]], [42, 43])
         calls = self.session.submit_task.call_args_list
         self.assertEqual([(c.args[0]["seed"], c.args[0]["batch_size"], c.args[0]["repeat_generation"])
                           for c in calls], [(42, 1, 1), (43, 1, 1)])
@@ -484,6 +519,17 @@ class StudioTests(TestCase):
             with Image.open(service.resolve_safe_file(resp.json()["path"])) as image:
                 self.assertEqual(image.convert("RGB").getpixel((0, 0)), (0, 255, 0))
 
+            request = {"path": clip.name, "revision": str(clip.stat().st_mtime_ns)}
+            self.assertEqual(len(client.post("/api/gallery/frame-times", json=request).json()["times"]), 20)
+            self.assertEqual(client.post("/api/gallery/frame", json=dict(request, timestamp=7)).status_code, 400)
+            saved = client.post("/api/gallery/save-frame", json=dict(request, timestamp=0.99)).json()
+            output = service.resolve_safe_file(saved["path"])
+            with Image.open(output) as image:
+                self.assertEqual(image.convert("RGB").getpixel((0, 0)), (255, 0, 0))
+            self.assertEqual(service._read_sources(output)["timestamp"], 0.9)
+            with patch.object(service, "_run_ffmpeg", return_value=Mock(returncode=1)):
+                self.assertEqual(client.post("/api/gallery/frame", json=dict(request, timestamp=0.2)).status_code, 400)
+
     def test_editor_outpaint_preview_composite_restore_and_cancel(self):
         from plugins.studio.service import _capabilities_for
         with TemporaryDirectory() as directory:
@@ -539,11 +585,20 @@ class StudioTests(TestCase):
                 self.assertEqual(img.getpixel((250, 80)), (0, 0, 255))
                 self.assertTrue(0 < img.getpixel((159, 80))[0] < 255)
             saved = service.image_settings(result.name, str(result.stat().st_mtime_ns))
+            self.assertEqual(service._extract_lineage(result)["alignment"],
+                             dict(kind="outpaint", box=[0, 0, 160, 160]))
             self.assertEqual(saved["task"], "Outpaint image")
             self.assertEqual(saved["prompt"], data["prompt"])
             self.assertEqual(saved["attachments"]["image_guide"]["path"], "scene.png")
             self.assertNotIn("image_refs", saved["attachments"])
             self.assertEqual(saved["video_outpaint_margins"], "0 0 0 100")
+
+    def test_comparison_outpaint_saved_size(self):
+        from plugins.studio.service import _outpaint_box
+        geometry = dict(source="160x160", margins="0 0 100 0", ratio="", native=False,
+                        resolution="320x160", quantum=16)
+        self.assertEqual(_outpaint_box(geometry, (640, 320)), [320, 0, 320, 320])
+        self.assertEqual(_outpaint_box(dict(geometry, native=True), (640, 320)), [320, 0, 320, 320])
 
     def test_image_outpaint_native_and_inpaint_padded_fallback(self):
         from io import BytesIO
@@ -734,6 +789,24 @@ class StudioTests(TestCase):
             with Image.open(service.resolve_safe_file(data["path"])) as cropped:
                 self.assertEqual(cropped.size, (32, 32))
                 self.assertEqual(cropped.getpixel((10, 10)), (0, 200, 50))
+
+            spec = dict(path=src.name, revision=str(src.stat().st_mtime_ns),
+                        x=16, y=16, width=48, height=32, rotate=90, flip=True)
+            rotated = client.post("/api/gallery/crop", json=spec)
+            self.assertEqual(rotated.status_code, 200, rotated.text)
+            saved = rotated.json()
+            self.assertTrue(saved["lineage"]["has_crop"])
+            self.assertEqual(saved["lineage"]["alignment"],
+                             dict(kind="crop", box=[16, 16, 48, 32], rotate=90, flip=True))
+            restored = service.image_settings(saved["path"], saved["revision"])
+            self.assertEqual(restored["recipe"], {**spec, "output_width": 32, "output_height": 48})
+            with Image.open(service.resolve_safe_file(rotated.json()["path"])) as image:
+                self.assertEqual(image.size, (32, 48))
+                self.assertEqual(image.getpixel((2, 2)), (0, 200, 50))
+                self.assertEqual(image.getpixel((2, 45)), (255, 0, 0))
+            self.assertEqual(client.post("/api/gallery/crop", json={**spec, "rotate": 45}).status_code, 422)
+            with Image.open(src) as original:
+                self.assertEqual(original.size, (64, 64))
 
     def test_inpaint_rgba_mask_normalized_to_grayscale(self):
         from io import BytesIO
@@ -1050,6 +1123,25 @@ class StudioTests(TestCase):
             self.assertEqual(inputs["image_start"], [("start.png",None)])
             self.assertEqual(inputs["image_end"], [("end.png",None)])
             self.assertEqual(inputs["image_refs"], [("a.png",None),("b.png",None)])
+
+    def test_song_draft(self):
+        host = Mock(server_config={"enhancer_enabled": 1})
+        host.get_model_def.return_value = {"alt_prompt": {"label": "Music Caption"}}
+        host.get_prompt_enhancer_choices.return_value = ([("Text", "T")], "T", None)
+        session = Mock(_state={})
+        session.merge_settings_with_defaults.side_effect = dict
+        service = StudioService(plugin=host, session_override=session)
+        settings = dict(model_type="song", image_mode=0, video_prompt_type="", alt_prompt="oud")
+        payload = dict(song_draft=True, task_name="Music", prompt="Home in Cairo")
+        lyrics = "[Verse]\nHome again\n[Chorus]\nCairo"
+        with patch.object(service, "_prepare_settings", return_value=(settings, {}, "audio")):
+            host.exec_prompt_enhancer_engine.return_value = [["Style: oud pop\n" + lyrics]]
+            self.assertEqual(service.enhance(payload), dict(prompt=lyrics, alt_prompt="oud pop"))
+            self.assertIn("oud", host.exec_prompt_enhancer_engine.call_args.args[4][0])
+            self.assertNotIn("text_prompt_enhancer_instructions", host.get_model_def.return_value)
+            host.exec_prompt_enhancer_engine.return_value = [["Style: oud pop\n[Verse]"]]
+            with self.assertRaisesRegex(ValueError, "incomplete"):
+                service.enhance(payload)
 
     def test_enhance_rejects_concurrent_before_prepare(self):
         self.assertTrue(self.service._enhance_lock.acquire(blocking=False))
@@ -1737,6 +1829,243 @@ class StudioTests(TestCase):
             self.assertEqual(locked["video_length"], 49)
             self.assertEqual(locked["video_length_locked"], 49)
 
+    def test_audio_recreate_duration_and_sampling(self):
+        md = dict(metadata=dict(main_output=["audio"], name="Speech"), architecture="zonos3_mini",
+                  duration_slider=dict(min=4, max=300, increment=1))
+        self.session.get_model_def.return_value = md
+        self.session.get_default_settings.return_value = dict(top_k=80, top_p=.69)
+        raw = dict(type="WanGP", model_type="voice", prompt="Hello", duration_seconds=5.167, top_k=78)
+        with TemporaryDirectory() as folder, patch("plugins.studio.service.read_media_settings", return_value=raw):
+            service = StudioService(session_override=self.session, outputs_dir_override=folder)
+            path = Path(folder, "voice.wav")
+            path.touch()
+            revision = str(path.stat().st_mtime_ns)
+            self.assertEqual(service.image_settings(path.name, revision)["duration_s"], 5)
+            service._save_sources(path, dict(audio_duration=9, audio_fields=dict(top_p=.66, top_k=71)))
+            saved = service.image_settings(path.name, revision)
+            self.assertEqual(saved["duration_s"], 9)
+            self.assertEqual(saved["fields"], dict(top_k=78, top_p=.66))
+
+    def test_audio_catalog_parity(self):
+        from plugins.studio.api import GenerateRequest
+        md = dict(metadata=dict(main_output=["audio"], name="Speech"), architecture="fish_drama3",
+                  no_lora=True, temperature=True, temperature_slider={"end": 2},
+                  model_modes={"choices": [("Auto", 0)], "default": 0},
+                  custom_settings=[dict(id="save_score", type="dropdown", choices=[("Off", 0), ("ABC", 1)])])
+        self.session.get_model_def.return_value = md
+        self.session.get_default_settings.return_value = dict(model_mode=None, temperature=1.7, top_p=.95,
+            flow_shift=1, denoising_strength=1, cfg_star_switch=0, custom_settings={"save_score": 0})
+        def prepare(**changes):
+            request = GenerateRequest(model_type="test", task_name="Text to speech", prompt="Hello",
+                                      advanced_overrides=changes)
+            return self.service._prepare_settings(self.session, request.model_dump())[0]
+        settings = prepare(save_score=1, top_p=.8, temperature=2)
+        self.assertEqual(settings["custom_settings"]["save_score"], 1)
+        self.assertEqual((settings["model_mode"], settings["top_p"]), (0, .8))
+        for change in (dict(save_score=2), dict(temperature=.09), dict(temperature=2.1),
+                       dict(flow_shift=1), dict(denoising_strength=.5), dict(cfg_star_switch=1)):
+            with self.assertRaises(ValueError):
+                prepare(**change)
+        md.update(first_block_cache=True, spectrum_cache=True, skip_steps_multiplier_choices=[("Balanced", .08)])
+        self.assertEqual(prepare(skip_steps_cache_type="first_block", skip_steps_multiplier=.08)["skip_steps_multiplier"], .08)
+        for change in (dict(skip_steps_cache_type="tea"), dict(skip_steps_multiplier=.2), dict(skip_steps_start_step_perc=101)):
+            with self.assertRaises(ValueError):
+                prepare(**change)
+        md["architecture"] = "nemotron_transcribe"
+        with self.assertRaisesRegex(ValueError, "Transcription"):
+            prepare()
+
+    def test_audio_voice_and_defaults(self):
+        from plugins.studio.api import GenerateRequest
+        md = dict(metadata=dict(main_output=["audio"], name="Speech"), no_lora=True,
+                  alt_prompt={"label": "Voice instruction"},
+                  model_modes={"choices": [("Auto", "auto"), ("Second", "second")], "default": "auto"},
+                  inference_steps=False, temperature=True, top_k_slider=True, top_p_slider=True,
+                  pause_between_sentences=True, duration_slider=dict(min=0, max=60, increment=.5))
+        self.session.get_model_def.return_value = md
+        self.session.get_default_settings.return_value = dict(num_inference_steps=1, temperature=.8, top_k=30,
+            top_p=.8, pause_seconds=.2, negative_prompt="noise", alt_prompt="sample")
+        def prepare(**args):
+            req = GenerateRequest(model_type="voice", prompt="Hello", quality="fast", **args)
+            return self.service._prepare_settings(self.session, req.model_dump())[0]
+        with self.assertRaisesRegex(ValueError, "description"):
+            prepare()
+        for mode in ("auto", "second"):
+            result = prepare(alt_prompt="warm", model_mode=mode, audio_duration=0,
+                             advanced_overrides=dict(temperature=.9, top_k=20, top_p=.7, pause_seconds=.3))
+            self.assertEqual((result["prompt"], result["alt_prompt"], result["model_mode"]), ("Hello", "warm", mode))
+            self.assertEqual(result["duration_seconds"], 0)
+            self.assertNotIn("num_inference_steps", result)
+            self.assertNotIn("negative_prompt", result)
+            self.assertEqual(result["top_k"], 20)
+        for args in (dict(model_mode="unknown"), dict(audio_duration=.3)):
+            with self.assertRaises(ValueError):
+                prepare(alt_prompt="warm", **args)
+        with patch("plugins.studio.service._profile", return_value=dict(negative_prompt="preset", alt_prompt="warm")):
+            for preset in ("", "p"):
+                for negative in (None, "", "edited"):
+                    result = prepare(preset_id=preset, alt_prompt="warm", negative_prompt=negative, audio_duration=.5)
+                    self.assertEqual(result.get("negative_prompt"), negative if negative is not None else "preset" if preset else None)
+
+    def test_audio_source_roles(self):
+        md = dict(metadata=dict(main_output=["audio"]), no_lora=True, audio_scale_name="Edit Noise Level",
+                  duration_slider=dict(min=1, max=240, increment=1),
+                  custom_guide=dict(file_types=[".abc"], audio_prompt_type="1"))
+        self.session.get_model_def.return_value = md
+        self.session.get_default_settings.return_value = dict(audio_scale=.9, duration_seconds=60,
+            custom_settings=dict(inpaint_start_seconds=0, inpaint_end_seconds=2))
+        with TemporaryDirectory() as folder:
+            service = StudioService(session_override=self.session, outputs_dir_override=folder)
+            Path(folder, "source.wav").write_bytes(b"test")
+            score = service.upload_attachment("song.abc", b"X:1\nK:C\nC")["path"]
+            files = dict(audio_guide="source.wav", audio_guide2="source.wav", audio_guide3="source.wav", custom_guide=score)
+            def prepare(code, inputs, **extra):
+                return service._prepare_settings(self.session, dict(model_type="song", prompt="Lyrics",
+                    audio_prompt_type=code, attachments=inputs, **extra))[0]
+            for code in ("A", "B", "AB", "ABD", "A2", "AB2", "ABD2", "AE", "AI", "AC", "1", "12", "0", "2"):
+                md["audio_prompt_type_sources"] = dict(selection=["", code])
+                result = prepare(code, files)
+                expected = {slot for flag, slot in zip("ABD1", files) if flag in code}
+                self.assertEqual(set(result).intersection(files), expected)
+                self.assertEqual(result["audio_prompt_type"], code)
+                for slot in expected:
+                    with self.assertRaises(ValueError):
+                        prepare(code, {k:v for k,v in files.items() if k != slot})
+                if code == "AE":
+                    self.assertEqual(result["audio_scale"], .9)
+                    self.assertEqual(prepare(code, files, audio_scale=0)["audio_scale"], 0)
+                    with self.assertRaises(ValueError):
+                        prepare(code, files, audio_scale=2)
+            md.update(audio_prompt_type_custom_option=dict(flag="0", label="Remove Unexpected Words"),
+                      audio_prompt_type_sources=dict(selection=["", "A", "AB", "ABD"]))
+            self.session.get_default_settings.return_value.update(guidance_scale=2.5, audio_guidance_scale=1.5, alt_scale=0)
+            self.assertEqual(prepare("ABD0", files, advanced_overrides=dict(audio_guidance_scale=2, alt_scale=.5))["audio_prompt_type"], "ABD0")
+            with self.assertRaises(ValueError):
+                prepare("A0", files, advanced_overrides=dict(guidance_scale=0))
+
+    def test_music_parameters(self):
+        from plugins.studio.service import _classify_media_type, _capabilities_for
+        meta = dict(main_output=["audio"], name="Voice in song")
+        tags = dict(group="music", alt_prompt={"label": "Keywords / Tags"})
+        self.assertTrue(_capabilities_for(tags, meta)["music_text"])
+        self.assertFalse(_capabilities_for(dict(group="music"), meta)["music_text"])
+        md = dict(metadata=meta, alt_prompt={"label":"Music Style"}, no_lora=True,
+                  audio_prompt_type_sources={"selection":["0","A"]}, duration_slider={"min":5,"max":60})
+        self.assertEqual(_classify_media_type(md, meta), "audio")
+        self.assertEqual(_classify_media_type({}, dict(main_output=["audio"], name="media sounds")), "audio")
+        self.session.get_model_def.return_value = md
+        payload = dict(model_type="song", task_name="Music", prompt="Lyrics", alt_prompt="Jazz", audio_duration=20)
+        with patch("plugins.studio.service.threading.Thread"):
+            self.service.generate(payload)
+            self.assertEqual(self.session.submit_task.call_args.args[0]["audio_prompt_type"], "0")
+            with self.assertRaises(ValueError):
+                self.service.generate(dict(payload, audio_duration=90))
+
+    def test_video_cut(self):
+        import time
+        from shared.utils.media_settings import has_wangp_settings, read_media_settings
+        with TemporaryDirectory() as folder:
+            service = StudioService(session_override=self.session, outputs_dir_override=folder)
+            path = Path(folder) / "source.mp4"
+            subprocess.run([service._ffmpeg_bin(), "-v", "error", "-f", "lavfi", "-i",
+                            "testsrc2=size=128x96:rate=10", "-f", "lavfi", "-i", "sine=frequency=440",
+                            "-t", "2", "-c:v", "libx264", "-c:a", "aac", str(path)], check=True)
+            before = path.read_bytes()
+            path.with_suffix(".json").write_text(json.dumps(dict(type="WanGP", model_type="example", seed=42)))
+            client = TestClient(create_app(service))
+            spec = dict(path=path.name, revision=str(path.stat().st_mtime_ns), x=10, y=8, width=64, height=64,
+                        output_width=80, output_height=80, start=0.5, end=1.5)
+            for bad in [dict(x=100), dict(output_width=79), dict(end=0.1)]:
+                self.assertEqual(client.post("/api/video/cut", json=dict(spec, **bad)).status_code, 400)
+            r = client.post("/api/video/cut", json=spec)
+            self.assertEqual(r.status_code, 200, r.text)
+            job_id = r.json()["jobs"][0]["id"]
+            for _ in range(150):
+                job = service._jobs[job_id]
+                if job["status"] != "running":
+                    break
+                time.sleep(.1)
+            self.assertEqual(job["status"], "done", job)
+            result = Path(job["outputs"][0])
+            meta = service._probe_media_meta(result)
+            self.assertEqual(meta["dimensions"], "80x80")
+            self.assertEqual(meta["frames"], 10)
+            self.assertTrue(meta["has_audio"])
+            settings = read_media_settings(str(result), "video")
+            self.assertTrue(has_wangp_settings(settings))
+            self.assertEqual(settings["resolution"], "80x80")
+            self.assertEqual(settings["seed"], 42)
+            self.assertEqual(service.image_settings(result.name, str(result.stat().st_mtime_ns))["recipe"]["start"], .5)
+            options = client.post("/api/video/export-options", json=spec).json()["choices"]
+            self.assertEqual(set(options), {"compatible","quality","small","silent","audio","gif"})
+            for preset in options:
+                req = dict(path=path.name, revision=spec["revision"], preset=preset)
+                export = client.post("/api/video/export", json=req)
+                jid = export.json()["jobs"][0]["id"]
+                for _ in range(100):
+                    done = service._jobs[jid]
+                    if done["status"] != "running":
+                        break
+                    time.sleep(.1)
+                self.assertEqual(done["status"], "done", done)
+                copy = Path(done["outputs"][0])
+                subprocess.run([service._ffmpeg_bin(), "-v", "error", "-xerror", "-i", str(copy),
+                                "-f", "null", "-"], check=True)
+                if preset not in ("audio", "gif"):
+                    meta = service._probe_media_meta(copy)
+                    self.assertEqual(meta["has_audio"], preset != "silent")
+                    self.assertAlmostEqual(meta["duration_s"], 2, places=1)
+                self.assertEqual(service.image_settings(copy.name, str(copy.stat().st_mtime_ns))["recipe"]["preset"], preset)
+            self.assertEqual(before, client.get("/api/file", params=dict(path=path.name, download=True)).content)
+            self.assertEqual(before, path.read_bytes())
+
+    def test_verified_video_copy_and_details(self):
+        from threading import Event
+        from plugins.studio.video import render_copy, supports_encoder
+        with TemporaryDirectory() as folder:
+            service = StudioService(session_override=self.session, outputs_dir_override=folder)
+            ffmpeg = service._ffmpeg_bin()
+            self.assertTrue(supports_encoder(ffmpeg, "libx264"))
+            self.assertFalse(supports_encoder(ffmpeg, "studio_invalid"))
+            clip = Path(folder) / "sample.mp4"
+            args = ["-f", "lavfi", "-i", "color=size=128x96:rate=24000/1001",
+                    "-f", "lavfi", "-i", "sine=frequency=440", "-t", "0.5", "-c:v", "libx264", "-c:a", "aac"]
+            stop = Event()
+            result = render_copy(ffmpeg, args, clip, stop, expected_size=(128, 96), audio_tracks=1)
+            client = TestClient(create_app(service))
+            params = {"path": clip.name, "revision": result["revision"]}
+            response = client.get("/api/video/details", params=params)
+            self.assertEqual(response.json()["video"]["avg_frame_rate"], "24000/1001")
+            self.assertEqual(response.json()["audio"][0]["codec_name"], "aac")
+            self.assertEqual(client.get("/api/video/details", params=dict(params, revision="old")).status_code, 400)
+            with self.assertRaises(ValueError):
+                render_copy(ffmpeg, args, Path(folder) / "wrong.mp4", stop, expected_size=(1, 1))
+            stop.set()
+            with self.assertRaises(InterruptedError):
+                render_copy(ffmpeg, args, Path(folder) / "cancel.mp4", stop)
+            self.assertEqual(list(Path(folder).iterdir()), [clip])
+
+    def test_soundtrack_validation(self):
+        from shared.tinyvae.media import encode_video
+        with TemporaryDirectory() as root, patch("plugins.studio.service._soundtrack_models", return_value=[
+                dict(model_type="studio_prismaudio", name="PrismAudio", availability={"status": "missing"},
+                     capabilities={"negative": False})]):
+            service = StudioService(session_override=self.session, outputs_dir_override=root)
+            client = TestClient(create_app(service))
+            video = Path(root, "scene.mp4")
+            video.write_bytes(encode_video([Image.new("RGB", (96, 64), "red")] * 12, 6, lambda: False).video)
+            data = dict(model_type="studio_prismaudio", task_name="Create audio for video",
+                        attachments={"video_source": video.name})
+            self.assertEqual(client.post("/api/output-size", json=data).json()["duration_s"], 2)
+            for changes, message in [({}, "download"), (dict(video_source_revision="1"), "changed"),
+                                     (dict(soundtrack_download=True, soundtrack_mode="mix"), "Mix"),
+                                     (dict(soundtrack_download=True, negative_prompt="buzz"), "negative"),
+                                     (dict(attachments={}), "reference video")]:
+                response = client.post("/api/generate", json=dict(data, **changes))
+                self.assertEqual(response.status_code, 400)
+                self.assertIn(message, response.json()["detail"])
+            self.session.submit_audio_remux.assert_not_called()
+
     def test_video_gallery_metadata_media_meta_and_edit_source(self):
         from shared.tinyvae.media import encode_video
 
@@ -1752,6 +2081,8 @@ class StudioTests(TestCase):
                 self.assertEqual(items[0]["dimensions"], "128x80")
                 self.assertEqual(items[0]["fps"], 12.0)
                 self.assertEqual(items[0]["frames"], 18)
+                self.assertTrue(items[0]["codec"])
+                self.assertIn("audio_codec", items[0])
                 self.assertAlmostEqual(items[0]["duration_s"], 1.5, places=1)
                 self.assertEqual(probe.call_count, 1)
                 service.list_gallery()
@@ -1782,6 +2113,17 @@ class StudioTests(TestCase):
                  patch("plugins.studio.service.threading.Thread"):
                 pp = service.postprocess({"path": "vid_out.mp4", "revision": items[0]["revision"], "process_id": "lanczos"})
             self.assertEqual(pp["jobs"][0]["edit_source"], "vid_out.mp4")
+            temporal = dict(proc, id="rife", type=pp_catalog.PROCESS_TYPE_TEMPORAL_UPSAMPLING)
+            payload = dict(path=out.name, revision=items[0]["revision"], process_id="rife",
+                           secondary={"process_id":"lanczos", "parameters":{}})
+            with patch.object(pp_catalog, "find_processes", side_effect=lambda kind, key, **kw: [temporal if key == "rife" else proc]), patch.object(
+                    pp_catalog, "build_process_value", side_effect=lambda p, params: p["id"]), patch(
+                    "plugins.studio.service.threading.Thread") as thread:
+                self.assertEqual(client.post("/api/postprocess", json=payload).status_code, 200)
+                links = thread.call_args.kwargs["args"][2]
+                self.assertEqual(links["postprocess"]["secondary"]["process_id"], "lanczos")
+                payload["secondary"]["process_id"] = "rife"
+                self.assertEqual(client.post("/api/postprocess", json=payload).status_code, 400)
 
     def test_lineage_gallery_pagination_postprocess_restore_and_batch_trash(self):
         import os

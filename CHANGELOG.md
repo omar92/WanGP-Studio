@@ -4,6 +4,131 @@ Version history for the **WanGP_QOL** Studio & Showrunner enhancements, tracked 
 
 ---
 
+## v0.50.2 (2026-12-16)
+
+- Fixed module startup and limited size checks to two visible models at once. Update badges in place.
+- Estimate missing WanGP variants and dependencies using HEAD only. Cache successful metadata and allow retries.
+- Added backend and browser regressions for size estimates and picker startup.
+
+## v0.50.1 (2026-12-16)
+
+- Download-needed model tags now show the required download size (computed from model file URLs, cached; loaded lazily so the catalog stays fast).
+
+## v0.50.0 (2026-12-16)
+
+- Added Audio → Create audio for video and video Enhance → Generate audio, including the lightbox and History. MMAudio and PrismAudio use native remuxing, source timing, editable prompts and download confirmation.
+- Added four sound presets, automatic mix or replace, adjustable generated volume, temporary playback, Queue review, MP4 or generated WAV saving, discard and local settings recovery.
+- Added API validation and browser coverage using simulated processor output with real FFmpeg mixing, preview and save. No model downloads or GPU inference.
+
+## v0.49.2 (2026-12-16)
+
+- Clear stale model searches on task changes. Show the hidden compatible count and a Clear filters button when a filter empties the picker.
+- Recognize HeartMuLa song models under Music. Added catalog and picker regressions.
+
+## v0.49.1 (2026-12-16)
+
+- Audited Audio and Speech against the native catalog. Excluded transcription engines from generation, routed reference-only speech models to Voice reference, clarified H3 script syntax, checked recording length and corrected History audio routing.
+- Fixed conditional ABC score requirements in the picker, numeric score export, ACE-Step planning and solver defaults, Fish Drama3 Top P, H3 step-skipping controls, sampling bounds and local recovery of omitted sampling and guidance overrides. Removed unrelated controls and placeholder step counts, limited inpaint timings to Inpaint and restored requested duration when native output lengths differ.
+- Added API and browser regressions for audio controls, source switching, History and queued settings. See the [model checklist](AUDIO-AUDIT.md) for verification limits.
+
+## v0.49.0 (2026-12-16)
+
+- Added eight editable Music recipes, mood, tempo and vocal chips, and one-sentence lyrics and style drafting through Enhance.
+- Added backend song response checks and browser coverage for editing and submitting drafts.
+
+## v0.48.0 (2026-12-16)
+
+- Added model-specific speech instructions, language and speaker selection, music planning, source modes, up to three recording roles, ABC upload and independent dialogue cleanup. Presets and Recreate this retain the selected settings.
+- Added lyric section buttons, style hints, duration shortcuts and model-specific duration, strength and negative prompt defaults. Validate increments, continuation length, edit strength and required inputs.
+- Show inference steps, CFG and supported sampling controls. Preserve fixed settings and skip quality scaling for placeholder step counts.
+- Added backend and browser regressions for audio sources, voice settings, negative prompts, sampling, model switches and music shortcuts.
+
+## v0.47.0 (2026-12-16)
+
+- Added shared pointer zoom, independent or linked pan, Fit, fullscreen, persistent view across layouts, Swap, paused Space preview, A/B labels, a difference overlay and a 3x inspection lens.
+- Added automatic crop and image outpaint registration, overlap clipping, manual alignment and independent fitting. Saved output placement in local source links and exposed it through gallery lineage.
+- Unified video playback controls, added nominal frame steps and millisecond timing, and kept media transforms separate from controls.
+- Added backend placement checks and isolated browser regressions for transformed crops, outpaint positioning, divider state, manual movement, Space, fullscreen, inspection controls, video wheel zoom, dragging and stepping. Real GPU render quality remains unverified.
+
+## v0.46.0 (2026-12-16)
+
+- Unified image and video cropping with a persistent Save copy footer, continuation menu, responsive settings, eight handles, exact coordinates, aspect presets, zoom, pan, grid, preview, transforms, undo and redo.
+- Added horizontal flip and clockwise rotation to the image crop API. Keep custom resize settings across framing changes and restore aspect and transform state on reset.
+- Replaced duplicate video sliders with one filmstrip, optional short-clip waveform, draggable range, editable endpoints, keyboard stepping, looping and timeline zoom. Use the original video cut API and queue.
+- Enabled Load settings for crop recipes, saved image recipes alongside source links and preserved image comparison across duplicate gallery events. Tested save → reopen → save for both formats.
+- Fixed startup without a saved draft. Added PNG pixel and validation checks, desktop and narrow editor tests, payload and save checks, and updated browser tests for the current menu groups.
+- Verified an eight-second synthetic clip trimmed to seconds 2–7 with 120 frames and one audio stream at 204 × 360. Remaining review covers real-world multi-track audio sync, variable frame rates and touch-device ergonomics.
+
+## v0.45.0 (2026-12-16)
+
+- Applied Antigravity menu review: image Enhance on preview bar, Use in menu for handoffs, Frames menu for video with Save frame as PNG, Trim here & Extend in video Edit, More menu Load/Compare & Source/Share groups without Favorite/Download duplicates, Load with new seed, honest Load prompt + seed tooltip, History menu mirrors preview structure, Lightbox names unified.
+
+## v0.44.0 (2026-12-16)
+
+- Reorganised preview bar and History menu with Omar: one-row bar (Animate/Extend, Edit, Enhance, Load settings, Load prompt + seed, More, Details, delete icon), grouped Edit/Enhance/More menus, Current frame and Last frame submenus (Animate, Continue from here, AI Edit), History menu submenus, honest names (Load settings instead of Recreate, Details instead of Full size), Copy prompt/Download/Favorite/Add as reference where missing, duplicates removed.
+
+## v0.43.2 (2026-12-16)
+
+- Full size details now show the LoRAs used with weights, negative prompt, steps and guidance, plus reference thumbnails labelled @ImageN (missing references shown as missing, not broken). Requested by Omar during the phase 3 review.
+
+## v0.43.1 (2026-12-16)
+
+- Finished and failed queue cards now have a dismiss button, so individual cards can be cleared without using Clear finished. Requested by Omar during the phase 2 review.
+
+## v0.43.0 (2026-12-16)
+
+- Music is now a first-class Audio task: music models are detected by declared capability or music-style prompt, with separate Music, Sound effects and Audio variation routing instead of falling into Speech.
+- Added lyrics plus Music style fields, model-range duration control and source-audio strength for variations, with backend validation and Recreate restoring duration, style and strength.
+- Added backend and browser regressions for music classification, parameters and queued settings. Finished and committed by Syl after Codex hit its usage limit mid-phase; no real music generation run yet.
+
+## v0.42.0 (2026-12-16)
+
+- Added export presets, optional CRF, encoder checks and Recreate. Original download remains unchanged.
+- Tests decode all six output formats, check audio, compare original bytes and drive export from History.
+
+## v0.41.0 (2026-12-16)
+
+- Added video A/B details, audio selection, shared looping, linked zoom and proportional playback. Align direct trim results to their parent and avoid wipes for differing aspect ratios.
+- Extended playback regressions for audio, zoom and timing controls.
+
+## v0.40.0 (2026-12-16)
+
+- Added optional combined video upscaling and interpolation, separate parameter sets and a combined estimate. Preserve the single-tool request and save both processors for Recreate.
+- Browser tests assert one queue submission. Backend tests reject duplicate types and verify both processors are recorded.
+
+## v0.39.0 (2026-12-16)
+
+- Added a shared video crop, resize and trim editor with aspect presets, range preview, output transforms, audio handling, cancellation and optional next tasks.
+- Verify staged H.264 output before publishing, keep source links and restore editing recipes. Added real rendering, metadata, validation and browser payload tests.
+
+## v0.38.0 (2026-12-16)
+
+- Added Choose frame with a filmstrip, precise seeking, keyboard stepping, speed, loop, PNG save/download and composer destinations. Transfer playback position between Preview and Full size. Stop offscreen History playback.
+- Frame extraction now reports invalid positions and decode failures. Added tests for frame boundaries, source timestamps and the History picker.
+
+## v0.37.0 (2026-12-16)
+
+- Added on-demand video and audio stream inspection, conversion warnings, versioned source links and off-page video processor source recovery.
+- Added cancellable local render helpers, real encoder checks and atomic publication. Tested fractional frame rates, audio, stale revisions, invalid sizes, cancellation and the Full size details control.
+
+## v0.36.0 (2026-12-16)
+
+- Added page-local recovery for failed and cancelled generation jobs, one-item retry, seed and task details, queue error notices and Clear finished. Memory recovery actions now target the submitted draft.
+- Added model setting search and override filtering, consistent availability badges, incompatible choice gating and model switch notices.
+- Added batch seed assertions and a browser regression for filters, retry after composer changes, draft recovery and clearing finished entries.
+
+## v0.35.1 (2026-12-16)
+
+- Fixed Studio startup when a saved prompt contains image references. Prompt History now waits for task selection so the model picker, media History and other controls can load.
+- Added a browser regression for embedded and standalone startup with saved references and switching back to the matching task.
+
+## v0.35.0 (2026-12-16)
+
+- Split video enhancement into Upscale resolution and Interpolate frames across Preview, Lightbox and History. Filter by native type, keep independent settings and route Recreate to the saved tool.
+- Prefer 2× for spatial upscaling when offered without an explicit or saved default.
+- Added video estimates, explicit unknown installation status, download filtering and compact media details using the existing probe. Image processing and single-processor submission remain separate.
+- Added video metadata and browser regressions covering both layouts, processor isolation, search, saved options, Recreate and queued settings.
+
 ## v0.34.0 (2026-12-15)
 
 - Unified authored text, editor instructions and presets for generation, submitted prompt preview and Recreate. Added server validation, explicit missing links, persistent card identities, automatic renumbering and reference Undo.

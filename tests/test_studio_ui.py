@@ -8,7 +8,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest import TestCase, skipUnless
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from PIL import Image
 
@@ -51,6 +51,44 @@ class StudioBrowserTests(TestCase):
             definitions[name] = dict(metadata=meta, model_type=name, no_lora=True, matting=name == "cutout",
                                      image_ref_choices={"choices": [["Main", "KI"], ["References", "I"]]},
                                      max_image_refs=2)
+        song = dict(model_type="music_demo", main_output=["audio"], name="Music with voice", availability={"status":"available"})
+        session.list_model_metadata.return_value.append(song)
+        definitions["music_demo"] = dict(metadata=song, no_lora=True, alt_prompt={"label":"Music Caption"},
+                                         duration_slider=dict(min=5, max=240, default=20, increment=1),
+                                         audio_prompt_type_sources={"selection":["","A","B","AB"]}, audio_scale_name="Source strength",
+                                         model_modes=dict(choices=[("Compose",0),("Instrumental",3)], default=0))
+        if self._testMethodName == "test_video_soundtrack":
+            processors = patch("plugins.studio.service._soundtrack_models", return_value=[
+                dict(model_type="studio_" + name.lower(), name=name, media_type="audio",
+                     availability={"status":"missing"}, capabilities=dict(soundtrack=True,
+                     source_video=True, negative=name=="MMAudio", fixed_steps=True))
+                for name in ("MMAudio", "PrismAudio")])
+            processors.start()
+            self.addCleanup(processors.stop)
+        if self._testMethodName == "test_music":
+            song["media_inputs"] = {"custom_file": {"required": True, "audio_prompt_type": "1"}}
+            definitions["music_demo"]["custom_guide"] = dict(file_types=[".abc"], audio_prompt_type="1")
+            definitions["music_demo"]["audio_prompt_type_sources"]["selection"].append("1")
+            definitions["music_demo"]["custom_settings"] = [
+                dict(id="save_score", type="dropdown", label="Save score", default=0, choices=[("Off", 0), ("ABC", 1)])]
+        if self._testMethodName == "test_audio_switch":
+            for key, seconds, strength in (("stable_demo", 60, .9), ("voice_demo", 0, .5)):
+                meta = dict(song, model_type=key, name="Speech" if key == "voice_demo" else "Effects")
+                session.list_model_metadata.return_value.append(meta)
+                definitions[key] = dict(metadata=meta, no_lora=True,
+                    duration_slider=dict(min=0, max=120, increment=.5, default=seconds),
+                    audio_prompt_type_sources=dict(selection=["", "AE", "AI", "AC"]),
+                    audio_scale_name="Edit Noise Level")
+            definitions["stable_demo"]["custom_settings"] = [
+                dict(id="inpaint_start_seconds", type="float", default=0.0),
+                dict(id="inpaint_end_seconds", type="float", default=10.0)]
+            definitions["voice_demo"]["metadata"]["base_model_type"] = "minimax_h3_tts_ref2va_pruned"
+            definitions["voice_demo"].update(inference_steps=False, spectrum_cache=True, first_block_cache=True,
+                skip_steps_multiplier_choices=[("Balanced", .08), ("High", .1)], alt_prompt=dict(label="Voice instruction"),
+                model_modes=dict(label="Language", choices=[("Auto","auto"),("English","en")], default="auto"))
+            session.get_default_settings.side_effect = lambda key: dict(
+                audio_scale=.9 if key == "stable_demo" else .5, negative_prompt="noise",
+                num_inference_steps=8, guidance_scale=1)
         session.get_model_def.side_effect = definitions.get
         self.service = StudioService(session_override=session, outputs_dir_override=str(root))
         self.session = session
@@ -60,7 +98,14 @@ class StudioBrowserTests(TestCase):
         sock = socket.socket()
         self.addCleanup(sock.close)
         sock.bind(("127.0.0.1", 0))
-        server = uvicorn.Server(uvicorn.Config(create_app(self.service), log_level="error", lifespan="off"))
+        app = create_app(self.service)
+        if self._testMethodName == "test_video_processor_tools":
+            from fastapi import FastAPI
+            mounted = FastAPI()
+            mounted.mount("/studio-dev", app)
+            mounted.mount("/", app)
+            app = mounted
+        server = uvicorn.Server(uvicorn.Config(app, log_level="error", lifespan="off"))
         def serve():
             with asyncio.Runner(loop_factory=asyncio.SelectorEventLoop) as runner:
                 runner.run(server.serve(sockets=[sock]))
@@ -100,6 +145,11 @@ class StudioBrowserTests(TestCase):
         page.wait_for_function("window.state?.schemas.has('demo') && document.querySelectorAll('.media-card').length === 2")
         self.assertFalse(self.errors)
 
+    def history_action(self, title):
+        action = self.page.locator("#card-context-menu button", has_text=title)
+        action.locator("xpath=ancestor::div[contains(@class,'menu-sub-wrap')]/button").click()
+        action.click()
+
     def open_image_action(self, action):
         page = self.page
         page.locator(".media-card", has_text="first.png").press("Enter")
@@ -114,6 +164,28 @@ class StudioBrowserTests(TestCase):
         self.assertTrue(response.value.ok, response.value.text())
         self.assertFalse(self.errors)
         return response.value.request.post_data_json, self.session.submit_task.call_args.args[0]
+
+    def test_download_sizes(self):
+        page = self.page
+        page.evaluate("""() => {
+          const demo = state.models.find(m => m.model_type === 'demo');
+          for (const status of ['partial', 'missing'])
+            state.models.push({...demo, model_type: status, name: status, availability: {status}});
+        }""")
+        calls = []
+
+        def reply(route):
+            calls.append(route.request.url.split("/")[-2])
+            route.fulfill(json={"download_size_bytes": 2**30})
+
+        page.route("**/download-size", reply)
+        page.click("#model-picker-btn")
+        page.uncheck("#installed")
+        page.get_by_text("Partially installed", exact=False).filter(has_text="1.0 GB remaining").first.wait_for()
+        page.locator(".model-card", has_text="Download needed").filter(has_text="1.0 GB").first.wait_for()
+        self.assertCountEqual(calls, ["missing", "partial"])
+        page.keyboard.press("Escape")
+        self.assertFalse(self.errors)
 
     def test_editor_outpaint_directions(self):
         self.open_image_action("outpaint")
@@ -247,6 +319,39 @@ class StudioBrowserTests(TestCase):
         self.assertEqual(page.locator("#preset-prompts textarea").input_value(), "golden light")
         self.assertFalse(self.errors)
 
+    def test_queue_recovery_and_setting_filters(self):
+        page = self.page
+        self.service._watch_job = Mock()
+        page.click("#inspector-toggle")
+        page.fill("#settings-search", "switch_threshold")
+        page.check("#settings-modified")
+        self.assertIn("No matching", page.inner_text("#settings-matches"))
+        page.uncheck("#settings-modified")
+        page.fill("#t3-switch_threshold", "0.8")
+        page.locator("#t3-switch_threshold").press("Tab")
+        page.check("#settings-modified")
+        self.assertTrue(page.is_visible("#t3-switch_threshold"))
+        page.fill("#prompt-input", "Original shot")
+        page.fill("#seed-input", "314")
+        original, _ = self.submit_image()
+        job = next(iter(self.service._jobs.values()))
+        job.update(status="error", error="Test failure")
+        self.service.publish({"type":"job", "job":job})
+        page.fill("#prompt-input", "Different draft")
+        page.click("#queue-pill")
+        with page.expect_response("**/api/generate") as retry:
+            page.get_by_role("button", name="Retry", exact=True).click()
+        self.assertEqual(retry.value.request.post_data_json, original)
+        self.assertEqual(self.session.submit_task.call_args.args[0]["seed"], 314)
+        self.assertEqual(page.input_value("#prompt-input"), "Different draft")
+        page.get_by_role("button", name="Edit settings", exact=True).click()
+        page.wait_for_function("$('prompt-input').value === 'Original shot'")
+        page.click("#queue-pill")
+        page.click("#clear-finished")
+        self.assertEqual(page.locator(".job-card").count(), 1)
+        self.assertEqual(page.locator(".media-card").count(), 2)
+        self.assertFalse(self.errors)
+
     def test_video_history_queue_and_reconnect(self):
         page = self.page
         for i in range(12):
@@ -265,7 +370,7 @@ class StudioBrowserTests(TestCase):
         page.locator("#live-mini").click()
         page.keyboard.press("ArrowLeft")
         self.assertFalse(page.locator("#follow").is_checked())
-        page.locator("#compare-menu-trigger").click()
+        page.locator("#preview-more-menu .menu-trigger").click()
         page.locator("#compare").click()
         page.locator(".media-card").nth(1).click()
         self.assertEqual(page.locator("#preview img").count(), 2)
@@ -338,6 +443,531 @@ class StudioBrowserTests(TestCase):
         page.wait_for_function("$('computed-readout').textContent.includes('1088x720')")
         self.assertFalse(self.errors)
 
+    def test_crop_editor_mobile_and_transform(self):
+        page = self.page
+        page.goto(page.url + '?embedded=1')
+        page.set_viewport_size({"width": 390, "height": 844})
+        page.wait_for_function("window.state?.schemas.has('demo')")
+        page.click("#image-edit-menu .menu-trigger")
+        page.click('#image-edit-menu [data-image-action="crop"]')
+        page.locator("#crop-save-btn:enabled").wait_for()
+        dialog = page.locator("#crop-dialog")
+        self.assertTrue(dialog.evaluate("d=>d.scrollWidth<=d.clientWidth"))
+        page.click('[data-crop-aspect="16:9"]')
+        page.click('#crop-dialog [data-panel="transform"]')
+        dialog.get_by_label("Rotate right").click()
+        dialog.get_by_label("Flip horizontally").click()
+        page.click('#crop-dialog [data-panel="size"]')
+        page.click('#crop-dialog [data-scale="2"]')
+        self.assertEqual(page.input_value("#crop-width"), "90")
+        page.keyboard.press("Control+z")
+        self.assertEqual(page.input_value("#crop-width"), "45")
+        page.keyboard.press("Control+y")
+        self.assertEqual(page.input_value("#crop-height"), "160")
+        page.click('#crop-dialog [data-el="preview"]')
+        self.assertTrue(dialog.locator(".me-box").is_hidden())
+        self.assertLessEqual(page.locator("#crop-save-btn").evaluate("b=>b.getBoundingClientRect().bottom"), 844)
+        with page.expect_response("**/api/gallery/crop") as saved:
+            page.click("#crop-save-btn")
+        response = saved.value
+        self.assertTrue(response.ok, response.text())
+        spec = response.request.post_data_json
+        self.assertEqual([spec[k] for k in ("width", "height", "rotate", "flip")], [80, 45, 270, True])
+        with Image.open(Path(self.service.outputs_dir()) / response.json()["path"]) as output:
+            self.assertEqual(output.size, (90, 160))
+        page.wait_for_function("$('preview').classList.contains('wiping')")
+        page.click(".image-actions .restore-image")
+        page.locator("#crop-save-btn:enabled").wait_for()
+        with page.expect_response("**/api/gallery/crop") as repeated:
+            page.click("#crop-save-btn")
+        self.assertEqual(repeated.value.request.post_data_json, spec)
+        self.assertTrue(repeated.value.ok)
+        self.assertFalse(self.errors)
+
+    def test_video_cut(self):
+        page = self.page
+        (Path(self.service.outputs_dir()) / "scene.mp4").write_bytes(self.clip.video)
+        page.reload()
+        page.locator(".media-card", has_text="scene.mp4").press("Enter")
+        page.click("#lb-video-edit-menu .menu-trigger")
+        page.click('#lb-video-edit-menu [data-video-action="cut"]')
+        page.locator("#cut-save:enabled").wait_for()
+        for w, h in [(390, 844), (1366, 768)]:
+            page.set_viewport_size({"width": w, "height": h})
+            self.assertTrue(page.locator("#video-cut").evaluate("d=>d.scrollWidth<=d.clientWidth"))
+            self.assertLessEqual(page.locator("#cut-save").evaluate("b=>b.getBoundingClientRect().bottom"), h)
+        page.click('[data-cut-aspect="1:1"]')
+        page.locator("#cut-handle-end").press("Home")
+        self.assertTrue(page.is_disabled("#cut-save"))
+        page.click("#cut-reset")
+        self.assertEqual(page.locator('[data-cut-aspect="Free"]').get_attribute("aria-pressed"), "true")
+        self.assertTrue(page.is_disabled("#cut-audio"))
+        page.click("#cut-next-frame")
+        page.click("#cut-in")
+        self.assertGreater(float(page.input_value("#cut-start")), 0)
+        page.click("#cut-clear")
+        page.get_by_label("Output width", exact=True).fill("48")
+        page.get_by_label("Output width", exact=True).press("Tab")
+        page.click('[data-cut-aspect="1:1"]')
+        self.assertEqual(page.input_value("#cut-width"), "48")
+        page.locator("#video-cut").get_by_label("Rotate right").click()
+        box = page.locator("#video-cut .me-box").bounding_box()
+        page.mouse.move(box["x"]+box["width"]/2, box["y"]+box["height"]/2)
+        page.mouse.down()
+        page.mouse.move(box["x"]+box["width"]/2, box["y"]+box["height"]*0.625, steps=4)
+        page.mouse.up()
+        page.locator("#video-cut").get_by_label("Rotate left").click()
+        page.click('#video-cut [data-el="options"]')
+        self.assertTrue(page.locator('#video-cut [data-el="actions"]').is_visible())
+        page.keyboard.press("Escape")
+        with page.expect_response("**/api/video/cut") as result:
+            page.click("#cut-save")
+        self.assertTrue(result.value.ok, result.value.text())
+        spec = result.value.request.post_data_json
+        self.assertEqual([spec[k] for k in ("x","width","height","output_height")], [24,64,64,48])
+        page.locator(".media-card", has_text="-trim-").wait_for()
+        import av
+        with av.open(str(next(Path(self.service.outputs_dir()).glob("*-trim-*.mp4")))) as output:
+            self.assertEqual((output.streams.video[0].width, output.streams.video[0].height), (48, 48))
+            self.assertEqual(len(list(output.decode(video=0))), 3)
+        page.click(".image-actions .restore-image")
+        page.locator("#cut-save:enabled").wait_for()
+        with page.expect_response("**/api/video/cut") as repeated:
+            page.click("#cut-save")
+        self.assertEqual(repeated.value.request.post_data_json, spec)
+        self.assertTrue(repeated.value.ok)
+        page.locator(".media-card", has_text="-trim-").nth(1).wait_for()
+        self.assertFalse(self.errors)
+
+    def test_audio_switch(self):
+        page = self.page
+        self.service._watch_job = Mock()
+        page.click(".mode-tab[data-mode=audio]")
+        page.select_option("#task", "Audio variation")
+        for key, duration, strength in (("music_demo","20","0.5"), ("stable_demo","60","0.9"), ("music_demo","20","0.5")):
+            page.evaluate("key => selectModel(key)", key)
+            self.assertEqual(page.input_value("#audio-duration"), duration)
+            self.assertEqual(page.input_value("#audio-strength"), strength)
+            if key == "stable_demo":
+                if page.locator(".workspace.inspector-collapsed").count():
+                    page.click("#inspector-toggle")
+                timing = page.locator('[data-key="inpaint_end_seconds"] input')
+                self.assertTrue(timing.is_hidden())
+                page.select_option("#audio-source", "AI")
+                page.click("#tier3-fields details:not([open]) summary")
+                timing.fill("6")
+                timing.press("Tab")
+                self.assertEqual(page.evaluate("generationPayload().advanced_overrides.inpaint_end_seconds"), 6)
+                page.select_option("#audio-source", "AE")
+                self.assertTrue(timing.is_hidden())
+                self.assertNotIn("inpaint_end_seconds", page.evaluate("generationPayload().advanced_overrides"))
+            page.locator("#audio-strength").press("Home")
+            self.assertEqual(page.evaluate("generationPayload().audio_scale"), 0)
+            page.fill("#audio-duration", "")
+            self.assertNotIn("audio_duration", page.evaluate("generationPayload()"))
+        page.click(".mode-tab[data-mode=speech]")
+        page.wait_for_function("!state.loadingProfiles && state.activeModel === 'voice_demo'")
+        self.assertIn("Speaker 1:", page.inner_text("#audio-help"))
+        page.click("#tier3-fields details:not([open]) summary")
+        self.assertTrue(page.is_hidden("#t3-skip_steps_multiplier"))
+        page.select_option("#t3-skip_steps_cache_type", "first_block")
+        page.select_option("#t3-skip_steps_multiplier", "0.1")
+        page.fill("#t3-skip_steps_start_step_perc", "30")
+        page.locator("#t3-skip_steps_start_step_perc").press("Tab")
+        page.select_option("#t3-skip_steps_cache_type", "spectrum")
+        self.assertNotIn("skip_steps_multiplier", page.evaluate("generationPayload().advanced_overrides"))
+        page.select_option("#t3-skip_steps_cache_type", "first_block")
+        self.assertNotIn("steps", page.inner_text("#profile-summary"))
+        page.fill("#prompt-input", "Hello")
+        self.assertTrue(page.is_disabled("#generate-btn"))
+        page.fill("#music-style", "Warm and slow")
+        page.select_option("#audio-mode", "en")
+        self.assertEqual(page.input_value("#neg-prompt-input"), "noise")
+        page.fill("#neg-prompt-input", "")
+        request, settings = self.submit_image()
+        self.assertEqual(request["audio_duration"], 0)
+        self.assertEqual(settings["skip_steps_multiplier"], .1)
+        self.assertEqual(settings["skip_steps_start_step_perc"], 30)
+        self.assertEqual(settings["negative_prompt"], "")
+        self.assertEqual(settings["model_mode"], "en")
+        self.assertEqual(settings["alt_prompt"], "Warm and slow")
+        import wave
+        with wave.open(str(self.service.outputs_dir() / "voice.wav"), "wb") as wav:
+            wav.setparams((1, 2, 16000, 0, "NONE", "NONE"))
+            wav.writeframes(bytes(64000))
+        page.reload()
+        page.click(".mode-tab[data-mode=speech]")
+        page.locator(".media-card", has_text="voice.wav").click(button="right")
+        self.history_action("Use as audio reference")
+        page.wait_for_function("state.attachments.audio_guide?.path === 'voice.wav'")
+        self.assertEqual(page.input_value("#task"), "Voice reference")
+        self.assertFalse(self.errors)
+
+    def test_song_tools(self):
+        page = self.page
+        self.service._watch_job = Mock()
+        page.click(".mode-tab[data-mode=audio]")
+        page.click("#song-tools summary", timeout=5000)
+        self.assertTrue(page.is_disabled("#song-write"))
+        self.assertEqual(page.locator("#song-cards button").count(), 8)
+        page.click("#song-cards button:text-is('Egyptian pop')")
+        page.fill("#music-style", page.input_value("#music-style") + ", flute")
+        for label in ("Happy", "Fast", "Slow", "Female"):
+            page.click(f"#song-chips button:text-is('{label}')")
+        style = page.input_value("#music-style")
+        self.assertIn("oud", style)
+        self.assertIn("flute, happy, 70 BPM, female vocals", style)
+        self.assertNotIn("145 BPM", style)
+        page.fill("#song-idea", "Coming home")
+        draft = dict(prompt="[Verse]\nHome\n[Chorus]\nHere", alt_prompt="pop, flute")
+        self.service.enhance = Mock(return_value=draft)
+        page.click("#song-write")
+        page.wait_for_function("$('music-style').value === 'pop, flute'", timeout=5000)
+        sent = self.service.enhance.call_args.args[0]
+        self.assertTrue(sent["song_draft"])
+        self.assertEqual(sent["prompt"], "Coming home")
+        self.assertEqual(sent["task_name"], "Music")
+        page.click("#song-tools summary")
+        request, settings = self.submit_image()
+        for key, value in draft.items():
+            self.assertEqual(request[key], value)
+            self.assertEqual(settings[key], value)
+
+    def test_music_picker_filters(self):
+        page = self.page
+        page.click("#model-picker-btn")
+        page.fill("#model-search-input", "demo")
+        page.click('[data-close-dialog="model-picker"]')
+        page.click(".mode-tab[data-mode=audio]")
+        page.wait_for_function("state.activeModel === 'music_demo'")
+        page.click("#model-picker-btn")
+        self.assertEqual(page.input_value("#model-search-input"), "")
+        page.check("#favorites")
+        page.get_by_role("button", name="Clear filters", exact=True).click()
+        self.assertFalse(page.is_checked("#favorites"))
+        page.locator("#model-list .model-card", has_text="Music with voice").click()
+        self.assertFalse(self.errors)
+
+    def test_music(self):
+        page = self.page
+        self.service._watch_job = Mock()
+        page.click(".mode-tab[data-mode=audio]")
+        page.wait_for_function("state.activeModel === 'music_demo'")
+        self.assertEqual(page.input_value("#task"), "Music")
+        if page.locator(".workspace.inspector-collapsed").count():
+            page.click("#inspector-toggle")
+        page.locator('#tier3-fields select').select_option("1", timeout=5000)
+        page.select_option("#audio-mode", "3")
+        page.select_option("#audio-source", "1")
+        self.assertTrue(page.is_visible('[data-attach-slot="custom_guide"]'))
+        self.assertTrue(page.is_disabled("#generate-btn"))
+        page.select_option("#audio-source", "B")
+        self.assertTrue(page.is_visible('[data-attach-slot="audio_guide2"]'))
+        self.assertFalse(page.is_visible("#audio-strength"))
+        page.select_option("#audio-source", "AB")
+        self.assertTrue(page.is_visible("#audio-strength"))
+        self.assertTrue(page.is_disabled("#generate-btn"))
+        page.select_option("#audio-source", "")
+        page.fill("#music-style", "Soft piano")
+        page.fill("#prompt-input", "")
+        page.click("#lyrics-buttons button:last-child")
+        page.click("#duration-chips button:nth-child(2)")
+        self.assertEqual(page.input_value("#audio-duration"), "60")
+        page.fill("#audio-duration", "31")
+        request, settings = self.submit_image()
+        self.assertNotIn("negative_prompt", request)
+        self.assertEqual(request["advanced_overrides"]["save_score"], 1)
+        self.assertEqual(settings["custom_settings"]["save_score"], 1)
+        self.assertEqual(settings["model_mode"], 3)
+        self.assertEqual(request["audio_duration"], 31)
+        self.assertEqual(settings["duration_seconds"], 31)
+        self.assertEqual(settings["alt_prompt"], "Soft piano")
+        self.assertEqual(settings["prompt"], "[Instrumental]")
+        page.click(".mode-tab[data-mode=video]")
+        page.click(".mode-tab[data-mode=audio]")
+        self.assertEqual(page.input_value("#music-style"), "Soft piano")
+        page.wait_for_function("!state.loadingProfiles")
+        self.assertEqual(page.input_value("#audio-mode"), "3")
+        page.click("#reset-negative")
+        page.fill("#neg-prompt-input", "noise")
+        page.fill("#neg-prompt-input", "")
+        self.assertEqual(page.evaluate("generationPayload().negative_prompt"), "")
+        page.click("#reset-negative")
+        self.assertNotIn("negative_prompt", page.evaluate("generationPayload()"))
+
+    def test_video_soundtrack(self):
+        import subprocess
+        page = self.page
+        root = self.service.outputs_dir()
+        exe = self.service._ffmpeg_bin()
+        source = root / "street.mp4"
+        subprocess.run([exe, "-v", "error", "-f", "lavfi", "-i", "color=blue:s=128x80:r=12:d=2",
+                        "-f", "lavfi", "-i", "sine=frequency=220:duration=2", "-c:v", "libx264",
+                        "-c:a", "aac", str(source)], check=True)
+        original = source.read_bytes()
+
+        def submit(path, **args):
+            # Simulate only the native processor. Preview, mix and publication use real FFmpeg.
+            target = root / (Path(path).stem + "_post.mp4")
+            subprocess.run([exe, "-v", "error", "-i", path, "-f", "lavfi", "-i",
+                            "sine=frequency=880:duration=2", "-map", "0:v", "-map", "1:a",
+                            "-c:v", "copy", "-c:a", "aac", str(target)], check=True)
+            return SimpleNamespace(cancel_requested=False, result=lambda: SimpleNamespace(
+                success=True, errors=[], generated_files=[str(target)]))
+        self.session.submit_audio_remux.side_effect = submit
+        page.reload()
+        page.click(".mode-tab[data-mode=audio]")
+        page.select_option("#task", "Create audio for video")
+        self.assertTrue(page.is_disabled("#generate-btn"))
+        with page.expect_file_chooser() as picker:
+            page.locator('[data-attach-slot="video_source"]').click()
+        picker.value.set_files({"name":"silent.mp4", "mimeType":"video/mp4", "buffer":self.clip.video})
+        page.wait_for_function("!!state.attachments.video_source?.path")
+        self.assertEqual(page.input_value("#sound-mode"), "replace")
+        self.assertTrue(page.is_disabled("#sound-mode"))
+        self.assertTrue(page.is_disabled("#generate-btn"))
+        page.locator(".media-card", has_text="street.mp4").click()
+        if page.is_visible("#lightbox"):
+            page.keyboard.press("Escape")
+        page.click("#video-enhance-menu .menu-trigger")
+        page.click('#video-enhance-menu [data-video-action="soundtrack"]')
+        page.wait_for_function("state.attachments.video_source?.path === 'street.mp4' && !state.loadingProfiles")
+        self.assertEqual(page.input_value("#sound-mode"), "mix")
+        self.assertEqual(page.input_value("#sound-volume"), "35")
+        page.get_by_role("button", name="Footsteps", exact=True).click()
+        page.click("#generate-btn")
+        page.click("#studio-dialog-cancel")
+        self.session.submit_audio_remux.assert_not_called()
+        for action in ("video", "audio"):
+            if action == "audio":
+                page.select_option("#sound-mode", "replace")
+                page.click("#model-picker-btn")
+                page.locator(".model-card", has_text="PrismAudio").click()
+                page.wait_for_function("!state.loadingProfiles")
+                self.assertTrue(page.is_disabled("#neg-toggle-btn"))
+            page.click("#generate-btn")
+            with page.expect_response("**/api/generate") as response:
+                page.click("#studio-dialog-ok")
+            self.assertTrue(response.value.ok, response.value.text())
+            request = response.value.request.post_data_json
+            self.assertEqual(request["attachments"]["video_source"], source.name)
+            self.assertTrue(request["soundtrack_download"])
+            args = self.session.submit_audio_remux.call_args.kwargs
+            self.assertEqual(args["postprocess_audio"], "mmaudio" if action == "video" else "prismaudio")
+            self.assertIn("Footsteps", args["postprocess_audio_prompt"])
+            page.wait_for_function("$('sound-video').readyState >= 1 && $('sound-audio').readyState >= 1", timeout=15000)
+            self.assertAlmostEqual(page.evaluate("$('sound-video').duration"), 2, delta=.1)
+            self.assertEqual(len(list(root.glob("Soundtrack-*"))), int(action == "audio"))
+            with page.expect_response("**/api/soundtracks/*/" + action) as saved:
+                page.click('[data-sound-save="' + action + '"]')
+            self.assertTrue(saved.value.ok, saved.value.text())
+            file = Path(saved.value.json()["job"]["outputs"][0])
+            self.assertEqual(file.suffix, ".mp4" if action == "video" else ".wav")
+            recipe = self.service.image_settings(file.name, str(file.stat().st_mtime_ns))
+            self.assertEqual(recipe["soundtrack_mode"], request["soundtrack_mode"] if request["soundtrack_mode"] != "auto" else "mix")
+            self.assertEqual(recipe["attachments"]["video_source"]["path"], source.name)
+            page.wait_for_function("!$('sound-review').open")
+        self.assertEqual(source.read_bytes(), original)
+        self.assertFalse(self.errors)
+
+    def test_video_export(self):
+        page = self.page
+        (Path(self.service.outputs_dir()) / "scene.mp4").write_bytes(self.clip.video)
+        page.reload()
+        page.locator(".media-card", has_text="scene.mp4").click(button="right")
+        self.history_action("Export copy")
+        page.wait_for_function("!$('export-run').disabled")
+        self.assertEqual(page.locator("#export-preset option[value=audio]").count(), 0)
+        page.select_option("#export-preset", "small")
+        with page.expect_response("**/api/video/export") as result:
+            page.click("#export-run")
+        self.assertEqual(result.value.request.post_data_json["preset"], "small")
+        page.locator(".media-card", has_text="-export-").wait_for()
+        self.assertFalse(self.errors)
+
+    def test_frame_picker(self):
+        page = self.page
+        (Path(self.service.outputs_dir()) / "frames.mp4").write_bytes(self.clip.video)
+        page.reload()
+        page.locator(".media-card", has_text="frames.mp4").click(button="right")
+        self.history_action("Choose frame")
+        middle = page.locator("#frame-strip canvas").nth(1)
+        middle.wait_for()
+        self.assertGreater(middle.evaluate("c => c.getContext('2d').getImageData(64,36,1,1).data[2]"), 200)
+        page.click("#frame-last")
+        page.keyboard.press("ArrowLeft")
+        self.assertIn("2/3", page.inner_text("#frame-time"))
+        with page.expect_response("**/api/gallery/save-frame") as saved:
+            page.click("#frame-use")
+        self.assertTrue(saved.value.ok, saved.value.text())
+        self.assertAlmostEqual(saved.value.request.post_data_json["timestamp"], 1/6)
+        page.locator(".media-card", has_text="-frame.png").wait_for()
+        self.assertFalse(self.errors)
+
+    def test_video_processor_tools(self):
+        from postprocessing import catalog
+        page = self.page
+        root = Path(self.service.outputs_dir())
+        (root / "source.mp4").write_bytes(self.clip.video)
+        base = page.url + "studio-dev/"
+        spatial, temporal = "spatial_upsampling", "temporal_upsampling"
+
+        def processor(key, label, kind, download=None):
+            return dict(id=key, label=label, type=kind, download_needed=download,
+                        parameters=[dict(name="multiplier", type="number", enum=[2, 4], default=2)])
+
+        video = [processor("large", "RIFE spatial", spatial), processor("rife", "Lanczos motion", temporal),
+                 processor("extra", "Z extra", spatial, True),
+                 dict(processor("off", "Disabled", temporal), status="disabled")]
+        video[0]["parameters"][0].pop("default")
+        video[0]["parameters"][0]["enum"] = [1, 2, 4]
+        self.service.list_postprocesses = lambda: dict(video=video, image=[])
+        self.service._watch_job = Mock()
+        self.enterContext(patch.object(catalog, "find_processes",
+                                       side_effect=lambda kind, key, **kw: [p for p in video if p["id"] == key]))
+        self.enterContext(patch.object(catalog, "build_process_value",
+                                       side_effect=lambda p, params: p["id"] + str(int(params["multiplier"]))))
+        page.evaluate("""localStorage.setItem('studio.postprocess.last.v1', JSON.stringify({
+            image:{processId:'still'},video:{processId:'rife',parameters:{multiplier:4}}}))""")
+
+        def open_tool(menu, title):
+            page.locator(menu + " .menu-trigger").click()
+            page.locator(menu + " button", has_text=title).click()
+            page.locator("#upscale-dialog").wait_for()
+            self.assertEqual(page.inner_text("#upscale-title"), title)
+            self.assertTrue(page.eval_on_selector("#upscale-form", "e=>e.scrollWidth<=e.clientWidth+1"))
+
+        card = page.locator(".media-card", has_text="source.mp4")
+        field = page.locator('#upscale-params [data-param-name="multiplier"]')
+        for narrow in (False, True):
+            page.set_viewport_size(dict(width=420 if narrow else 1600, height=820 if narrow else 950))
+            page.goto(base + ("?embedded=1" if narrow else ""))
+            if narrow:
+                page.locator("#theme-toggle").click()
+            card.wait_for()
+            if "selected" not in card.get_attribute("class").split():
+                card.click()
+            self.assertIn("96x64", page.inner_text("#preview-video-info"))
+            for title, key, slot, factor in [("Upscale resolution", "large", spatial, "4"),
+                                             ("Interpolate frames", "rife", temporal, "2")]:
+                open_tool("#video-enhance-menu", title)
+                self.assertEqual(page.input_value("#upscale-process"), key)
+                self.assertEqual(field.input_value(), factor if narrow else ("4" if key == "rife" else "2"))
+                self.assertIn("Unknown", page.inner_text("#upscale-cards"))
+                page.check("#processor-installed")
+                self.assertEqual(page.locator(".upscale-card:visible").count(), 1)
+                page.fill("#processor-search", "absent")
+                self.assertTrue(page.is_disabled("#upscale-run-btn"))
+                page.fill("#processor-search", "")
+                field.select_option(factor)
+                self.assertIn("384 × 256" if key == "large" else "5 frames", page.inner_text("#processor-output"))
+                with page.expect_response("**/api/postprocess") as result:
+                    page.click("#upscale-run-btn")
+                self.assertTrue(result.value.ok, result.value.text())
+                self.assertEqual(result.value.request.post_data_json["process_id"], key)
+                kwargs = self.session.submit_media_postprocessing.call_args.kwargs
+                self.assertEqual(kwargs[slot], key + factor)
+                self.assertEqual(kwargs[temporal if slot == spatial else spatial], "")
+                page.locator("#upscale-dialog").wait_for(state="hidden")
+                card.press("Enter")
+                open_tool("#lb-video-tools-menu", title)
+                self.assertEqual(field.input_value(), factor)
+                page.click('#upscale-dialog .icon-btn')
+                page.click('#lightbox [data-close-dialog="lightbox"]')
+                card.click(button="right")
+                self.history_action(title)
+                page.locator("#upscale-dialog").wait_for()
+                self.assertEqual(page.inner_text("#upscale-title"), title)
+                page.keyboard.press("Escape")
+        self.assertEqual(page.evaluate("JSON.parse(localStorage.getItem('studio.postprocess.last.v1')).image.processId"), "still")
+        result_file = root / "interpolated.mp4"
+        result_file.write_bytes(self.clip.video)
+        self.service._save_sources(result_file, {"task": "Post-process", "postprocess": {
+            "process_id": "rife", "label": "Motion", "kind": "video", "source": "source.mp4",
+            "parameters": {"multiplier": 4}}})
+        page.reload()
+        page.locator(".media-card", has_text="interpolated.mp4").press("Enter")
+        page.locator("#lightbox .restore-image:visible").first.click()
+        page.locator("#upscale-dialog").wait_for()
+        self.assertEqual(page.inner_text("#upscale-title"), "Interpolate frames")
+        self.assertIn("source.mp4", page.inner_text("#upscale-target-name"))
+        self.assertEqual(field.input_value(), "4")
+        page.click("#upscale-dialog .icon-btn")
+        open_tool("#video-enhance-menu", "Upscale resolution")
+        page.check("#pair-toggle")
+        self.assertEqual(page.input_value("#pair-select"), "rife")
+        self.assertIn("12 fps", page.inner_text("#processor-output"))
+        before = self.session.submit_media_postprocessing.call_count
+        with page.expect_response("**/api/postprocess") as both:
+            page.click("#upscale-run-btn")
+        self.assertTrue(both.value.ok, both.value.text())
+        self.assertEqual(both.value.request.post_data_json["secondary"]["process_id"], "rife")
+        self.assertEqual(self.session.submit_media_postprocessing.call_count, before + 1)
+        kwargs = self.session.submit_media_postprocessing.call_args.kwargs
+        self.assertEqual((kwargs[spatial], kwargs[temporal]), ("large4", "rife2"))
+        page.locator("#upscale-dialog").wait_for(state="hidden")
+        video.clear()
+        page.click("#video-enhance-menu .menu-trigger")
+        page.click('#video-enhance-menu [data-video-action="interpolate"]')
+        page.locator(".toast", has_text="No enabled processors").wait_for()
+        self.assertFalse(page.is_visible("#upscale-dialog"))
+        self.assertFalse(self.errors)
+
+    def test_smart_comparison(self):
+        page = self.page
+        root = Path(self.service.outputs_dir())
+        source = root / "first.png"
+        self.service.crop_image(source.name, str(source.stat().st_mtime_ns), 8, 16, 40, 24, rotate=90, flip=True)
+        extended = root / "expanded.png"
+        Image.new("RGB", (160, 80), "blue").save(extended)
+        self.service._save_sources(extended, {"image_guide": source.name, "outpaint": {"box": [80, 0, 80, 80]}})
+        page.goto(page.url + "?embedded=1")
+        for title in ("-crop-", "expanded.png"):
+            page.locator(".media-card", has_text=title).click(button="right")
+            self.history_action("Compare with original")
+            page.wait_for_function("document.querySelectorAll('#preview.registered img').length===2 && [...document.querySelectorAll('#preview img')].every(m=>m.complete)")
+            a, b = [m.bounding_box() for m in page.locator("#preview img").all()]
+            if title == "-crop-":
+                self.assertAlmostEqual(b["x"], a["x"] + a["width"]*.1, delta=1)
+                self.assertAlmostEqual(b["height"], a["height"]*.3, delta=1)
+            else:
+                self.assertAlmostEqual(a["x"], b["x"] + b["width"]*.5, delta=1)
+                self.assertAlmostEqual(a["width"], b["width"]*.5, delta=1)
+                self.assertGreater(int(page.input_value("#divider")), 50)
+                page.locator("#divider").press("ArrowLeft")
+                split = page.input_value("#divider")
+                page.click("#compare-mode-btn")
+                page.click("#compare-mode-btn")
+                self.assertEqual(page.input_value("#divider"), split)
+            page.click("#compare-options")
+            page.select_option("#compare-align", "overlap")
+            self.assertTrue(page.locator("#preview img").evaluate_all("ms=>ms.some(m=>m.style.clipPath)"))
+            page.check("#compare-difference")
+            self.assertTrue(page.locator("#divider").is_hidden())
+            page.uncheck("#compare-difference")
+            page.select_option("#compare-align", "manual")
+            self.assertFalse(page.is_checked("#compare-link"))
+            page.check("#compare-magnify")
+            page.keyboard.press("Escape")
+            page.click("#compare-swap")
+            self.assertTrue(page.locator("#preview .image-frame").first.evaluate("f=>f.classList.contains('front')"))
+            page.locator("#preview").hover(position={"x": 110, "y": 110})
+            self.assertTrue(page.is_visible("#compare-lens"))
+            page.mouse.down()
+            page.mouse.move(page.locator("#preview").bounding_box()["x"]+140,
+                            page.locator("#preview").bounding_box()["y"]+120)
+            page.mouse.up()
+            self.assertIn("translate", page.locator("#preview img").last.evaluate("m=>m.style.transform"))
+            page.keyboard.down("Space")
+            self.assertTrue(page.locator("#preview .front").evaluate("f=>f.dataset.label==='B'"))
+            page.keyboard.up("Space")
+            self.assertTrue(page.locator("#preview .front").evaluate("f=>f.dataset.label==='A'"))
+            page.click("#compare-full")
+            page.wait_for_function("!!document.fullscreenElement")
+            page.click("#compare-exit-btn")
+            page.wait_for_function("!document.fullscreenElement")
+        self.assertFalse(self.errors)
+
     def test_video_parity_framing_chips_compare_and_menus(self):
         import io, json, wave
         page = self.page
@@ -354,6 +984,10 @@ class StudioBrowserTests(TestCase):
         # Stale attachment must be cleared when sending a video to a task, and framing/duration match source.
         page.evaluate("state.attachments.image_start = {name:'first.png', path:'first.png'}")
         page.locator(".media-card", has_text="clip_a.mp4").press("Enter")
+        with page.expect_response("**/api/video/details?*") as details:
+            page.locator("#lightbox-details summary").click()
+        self.assertEqual(details.value.json()["display_size"], [96, 64])
+        page.locator("#lightbox-details", has_text="96 × 64 display").wait_for()
         page.locator("#lb-video-edit-menu .menu-trigger").click()
         page.locator('#lb-video-edit-menu [data-video-action="edit"]').click()
         page.wait_for_function("!$('lightbox').open && $('task').value === 'Edit a video' && !!state.attachments.video_guide?.path")
@@ -383,7 +1017,7 @@ class StudioBrowserTests(TestCase):
         # Synced video compare reuses #compare-banner, pairs 2 video frames, and drives shared controls.
         page.locator(".media-card", has_text="first.png").click()
         page.locator(".media-card", has_text="clip_b.mp4").click()
-        page.locator("#compare-menu-trigger").click()
+        page.locator("#preview-more-menu .menu-trigger").click()
         page.locator("#compare").click()
         page.locator(".media-card", has_text="clip_a.mp4").click()
         page.wait_for_function("document.querySelectorAll('#preview .image-frame > video').length === 2")
@@ -393,6 +1027,41 @@ class StudioBrowserTests(TestCase):
         self.assertFalse(page.locator("#compare-banner").is_hidden())
         self.assertFalse(page.locator("#compare-mode-btn").is_hidden())
         self.assertFalse(page.locator("#video-compare-bar").is_hidden())
+
+        page.click("#compare-next")
+        page.wait_for_function("Array.from(document.querySelectorAll('#preview video')).every(v=>v.paused && v.currentTime>0)")
+        page.click("#compare-prev")
+        page.wait_for_function("Array.from(document.querySelectorAll('#preview video')).every(v=>v.currentTime<.001)")
+        box = page.locator("#preview .image-frame").first.bounding_box()
+        x, y = box["x"] + box["width"]*.4, box["y"] + box["height"]*.4
+        page.mouse.move(x, y)
+        page.mouse.wheel(0, -180)
+        page.wait_for_function("$('compare-zoom').textContent !== '100%'")
+        page.mouse.down()
+        page.mouse.move(x+35, y+25, steps=4)
+        page.mouse.up()
+        transforms = page.locator("#preview video").evaluate_all("vs=>vs.map(v=>v.style.transform)")
+        self.assertEqual(transforms[0], transforms[1])
+        self.assertIn("translate", transforms[0])
+        page.click("#compare-mode-btn")
+        self.assertIn("translate", page.locator("#preview video").first.evaluate("v=>v.style.transform"))
+        self.assertEqual(page.locator("#compare-zoom").inner_text(), "131%")
+        page.mouse.move(x,y)
+        page.mouse.wheel(0, 90)
+        page.wait_for_function("$('compare-zoom').textContent==='114%'")
+        page.mouse.dblclick(x,y)
+        self.assertEqual(page.locator("#compare-zoom").inner_text(), "100%")
+        page.click("#compare-mode-btn")
+        page.click("#compare-audio")
+        self.assertTrue(page.evaluate("Array.from(document.querySelectorAll('#preview video')).every(v=>v.muted)"))
+        page.click("#compare-audio")
+        self.assertTrue(page.evaluate("!document.querySelector('#preview video').muted"))
+        page.click("#compare-zoom")
+        self.assertTrue(page.evaluate("Array.from(document.querySelectorAll('#preview video')).every(v=>v.style.transform==='scale(2)')"))
+        for selector in ("#compare-relative", "#compare-loop"):
+            page.click(selector)
+            self.assertEqual(page.get_attribute(selector, "aria-pressed"), "true")
+            page.click(selector)
 
         # Direct seek on either video syncs the other live (via seeking) and both ways.
         page.evaluate("""() => {
@@ -449,14 +1118,14 @@ class StudioBrowserTests(TestCase):
         self.assertTrue(page.locator("#video-compare-bar").is_hidden())
 
         # Menu parity: video Variations + Grab frame -> AI Edit + image Use as end frame.
-        page.locator("#video-tools-menu .menu-trigger").click()
-        page.locator('#video-tools-menu [data-video-action="variation"]').click()
+        page.locator("#preview-more-menu .menu-trigger").click()
+        page.locator('#preview-more-menu [data-video-action="variation"]').click()
         page.wait_for_function("$('seed-input').value === '-1' && $('prompt-input').value === 'Prompt clip_a.mp4'")
 
         page.locator(".media-card", has_text="first.png").click()
-        page.locator("#image-edit-menu .menu-trigger").click()
-        self.assertEqual(page.locator('#image-edit-menu [data-image-action="end-frame"]').count(), 1)
-        self.assertEqual(page.locator('#image-edit-menu [data-image-action="ref-video"]').count(), 1)
+        page.locator("#image-use-menu .menu-trigger").click()
+        self.assertEqual(page.locator('#image-use-menu [data-image-action="end-frame"]').count(), 1)
+        self.assertEqual(page.locator('#image-use-menu [data-image-action="ref-video"]').count(), 1)
         self.assertFalse(self.errors)
 
     def test_lineage_history_multiselect_context_menu_and_lightbox_unification(self):
@@ -467,8 +1136,8 @@ class StudioBrowserTests(TestCase):
         # Crop currently selected image -> creates .studio-sources lineage & auto-compares when Following.
         orig_name = page.evaluate("document.querySelector('.media-card.selected .media-title')?.textContent.trim()")
         self.assertIn(orig_name, ("first.png", "second.png"))
-        page.locator("#image-tools-menu .menu-trigger").click()
-        page.locator('#image-tools-menu [data-image-action="crop"]').click()
+        page.locator("#image-edit-menu .menu-trigger").click()
+        page.locator('#image-edit-menu [data-image-action="crop"]').click()
         page.wait_for_function("$('crop-dialog').open")
         page.locator("#crop-save-btn").click()
         page.wait_for_function("!$('crop-dialog').open && $('preview').classList.contains('wiping')")
@@ -478,18 +1147,18 @@ class StudioBrowserTests(TestCase):
           return Array.from(document.querySelectorAll('.image-actions > button:not(.hidden), .image-actions > .action-menu:not(.hidden)')).length;
         }""")
         self.assertLessEqual(visible_controls, 8)
-        page.locator("#compare-menu-trigger").click()
+        page.locator("#preview-more-menu .menu-trigger").click()
         self.assertFalse(page.locator(".image-actions .compare-source-btn").is_disabled())
         self.assertFalse(page.locator(".image-actions .show-source-btn").is_disabled())
 
         # Show source selects the original image, where lineage controls are honestly disabled with explanation.
         page.locator(".image-actions .show-source-btn").click()
         page.wait_for_function(f"document.querySelector('.media-card.selected')?.textContent.includes('{orig_name}')")
-        page.locator("#compare-menu-trigger").click()
+        page.locator("#preview-more-menu .menu-trigger").click()
         self.assertTrue(page.locator(".image-actions .compare-source-btn").is_disabled())
         self.assertIn("No original source", page.locator(".image-actions .compare-source-btn").get_attribute("title"))
-        page.locator("#image-tools-menu .menu-trigger").click()
-        self.assertFalse(page.locator("#image-tools-menu .remix-btn").is_hidden())
+        page.locator("#preview-more-menu .remix-btn").wait_for()
+        self.assertFalse(page.locator("#preview-more-menu .remix-btn").is_hidden())
 
         # Card context menu (right-click & ⋮) opens unclipped inside viewport with full height.
         cropped_card = page.locator(".media-card", has_text="-crop-")
@@ -499,7 +1168,7 @@ class StudioBrowserTests(TestCase):
         self.assertGreaterEqual(menu_box["height"], 120)
         self.assertGreaterEqual(menu_box["width"], 150)
         self.assertLessEqual(menu_box["y"] + menu_box["height"], 950)
-        page.locator("#card-context-menu button", has_text="Compare with original").click()
+        self.history_action("Compare with original")
         page.wait_for_function("$('preview').classList.contains('wiping')")
         page.locator("#compare-exit-btn").click()
 
@@ -773,6 +1442,19 @@ class StudioBrowserTests(TestCase):
             page.wait_for_function("!$('enhance-btn').textContent.includes('Enhancing')")
             self.assertEqual(page.input_value('#prompt-input'), before)
         self.assertFalse(self.errors)
+
+    def test_startup_with_saved_prompt_references(self):
+        page = self.page
+        page.evaluate("""recordPromptHistory({text:'Use @Image1', task:'Edit with references',
+                         refs:[{name:'first.png', path:'first.png', label:'Bag'}]})""")
+        for suffix in ("?embedded=1", ""):
+            page.goto(page.url.split("?")[0] + suffix)
+            page.wait_for_function("window.state?.activeModel && document.querySelectorAll('.media-card').length === 2")
+            page.locator(".mode-tab[data-mode='image']").click()
+            page.select_option("#task", label="Edit with references")
+            page.click("#prompt-history-btn")
+            self.assertIn("Restore with references", page.inner_text("#prompt-history-list"))
+            self.assertFalse(self.errors)
 
     def test_saved_bindings_and_sets(self):
         page = self.page
