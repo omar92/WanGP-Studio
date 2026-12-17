@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import FastAPI, File, HTTPException, Request, UploadFile, WebSocket, WebSocketDisconnect
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
 
@@ -40,8 +40,8 @@ class GenerateRequest(BaseModel):
     duration_mode: str = Field(default="manual", pattern="^(auto|manual)$")
     video_length: int | None = Field(default=None, ge=1, le=20_000)
     quality: str = "balanced"
-    seed: int = Field(default=-1, ge=-1, le=2**63 - 1)
-    batch_size: int = Field(default=1, ge=1, le=4)
+    seed: int | None = Field(default=-1, ge=-1, le=2**63 - 1)
+    batch_size: int | None = Field(default=1, ge=1, le=4)
     preset_id: str | None = Field(default=None, max_length=500)
     preset_revision: str | None = Field(default=None, max_length=200)
     attachments: dict[str, Any] = Field(default_factory=dict, max_length=32)
@@ -163,6 +163,11 @@ def create_app(service, *, title: str = "WanGP Studio") -> FastAPI:
     @app.get("/", response_class=HTMLResponse)
     def index():
         page = (WEB / "index.html").read_text(encoding="utf-8")
+        try:
+            version = json.loads((WEB.parent / "plugin_info.json").read_text(encoding="utf-8")).get("version", "")
+        except Exception:
+            version = ""
+        page = page.replace("__STUDIO_VERSION__", str(version))
         page = re.sub(
             r'(href|src)="(assets/)([^"?]+)"',
             lambda m: f'{m[1]}="{m[2]}{m[3]}?v={(WEB / m[3]).stat().st_mtime_ns}"' if (WEB / m[3]).is_file() else m[0],
@@ -238,6 +243,10 @@ def create_app(service, *, title: str = "WanGP Studio") -> FastAPI:
     @app.get("/api/jobs")
     def jobs():
         return {"jobs": service.list_jobs()}
+
+    @app.post("/api/jobs/cancel-all")
+    def cancel_all_jobs():
+        return service.cancel_all_jobs()
 
     @app.post("/api/jobs/{job_id}/cancel")
     def cancel_job(job_id: str):
@@ -383,6 +392,18 @@ def create_app(service, *, title: str = "WanGP Studio") -> FastAPI:
         except FileNotFoundError as error:
             raise HTTPException(404, str(error)) from None
 
+    @app.get("/api/3d/view")
+    async def view_3d(path: str, revision: str, angle: str = "front", mode: str = "shaded", resolution: int = 512):
+        try:
+            data = await run_in_threadpool(service.render_3d_view, path, revision, angle, mode, resolution)
+            return Response(content=data, media_type="image/png", headers={"Cache-Control": "no-cache"})
+        except PermissionError as error:
+            raise HTTPException(403, str(error)) from None
+        except FileNotFoundError:
+            raise HTTPException(404, "3D asset no longer available.") from None
+        except (ValueError, OSError) as error:
+            raise HTTPException(400, str(error)) from None
+
     @app.websocket("/api/events")
     async def events(socket: WebSocket):
         if not _same_origin(getattr(socket, "headers", {})):
@@ -419,8 +440,15 @@ def create_app(service, *, title: str = "WanGP Studio") -> FastAPI:
                 await socket.send_text(json.dumps(event, default=str))
 
         async def receiver():
-            async for _ in socket.iter_text():
-                pass
+            if hasattr(socket, "receive"):
+                while True:
+                    message = await socket.receive()
+                    if message.get("type") == "websocket.disconnect":
+                        break
+            else:
+                with suppress(KeyError):
+                    async for _ in socket.iter_text():
+                        pass
 
         send_task = asyncio.create_task(sender())
         recv_task = asyncio.create_task(receiver())

@@ -22,7 +22,7 @@ from typing import Any, Callable
 from zipfile import BadZipFile
 
 from .soundtrack import SoundtrackJob
-from .video import LocalRender, crop_args, frame_times, inspect_video, render_copy, supports_encoder
+from .video import LocalRender, crop_args, frame_times, inspect_video, publish_file, render_copy, supports_encoder
 from .outpaint import EditorOutpaintJob, placement
 from .upscale import TileJob, positions
 from shared import extra_settings
@@ -202,21 +202,40 @@ SOUNDTRACK_TASK = "Create audio for video"
 SOUNDTRACK_METHODS = {"studio_mmaudio": "mmaudio", "studio_prismaudio": "prismaudio"}
 
 
+def _soundtrack_methods() -> dict[str, str]:
+    methods = dict(SOUNDTRACK_METHODS)
+    try:
+        from postprocessing import audio_processors
+        for handler in audio_processors.processor_handlers(audio_processors.AUDIO_PROCESSOR_TYPE_SOUNDTRACK, True):
+            definition = handler.query_audio_processor_def()
+            for _, method in definition.get("methods", ()):
+                if not audio_processors.handler_method_available(handler, method):
+                    continue
+                meta = audio_processors.method_metadata(method)
+                if audio_processors.AUDIO_PROCESSOR_TYPE_SOUNDTRACK not in meta.get("types", ()) or meta.get("needs_audio_source"):
+                    continue
+                methods[f"studio_{method}"] = method
+    except Exception:
+        pass
+    return methods
+
+
 def _soundtrack_models():
     from postprocessing import audio_processors
     from shared.utils import files_locator
 
-    for key, method in SOUNDTRACK_METHODS.items():
+    for key, method in _soundtrack_methods().items():
         handler = audio_processors.find_processor(method)
         if not handler or not handler.enabled():
             continue
         definition = handler.query_audio_processor_def()
+        packages = getattr(handler, "query_download_defs", lambda: [])() or []
         files = [os.path.join(folder, name)
-                 for package in handler.query_download_defs()
-                 for folder, names in zip(package["sourceFolderList"], package["fileList"])
+                 for package in packages
+                 for folder, names in zip(package.get("sourceFolderList", ()), package.get("fileList", ()))
                  for name in names]
         found = sum(bool(files_locator.locate_file(f, error_if_none=False)) for f in files)
-        status = "available" if files and found == len(files) else "partial" if found else "missing"
+        status = "available" if (not files or found == len(files)) else "partial" if found else "missing"
         yield dict(model_type=key, name=definition["name"], media_type="audio", family_label="Video to audio",
                    availability={"status": status}, description=definition["description"],
                    capabilities=dict(soundtrack=True, source_video=True, fixed_steps=True,
@@ -288,6 +307,15 @@ def _guide_choices_enabled(choices_def: Any) -> bool:
     return bool(selection) and all(str(code or "").strip() for code in selection)
 
 
+def _forced_video_ref_mode(model_def: dict[str, Any], value: str) -> str:
+    val = str(value or "").strip()
+    if not val or "I" in val:
+        return val
+    if (model_def.get("one_image_ref_needed") or model_def.get("at_least_one_image_ref_needed")) and "I" in _declared_choice_values(model_def.get("image_ref_choices")):
+        return val + "I"
+    return val
+
+
 def _video_edit_choices(model_def: dict[str, Any]) -> list[dict[str, str]]:
     if model_def.get("image_outputs") or str(model_def.get("model_type", "")).startswith("viggle_remake"):
         return []
@@ -303,9 +331,14 @@ def _video_edit_choices(model_def: dict[str, Any]) -> list[dict[str, str]]:
 
     custom = model_def.get("guide_custom_choices")
     if _guide_choices_enabled(custom):
+        forced_hidden = isinstance(custom, dict) and (
+            custom.get("visible") is False
+            or (len(custom.get("choices") or ()) == 1 and bool(str(custom.get("default") or "").strip()))
+        )
         for entry in custom.get("choices") or ():
             if isinstance(entry, (list, tuple)) and len(entry) >= 2:
-                add(entry[0], entry[1])
+                val = _forced_video_ref_mode(model_def, entry[1]) if forced_hidden else entry[1]
+                add(entry[0], val)
     prep = model_def.get("guide_preprocessing")
     if _guide_choices_enabled(prep):
         labels = prep.get("labels") or {}
@@ -367,8 +400,10 @@ def _default_outpaint_video_prompt_type(model_def: dict[str, Any]) -> str:
     return ""
 
 
-def _default_edit_video_prompt_type(model_def: dict[str, Any]) -> str:
+def _default_edit_video_prompt_type(model_def: dict[str, Any], *, has_refs: bool = False) -> str:
     values = [item["value"] for item in _video_edit_choices(model_def)]
+    if "UV" in values and "UVI" in values:
+        return "UVI" if has_refs else "UV"
     for preferred in ("GV", "VGI", "UVI", "VU", "VG", "V"):
         if preferred in values:
             return preferred
@@ -584,7 +619,7 @@ def _reference_limit_info(md, image, architecture, kind, route) -> tuple[int, bo
         return 10, True
     for prefix, count in (("fibo2", 4), ("qwen_image_21", 10), ("krea2", 2),
                           ("minimax_p_h3_image", 8), ("flux3_", 10), ("moss_image", 4),
-                          ("flux_dev_uso", 3), ("ming_image_", 1)):
+                          ("flux_dev_uso", 3), ("ming_image_", 1), ("vidu_s3_editing_mini", 2)):
         if architecture.startswith(prefix):
             return count, True
     return MAX_REFERENCE_IMAGES, False
@@ -665,7 +700,9 @@ def _capabilities_for(model_def: dict[str, Any], metadata: dict[str, Any]) -> di
         "end_frame": image.get("end", "E" in flags),
         "source_video": video.get("continue", "V" in flags),
         "ref_images": image.get("reference", False),
-        "single_reference": image.get("single_reference", False),
+        "single_reference": bool(image.get("single_reference") or model_def.get("one_image_ref_needed")
+                                 or model_def.get("one_image_ref_only")),
+        "ref_needed": bool(model_def.get("one_image_ref_needed") or model_def.get("at_least_one_image_ref_needed")),
         "music": media_type == "audio" and _music_model(model_def, metadata),
         "music_text": media_type == "audio" and _music_model(model_def, metadata) and
                       (not audio or "" in audio or "0" in audio),
@@ -847,6 +884,107 @@ class StudioService:
         self._listeners: list[Callable[[dict[str, Any]], None]] = []
         self._gallery_meta_cache: dict[tuple[Path, tuple], dict[str, Any]] = {}
         self._media_meta_cache: dict[tuple[str, int, int], dict[str, Any]] = {}
+        self._mesh_view_cache: dict[tuple[str, str, str, str, int], bytes] = {}
+        self._storage_initialized = False
+
+    def _can_persist_storage(self) -> bool:
+        return self.plugin is not None or self._outputs_dir_override is not None
+
+    def _ensure_storage_initialized_locked(self) -> None:
+        if self._storage_initialized:
+            return
+        self._storage_initialized = True
+        if not self._can_persist_storage():
+            return
+        try:
+            self._sweep_stale_temp_dirs(max_age_s=3600.0)
+        except OSError:
+            pass
+        try:
+            self._load_jobs_locked()
+        except (OSError, ValueError):
+            pass
+
+    def _sweep_stale_temp_dirs(self, max_age_s: float = 3600.0) -> int:
+        out_root = self.outputs_dir()
+        now = time.time()
+        removed = 0
+        temp_re = re.compile(r"^(?:\.studio-(?:verify|render|sound|outpaint|tile)-|studio(?:Tile|Outpaint|Sound)_[0-9a-f]{32}$)")
+        for entry in out_root.iterdir():
+            if entry.is_symlink() or not entry.is_dir():
+                continue
+            if not temp_re.match(entry.name):
+                continue
+            try:
+                if (now - entry.stat().st_mtime) >= max_age_s:
+                    shutil.rmtree(entry, ignore_errors=True)
+                    if not entry.exists():
+                        removed += 1
+            except OSError:
+                continue
+        work_dir = out_root / ".studio-work"
+        if work_dir.is_dir() and not work_dir.is_symlink():
+            for entry in work_dir.iterdir():
+                if entry.is_symlink() or not entry.is_file():
+                    continue
+                try:
+                    if (now - entry.stat().st_mtime) >= max_age_s:
+                        entry.unlink(missing_ok=True)
+                        removed += 1
+                except OSError:
+                    continue
+        return removed
+
+    def _jobs_store_path(self) -> Path:
+        return self.outputs_dir() / ".studio-jobs.json"
+
+    def _load_jobs_locked(self) -> None:
+        path = self._jobs_store_path()
+        if not path.is_file() or path.is_symlink():
+            return
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(raw, list):
+            return
+        now = time.time()
+        dirty = False
+        for item in raw:
+            if not isinstance(item, dict):
+                continue
+            jid = str(item.get("id") or "")
+            if not jid or jid in self._jobs:
+                continue
+            if item.get("status") in ("queued", "running", "cancelling"):
+                item["status"] = "error"
+                item["status_text"] = "Interrupted by server restart."
+                item["error"] = "Interrupted by server restart."
+                item["soundtrack_ready"] = False
+                item["finished_at"] = item.get("finished_at") or now
+                dirty = True
+            self._jobs[jid] = item
+        if dirty:
+            self._save_jobs_locked()
+
+    def _save_jobs_locked(self) -> None:
+        if not self._can_persist_storage():
+            return
+        try:
+            out_root = self.outputs_dir()
+            recent = sorted(self._jobs.values(), key=lambda job: job.get("created_at") or 0, reverse=True)
+            kept: list[dict[str, Any]] = []
+            terminal_count = 0
+            for job in recent:
+                if job.get("status") in TERMINAL_JOB_STATES:
+                    if terminal_count >= MAX_RETAINED_TERMINAL_JOBS:
+                        continue
+                    terminal_count += 1
+                clean = {k: copy.deepcopy(v) for k, v in job.items() if k != "preview"}
+                kept.append(clean)
+            store = out_root / ".studio-jobs.json"
+            tmp = out_root / f".studio-jobs-{uuid.uuid4().hex[:8]}.tmp"
+            tmp.write_text(json.dumps(kept, default=str), encoding="utf-8")
+            os.replace(tmp, store)
+        except OSError:
+            pass
 
     def _session(self):
         if self._session_override is not None:
@@ -877,6 +1015,11 @@ class StudioService:
 
     def uploads_dir(self) -> Path:
         folder = self.outputs_dir() / "studio_uploads"
+        folder.mkdir(parents=True, exist_ok=True)
+        return folder
+
+    def _work_dir(self) -> Path:
+        folder = self.outputs_dir() / ".studio-work"
         folder.mkdir(parents=True, exist_ok=True)
         return folder
 
@@ -971,7 +1114,7 @@ class StudioService:
 
     def model_schema(self, model_type: str) -> dict[str, Any]:
         session = self._session()
-        if model_type in SOUNDTRACK_METHODS:
+        if model_type in _soundtrack_methods():
             return dict(_soundtrack_model(model_type), defaults={}, fields=[], loras=[], presets=[])
         model_def = session.get_model_def(model_type)
         if model_def is None or _transcription_only(model_def):
@@ -1225,7 +1368,13 @@ class StudioService:
                         meta["codec"] = stream.codec_context.name
                         meta["audio_codec"] = clip.streams.audio[0].codec_context.name if clip.streams.audio else None
                         if stream.width and stream.height:
-                            meta["dimensions"] = f"{stream.width}x{stream.height}"
+                            w, h = int(stream.width), int(stream.height)
+                            for sd in getattr(stream, "side_data", None) or ():
+                                if "displaymatrix" in str(getattr(sd, "type", sd)).lower() and hasattr(sd, "rotation"):
+                                    if sd.rotation % 180 == 90:
+                                        w, h = h, w
+                                    break
+                            meta["dimensions"] = f"{w}x{h}"
                         rate = float(stream.average_rate or stream.base_rate or 0)
                         if rate > 0 and math.isfinite(rate):
                             meta["fps"] = round(rate, 2)
@@ -1258,6 +1407,18 @@ class StudioService:
                         meta["duration_s"] = round(dur, 2)
             except Exception:
                 pass
+        elif kind == "3d":
+            try:
+                from shared.utils.mesh_outputs import asset_summary, splat_viewer_options
+                summary = asset_summary(str(path))
+                if isinstance(summary, dict):
+                    meta["mesh_summary"] = summary
+                if path.suffix.lower() == ".ply":
+                    opts = splat_viewer_options(str(path))
+                    if isinstance(opts, dict):
+                        meta["viewer_options"] = opts
+            except Exception:
+                pass
         with self._lock:
             if len(self._media_meta_cache) >= 1000:
                 self._media_meta_cache.pop(next(iter(self._media_meta_cache)))
@@ -1273,7 +1434,36 @@ class StudioService:
     def media_meta(self, raw_path: str) -> dict[str, Any]:
         path = self.resolve_safe_file(raw_path)
         meta = self._probe_media_meta(path)
-        return {k: meta[k] for k in ("dimensions", "duration_s", "fps", "frames", "has_audio") if k in meta}
+        return {k: meta[k] for k in ("dimensions", "duration_s", "fps", "frames", "has_audio", "mesh_summary", "viewer_options") if k in meta}
+
+    def render_3d_view(self, name: str, revision: str, angle: str = "front", mode: str = "shaded", resolution: int = 512) -> bytes:
+        path, _ = self._gallery_media(name, revision, allowed_kinds=("3d",))
+        if path.suffix.lower() not in (".glb", ".ply"):
+            raise ValueError("3D angle rendering is only supported for GLB meshes and PLY splats.")
+        angle_key = "three_quarter" if str(angle or "").strip().lower() in ("iso", "three_quarter", "3/4") else str(angle or "front").strip().lower()
+        if angle_key not in ("front", "back", "left", "right", "top", "bottom", "three_quarter"):
+            raise ValueError("Unsupported 3D view angle.")
+        mode_key = str(mode or "shaded").strip().lower()
+        if mode_key not in ("shaded", "normal", "depth"):
+            raise ValueError("Unsupported 3D render mode.")
+        res = max(128, min(int(resolution), 1024))
+        cache_key = (str(path), str(revision), angle_key, mode_key, res)
+        with self._lock:
+            cached = self._mesh_view_cache.get(cache_key)
+        if cached is not None:
+            return cached
+        from shared.utils.mesh_outputs import render_asset_views
+        views = render_asset_views(str(path), [angle_key], res, mode=mode_key)
+        if not views:
+            raise ValueError("Could not render 3D view.")
+        buf = io.BytesIO()
+        views[0].save(buf, format="PNG")
+        data = buf.getvalue()
+        with self._lock:
+            if len(self._mesh_view_cache) >= 64:
+                self._mesh_view_cache.pop(next(iter(self._mesh_view_cache)))
+            self._mesh_view_cache[cache_key] = data
+        return data
 
     # Uploads & Safe File Access ---------------------------------------------------------------------------------------------
     def upload_attachment(self, filename: str, data: bytes) -> dict[str, Any]:
@@ -1346,7 +1536,7 @@ class StudioService:
         return path, revision, meta
 
     def preview_output(self, payload):
-        if payload["model_type"] in SOUNDTRACK_METHODS:
+        if payload["model_type"] in _soundtrack_methods():
             _soundtrack_model(payload["model_type"])
             _, _, meta = self._soundtrack_source(payload)
             return dict(resolution=meta["dimensions"], duration_s=meta["duration_s"], warnings=[])
@@ -1419,8 +1609,9 @@ class StudioService:
         if width <= w or height <= h:
             raise ValueError("Increase the scale to enlarge both dimensions.")
         from PIL import Image
-        if Image.MAX_IMAGE_PIXELS and width * height > 2 * Image.MAX_IMAGE_PIXELS:
-            raise ValueError("The resulting image would exceed Pillow's decoding safety limit.")
+        pixel_limit = min(MAX_IMAGE_PIXELS, 2 * Image.MAX_IMAGE_PIXELS) if Image.MAX_IMAGE_PIXELS else MAX_IMAGE_PIXELS
+        if width * height > pixel_limit:
+            raise ValueError("The resulting image would exceed the pixel safety limit.")
         warnings = []
         plan = dict(resolution=f"{width}x{height}", source=f"{w}x{h}", route=route, warnings=warnings)
         limits = _upscale_limits(md)
@@ -1697,7 +1888,7 @@ class StudioService:
         return prompt
 
     def preview_prompt(self, payload):
-        if payload["model_type"] in SOUNDTRACK_METHODS:
+        if payload["model_type"] in _soundtrack_methods():
             return {"prompt": payload.get("prompt", ""), "task": SOUNDTRACK_TASK}
         session = self._session()
         model = payload["model_type"]
@@ -1706,13 +1897,19 @@ class StudioService:
             raise ValueError("Unknown model.")
         meta = definition.get("metadata") or {}
         media = _classify_media_type(definition, meta)
-        sizing = {} if payload.get("task_name") == "Remove Background" else self._resolve_output(payload, definition, media)
+        if payload.get("task_name") == "Remove Background":
+            sizing = {}
+        else:
+            try:
+                sizing = self._resolve_output(payload, definition, media)
+            except ValueError:
+                sizing = {}
         prompt = self._submitted_prompt(payload, session.get_default_settings(model), sizing,
                                         _capabilities_for(definition, meta), media)
         original = (payload.get("prompt") or "").strip()
         return {"prompt": prompt, "task": prompt.removesuffix(original).strip() if original else prompt}
 
-    def _prepare_settings(self, session, payload):
+    def _prepare_settings(self, session, payload, *, write_temp_media: bool = True, temp_artifacts: list[Path] | None = None):
         model_type = str(payload.get("model_type") or "").strip()
         if not model_type:
             raise ValueError("model_type is required.")
@@ -1737,13 +1934,19 @@ class StudioService:
             if payload.get("preset_revision") and payload["preset_revision"] != _revision(preset_content):
                 raise ValueError("This preset changed. Refresh the preset browser before generating.")
             usable_preset, _ = split_settings(preset_content)
-            if any(usable_preset.get(key) for key in PRESET_MEDIA_KEYS):
-                for key in ("image_prompt_type", "video_prompt_type", "audio_prompt_type"):
+            for key in ("image_prompt_type", "video_prompt_type", "audio_prompt_type"):
+                if media_type not in ("audio", "speech") or key != "audio_prompt_type":
                     usable_preset.pop(key, None)
+            if any(usable_preset.get(key) for key in PRESET_MEDIA_KEYS):
+                usable_preset.pop("audio_prompt_type", None)
             for key in PRESET_MEDIA_KEYS:
                 usable_preset.pop(key, None)
             settings.update(copy.deepcopy(usable_preset))
             settings["model_type"] = model_type
+            if media_type == "image":
+                settings["image_mode"] = 1
+            elif media_type in ("video", "3d"):
+                settings.update(image_prompt_type="", video_prompt_type="", audio_prompt_type="")
 
         prompt = str(payload.get("prompt") or "").strip()
         if caps["negative"] and payload.get("negative_prompt") is not None:
@@ -1834,7 +2037,13 @@ class StudioService:
             settings["image_mode"] = 2
             settings["video_prompt_type"] = model_def.get("inpaint_video_prompt_type", "VAG")
             settings["image_guide"] = attachment_path("image_guide", attachments["image_guide"])
-            settings["image_mask"] = self._normalize_mask_image(attachment_path("image_mask", attachments["image_mask"]))
+            mask_path = attachment_path("image_mask", attachments["image_mask"])
+            if write_temp_media:
+                settings["image_mask"] = self._normalize_mask_image(mask_path, temp_artifacts=temp_artifacts)
+            else:
+                with _load_image(mask_path):
+                    pass
+                settings["image_mask"] = mask_path
         elif is_image_outpaint:
             if not caps["image_outpaint"] or not attachments.get("image_guide"):
                 raise ValueError("Image outpainting requires a supported model and a source image.")
@@ -1855,14 +2064,18 @@ class StudioService:
                 settings["video_guide_outpainting_ratio"] = ratio
                 if "denoising_strength" in defaults:
                     settings["denoising_strength"] = 1.0
-            else:
+            elif write_temp_media:
                 padded_path, mask_path = self._build_padded_outpaint_inputs(
-                    Path(src_path), ratio, margins, settings["resolution"],
+                    Path(src_path), ratio, margins, settings["resolution"], temp_artifacts=temp_artifacts,
                 )
                 settings["image_mode"] = 2
                 settings["video_prompt_type"] = model_def.get("inpaint_video_prompt_type", "VAG")
                 settings["image_guide"] = padded_path
                 settings["image_mask"] = mask_path
+            else:
+                settings["image_mode"] = 2
+                settings["video_prompt_type"] = model_def.get("inpaint_video_prompt_type", "VAG")
+                settings["image_guide"] = src_path
         elif attachments.get("image_guide"):
             if media_type != "image":
                 if not caps["inpaint"]:
@@ -1924,12 +2137,17 @@ class StudioService:
             choices = _video_edit_choices(model_def)
             allowed_modes = {item["value"] for item in choices}
             edit_mode = str(payload.get("video_edit_mode") or "").strip()
+            has_refs_input = bool(attachments.get("image_refs"))
             if edit_mode:
-                if allowed_modes and edit_mode not in allowed_modes:
+                forced_mode = _forced_video_ref_mode(model_def, edit_mode)
+                if forced_mode in allowed_modes and edit_mode not in allowed_modes:
+                    chosen_mode = forced_mode
+                elif allowed_modes and edit_mode not in allowed_modes:
                     raise ValueError(f"Unsupported video edit mode: {edit_mode}")
-                chosen_mode = edit_mode
+                else:
+                    chosen_mode = edit_mode
             else:
-                chosen_mode = _default_edit_video_prompt_type(model_def)
+                chosen_mode = _default_edit_video_prompt_type(model_def, has_refs=has_refs_input)
                 if not chosen_mode:
                     raise ValueError("This model does not expose a video edit mode.")
             settings["video_prompt_type"] = chosen_mode
@@ -1949,7 +2167,13 @@ class StudioService:
                 mask_kind = _kind_from_suffix(mask_path)
                 if mask_kind not in ("image", "video"):
                     raise ValueError("Wrong file type for video_mask.")
-                settings["video_mask"] = self._normalize_mask_image(str(mask_path)) if mask_kind == "image" else str(mask_path)
+                if write_temp_media and mask_kind == "image":
+                    settings["video_mask"] = self._normalize_mask_image(str(mask_path), temp_artifacts=temp_artifacts)
+                else:
+                    if mask_kind == "image":
+                        with _load_image(mask_path):
+                            pass
+                    settings["video_mask"] = str(mask_path)
                 vpt = str(settings.get("video_prompt_type") or "")
                 if "A" not in vpt:
                     settings["video_prompt_type"] = vpt + "A"
@@ -1977,9 +2201,16 @@ class StudioService:
         if attachments.get("image_refs"):
             if caps["ref_images"]:
                 refs = attachments["image_refs"]
-                limit = _editor(model_def, meta).get("limit", MAX_REFERENCE_IMAGES)
+                image_input = (meta.get("media_inputs") or {}).get("image") or {}
+                arch = str(model_def.get("architecture") or model_type)
+                editor_info = _editor(model_def, meta)
+                limit = _reference_limit(
+                    model_def, image_input, arch,
+                    editor_info.get("kind") or "general", editor_info.get("route") or "",
+                )
                 if not isinstance(refs, (list, tuple)) or len(refs) > limit or not all(isinstance(p, str) for p in refs):
-                    raise ValueError(f"Reference images must be a list of at most {limit} files.")
+                    noun = "file" if limit == 1 else "files"
+                    raise ValueError(f"Reference images must be a list of at most {limit} {noun}.")
                 settings["image_refs"] = [attachment_path("image_refs", p) for p in refs if p]
                 ref_mode = payload.get("reference_mode")
                 if task_name == "Edit with references" and not ref_mode:
@@ -1988,6 +2219,17 @@ class StudioService:
                     settings["video_prompt_type"] = ref_mode
             else:
                 unsupported_attachments.append("image_refs")
+        if attachments.get("video_guide") and not caps["remake"] and not is_video_outpaint:
+            video_choices = {item["value"] for item in _video_edit_choices(model_def)}
+            has_refs = bool(settings.get("image_refs"))
+            vpt = str(settings.get("video_prompt_type") or "")
+            mask_suffix = "A" if vpt.endswith("A") else ""
+            core_vpt = vpt[:-1] if mask_suffix else vpt
+            if "UV" in video_choices and "UVI" in video_choices and core_vpt in ("UV", "UVI", ""):
+                settings["video_prompt_type"] = ("UVI" if has_refs else "UV") + mask_suffix
+            elif has_refs and (model_def.get("one_image_ref_needed") or model_def.get("at_least_one_image_ref_needed")):
+                if "I" in _declared_choice_values(model_def.get("image_ref_choices")) and "I" not in core_vpt and core_vpt:
+                    settings["video_prompt_type"] = core_vpt + "I" + mask_suffix
         if not is_audio and attachments.get("audio_guide"):
             if caps["audio_drive"]:
                 settings["audio_guide"] = attachment_path("audio_guide", attachments["audio_guide"])
@@ -2226,7 +2468,7 @@ class StudioService:
             host = self.plugin or session._ensure_runtime().module
             if not host.server_config.get("enhancer_enabled"):
                 raise ValueError("Enable Prompt Enhancer in Wan2GP Configuration first.")
-            settings, _, _ = self._prepare_settings(session, payload)
+            settings, _, _ = self._prepare_settings(session, payload, write_temp_media=False)
             model_type = settings["model_type"]
             model_def = host.get_model_def(model_type)
             inputs = session.merge_settings_with_defaults(settings)
@@ -2294,55 +2536,90 @@ class StudioService:
 
     def generate(self, payload: dict[str, Any]) -> dict[str, Any]:
         session = self._session()
-        soundtrack = payload.get("task_name") == SOUNDTRACK_TASK or payload.get("model_type") in SOUNDTRACK_METHODS
-        if soundtrack:
-            model_def = _soundtrack_model(payload["model_type"])
-            source, revision, meta = self._soundtrack_source(payload)
-            if model_def["availability"]["status"] != "available" and not payload.get("soundtrack_download"):
-                raise ValueError(f"Confirm the {model_def['name']} download before generating.")
-            mode = payload.get("soundtrack_mode", "auto")
-            if mode == "auto":
-                mode = "mix" if meta.get("has_audio") else "replace"
-            if mode not in ("replace", "mix") or (mode == "mix" and not meta.get("has_audio")):
-                raise ValueError("Mix requires an original audio track.")
-            if not 0 <= payload.get("soundtrack_volume", 35) <= 100:
-                raise ValueError("Set generated volume between 0 and 100 percent.")
-            if payload.get("negative_prompt") and not model_def["capabilities"]["negative"]:
-                raise ValueError("This processor does not support a negative prompt.")
-            if payload.get("preset_id") or payload.get("loras") or payload.get("advanced_overrides"):
-                raise ValueError("Use the soundtrack processor settings only.")
-            media_type = "video"
-            settings = dict(model_type=payload["model_type"], prompt=payload.get("prompt", "").strip(),
-                            soundtrack_mode=mode, soundtrack_volume=payload.get("soundtrack_volume", 35),
-                            negative_prompt=payload.get("negative_prompt") or "", seed=payload.get("seed", -1))
-        else:
-            settings, model_def, media_type = self._prepare_settings(session, payload)
-        model_type = settings["model_type"]
-        prompt = settings.get("prompt", "")
+        soundtrack_methods = _soundtrack_methods()
+        soundtrack = payload.get("task_name") == SOUNDTRACK_TASK or payload.get("model_type") in soundtrack_methods
+        temp_artifacts: list[Path] = []
+        try:
+            if soundtrack:
+                model_def = _soundtrack_model(payload["model_type"])
+                source, revision, meta = self._soundtrack_source(payload)
+                if model_def["availability"]["status"] != "available" and not payload.get("soundtrack_download"):
+                    raise ValueError(f"Confirm the {model_def['name']} download before generating.")
+                mode = payload.get("soundtrack_mode", "auto")
+                if mode == "auto":
+                    mode = "mix" if meta.get("has_audio") else "replace"
+                if mode not in ("replace", "mix") or (mode == "mix" and not meta.get("has_audio")):
+                    raise ValueError("Mix requires an original audio track.")
+                if not 0 <= payload.get("soundtrack_volume", 35) <= 100:
+                    raise ValueError("Set generated volume between 0 and 100 percent.")
+                if payload.get("negative_prompt") and not model_def["capabilities"]["negative"]:
+                    raise ValueError("This processor does not support a negative prompt.")
+                if payload.get("preset_id") or payload.get("loras") or payload.get("advanced_overrides"):
+                    raise ValueError("Use the soundtrack processor settings only.")
+                media_type = "video"
+                seed_val = payload.get("seed")
+                settings = dict(model_type=payload["model_type"], prompt=payload.get("prompt", "").strip(),
+                                soundtrack_mode=mode, soundtrack_volume=payload.get("soundtrack_volume", 35),
+                                negative_prompt=payload.get("negative_prompt") or "",
+                                seed=int(seed_val if seed_val is not None else -1))
+            else:
+                settings, model_def, media_type = self._prepare_settings(
+                    session, payload, write_temp_media=True, temp_artifacts=temp_artifacts,
+                )
+            model_type = settings["model_type"]
+            prompt = settings.get("prompt", "")
 
-        upscale = payload.get("task_name") == "AI Upscale"
-        editor_outpaint = None
-        if payload.get("task_name") == "Outpaint image":
-            canvas = self._resolve_output(payload, model_def, media_type)
-            editor_outpaint = canvas.get("placement")
-            quantum = model_def.get("outpainting_quantize_margins", 0)
-            if quantum is True:
-                quantum = model_def.get("vae_block_size", 16)
-            geometry = dict(source=canvas["source"], resolution=settings["resolution"],
-                            ratio=canvas["ratio"], margins=canvas["margins"],
-                            native=bool(settings.get("video_guide_outpainting")),
-                            quantum=int(quantum or 0))
-        tile = None
-        if upscale and payload.get("upscale_tiled"):
-            width, height = map(int, settings["resolution"].split("x"))
-            tile = self._tile_size(width, height, model_def)
+            upscale = payload.get("task_name") == "AI Upscale"
+            editor_outpaint = None
+            canvas = {}
+            if payload.get("task_name") == "Outpaint image":
+                canvas = self._resolve_output(payload, model_def, media_type)
+                editor_outpaint = canvas.get("placement")
+                quantum = model_def.get("outpainting_quantize_margins", 0)
+                if quantum is True:
+                    quantum = model_def.get("vae_block_size", 16)
+                geometry = dict(source=canvas["source"], resolution=settings["resolution"],
+                                ratio=canvas["ratio"], margins=canvas["margins"],
+                                native=bool(settings.get("video_guide_outpainting")),
+                                quantum=int(quantum or 0))
+            tile = None
+            if upscale and payload.get("upscale_tiled"):
+                width, height = map(int, settings["resolution"].split("x"))
+                tile = self._tile_size(width, height, model_def)
+        except Exception:
+            for artifact in temp_artifacts:
+                artifact.unlink(missing_ok=True)
+            raise
+
         base_seed = settings["seed"]
         batch_size = max(1, min(int(payload.get("batch_size") or 1), 4))
         created_jobs: list[dict[str, Any]] = []
+        cleanup_lock = threading.Lock()
+        remaining = [0]
+
+        def release_temp_artifacts():
+            with cleanup_lock:
+                remaining[0] -= 1
+                if remaining[0] > 0:
+                    return
+                paths = list(temp_artifacts)
+                temp_artifacts.clear()
+            for artifact in paths:
+                try:
+                    artifact.unlink(missing_ok=True)
+                except OSError:
+                    pass
 
         for idx in range(batch_size):
             item_settings = copy.deepcopy(settings)
-            item_settings["seed"] = base_seed if base_seed < 0 else base_seed + idx
+            if base_seed < 0:
+                item_settings["seed"] = base_seed
+            elif base_seed <= 0xFFFFFFFF and base_seed + idx > 0xFFFFFFFF:
+                item_settings["seed"] = (base_seed + idx) & 0xFFFFFFFF
+            elif base_seed + idx > 2**63 - 1:
+                item_settings["seed"] = (base_seed + idx) % (2**31)
+            else:
+                item_settings["seed"] = base_seed + idx
             if soundtrack and item_settings["seed"] < 0:
                 item_settings["seed"] = uuid.uuid4().int % 1_000_000_000
             merged = {} if soundtrack else session.merge_settings_with_defaults(item_settings)
@@ -2381,14 +2658,16 @@ class StudioService:
             if upscale:
                 record.update(upscale_source=payload["attachments"]["image_guide"], upscale_target=settings["resolution"])
             with self._lock:
+                self._ensure_storage_initialized_locked()
                 self._jobs[job_id] = record
                 self._prune_jobs_locked()
+                self._save_jobs_locked()
 
             try:
                 callbacks = self._job_callbacks(job_id, media_type)
                 if soundtrack:
                     handle = SoundtrackJob(session, self.outputs_dir(), job_id, source, revision, meta,
-                                           SOUNDTRACK_METHODS[model_type], item_settings, callbacks, self._ffmpeg_bin())
+                                           soundtrack_methods[model_type], item_settings, callbacks, self._ffmpeg_bin())
                 elif editor_outpaint:
                     with _load_image(settings["image_refs"][0]) as source:
                         handle = EditorOutpaintJob(session, merged, self.outputs_dir(), callbacks,
@@ -2401,13 +2680,17 @@ class StudioService:
                 with self._lock:
                     self._previews.pop(job_id, None)
                     self._cancel_requested.discard(job_id)
-                    record.update(status="error", status_text=str(error), error=str(error))
+                    record.update(status="error", status_text=str(error), error=str(error), finished_at=time.time())
+                    self._save_jobs_locked()
                 self.publish({"type": "job", "job": copy.deepcopy(record)})
                 if created_jobs:
                     # Earlier batch items really are queued: report them
                     # instead of raising, or a retry would duplicate work.
                     return {"jobs": created_jobs, "partial": True,
                             "error": f"{len(created_jobs)} of {batch_size} queued before error: {error}"}
+                for artifact in temp_artifacts:
+                    artifact.unlink(missing_ok=True)
+                temp_artifacts.clear()
                 raise ValueError(f"Queue error: {error}") from error
             with self._lock:
                 self._job_handles[job_id] = handle
@@ -2417,63 +2700,87 @@ class StudioService:
             if cancel_now:
                 # Cancel arrived before the handle existed; honour it now.
                 handle.cancel()
+
+            try:
+                sources = {key: value for key, value in payload.get("attachments", {}).items()
+                           if key in ("image_refs", "image_guide", "image_mask", "image_start", "image_end",
+                                      "video_source", "video_guide", "video_mask", "audio_guide", "audio_guide2", "audio_guide3", "custom_guide") and value}
+                if payload.get("task_name"):
+                    sources["task"] = payload["task_name"]
+                if media_type in ("audio", "speech"):
+                    sources = {key: value for key, value in sources.items() if settings.get(key)}
+                    sources["audio_task"] = payload.get("task_name")
+                    if settings.get("duration_seconds") is not None:
+                        sources["audio_duration"] = settings["duration_seconds"]
+                    # Native export strips undeclared sampling sliders and DramaBox guidance.
+                    sources["audio_fields"] = {k: settings[k] for k in (
+                        "top_k", "top_p", "guidance_scale", "audio_guidance_scale", "alt_scale"
+                    ) if k in settings}
+                if payload.get("task_name") in EDIT_TASKS:
+                    sources = {"edit_task": payload["task_name"], "image_refs": payload["attachments"]["image_refs"],
+                               "edit_size": payload.get("edit_size", "source")}
+                if upscale:
+                    sources = {
+                        "task": "AI Upscale", "image_guide": payload["attachments"]["image_guide"],
+                        "upscale_scale": payload.get("upscale_scale", 2),
+                        "upscale_detail": payload.get("upscale_detail", "balanced"),
+                        "upscale_tiled": bool(tile),
+                        "upscale_preserve": payload.get("upscale_preserve", ["composition", "style", "identity"]),
+                        "prompt": payload.get("prompt", ""),
+                    }
+                if payload.get("task_name") in ("Outpaint image", "Outpaint a video"):
+                    if editor_outpaint:
+                        sources = {"task": payload["task_name"],
+                                   "image_guide": payload["attachments"]["image_guide"],
+                                   "editor_prompt": payload.get("prompt", "")}
+                    outpaint_mode = canvas.get("mode") if payload["task_name"] == "Outpaint image" else (
+                        str(payload.get("video_outpaint_mode") or "").strip()
+                        or ("margins" if payload.get("video_outpaint_margins") and not payload.get("video_outpaint_ratio") else "ratio")
+                    )
+                    sources["outpaint"] = {
+                        "mode": str(outpaint_mode or "ratio"),
+                        "ratio": str(payload.get("video_outpaint_ratio") or ""),
+                        "margins": str(payload.get("video_outpaint_margins") or ""),
+                    }
+                    if payload["task_name"] == "Outpaint image":
+                        sources["outpaint"]["geometry"] = geometry
+                raw_meta = payload.get("image_ref_meta") or []
+                if isinstance(raw_meta, list) and sources.get("image_refs"):
+                    clean_meta = [
+                        {k: str(v)[:160] for k, v in item.items() if k in ("role", "who", "uid", "label") and v}
+                        if isinstance(item, dict) else {}
+                        for item in raw_meta[:32]
+                    ]
+                    if any(clean_meta):
+                        sources["image_ref_meta"] = clean_meta
+                if payload.get("prompt_parts"):
+                    sources["prompt_parts"] = payload["prompt_parts"]
+                    sources["effective_prompt"] = prompt
+                prompt_raw = payload.get("prompt_raw")
+                if isinstance(prompt_raw, str) and prompt_raw.strip() and not upscale and not editor_outpaint:
+                    sources["prompt_raw"] = prompt_raw[:20_000]
+                if soundtrack:
+                    sources = dict(task=SOUNDTRACK_TASK, video_source=source.relative_to(self.outputs_dir()).as_posix(),
+                                   video_source_revision=revision, soundtrack=item_settings)
+                with cleanup_lock:
+                    remaining[0] += 1
+                threading.Thread(
+                    target=self._watch_job,
+                    args=(job_id, handle, sources, release_temp_artifacts if temp_artifacts else None),
+                    name=f"StudioJob-{job_id}", daemon=True,
+                ).start()
+            except Exception:
+                with cleanup_lock:
+                    if remaining[0] > len(created_jobs):
+                        remaining[0] -= 1
+                handle.cancel()
+                if not created_jobs:
+                    for artifact in temp_artifacts:
+                        artifact.unlink(missing_ok=True)
+                    temp_artifacts.clear()
+                raise
             created_jobs.append(copy.deepcopy(record))
             self.publish({"type": "job", "job": copy.deepcopy(record)})
-
-            sources = {key: value for key, value in payload.get("attachments", {}).items()
-                       if key in ("image_refs", "image_guide", "image_mask", "image_start", "image_end",
-                                  "video_source", "video_guide", "video_mask", "audio_guide", "audio_guide2", "audio_guide3", "custom_guide") and value}
-            if media_type in ("audio", "speech"):
-                sources = {key: value for key, value in sources.items() if settings.get(key)}
-                sources["audio_task"] = payload.get("task_name")
-                if settings.get("duration_seconds") is not None:
-                    sources["audio_duration"] = settings["duration_seconds"]
-                # Native export strips undeclared sampling sliders and DramaBox guidance.
-                sources["audio_fields"] = {k: settings[k] for k in (
-                    "top_k", "top_p", "guidance_scale", "audio_guidance_scale", "alt_scale"
-                ) if k in settings}
-            if payload.get("task_name") in EDIT_TASKS:
-                sources = {"edit_task": payload["task_name"], "image_refs": payload["attachments"]["image_refs"],
-                           "edit_size": payload.get("edit_size", "source")}
-            if upscale:
-                sources = {
-                    "task": "AI Upscale", "image_guide": payload["attachments"]["image_guide"],
-                    "upscale_scale": payload.get("upscale_scale", 2),
-                    "upscale_detail": payload.get("upscale_detail", "balanced"),
-                    "upscale_tiled": bool(tile),
-                    "upscale_preserve": payload.get("upscale_preserve", ["composition", "style", "identity"]),
-                    "prompt": payload.get("prompt", ""),
-                }
-            if payload.get("task_name") in ("Outpaint image", "Outpaint a video"):
-                if editor_outpaint:
-                    sources = {"image_guide": payload["attachments"]["image_guide"],
-                               "editor_prompt": payload.get("prompt", "")}
-                sources["outpaint"] = {
-                    "mode": str(payload.get("video_outpaint_mode") or "ratio"),
-                    "ratio": str(payload.get("video_outpaint_ratio") or ""),
-                    "margins": str(payload.get("video_outpaint_margins") or ""),
-                }
-                if payload["task_name"] == "Outpaint image":
-                    sources["outpaint"]["geometry"] = geometry
-            raw_meta = payload.get("image_ref_meta") or []
-            if isinstance(raw_meta, list) and sources.get("image_refs"):
-                clean_meta = [
-                    {k: str(v)[:160] for k, v in item.items() if k in ("role", "who", "uid", "label") and v}
-                    if isinstance(item, dict) else {}
-                    for item in raw_meta[:32]
-                ]
-                if any(clean_meta):
-                    sources["image_ref_meta"] = clean_meta
-            if payload.get("prompt_parts"):
-                sources["prompt_parts"] = payload["prompt_parts"]
-                sources["effective_prompt"] = prompt
-            prompt_raw = payload.get("prompt_raw")
-            if isinstance(prompt_raw, str) and prompt_raw.strip() and not upscale and not editor_outpaint:
-                sources["prompt_raw"] = prompt_raw[:20_000]
-            if soundtrack:
-                sources = dict(task=SOUNDTRACK_TASK, video_source=source.relative_to(self.outputs_dir()).as_posix(),
-                               video_source_revision=revision, soundtrack=item_settings)
-            threading.Thread(target=self._watch_job, args=(job_id, handle, sources), name=f"StudioJob-{job_id}", daemon=True).start()
 
         return {"jobs": created_jobs}
 
@@ -2529,82 +2836,92 @@ class StudioService:
 
         return _JobCallbacks(on_progress, on_preview)
 
-    def _watch_job(self, job_id: str, handle: Any, sources: dict) -> None:
+    def _watch_job(self, job_id: str, handle: Any, sources: dict, on_finish: Callable[[], None] | None = None) -> None:
         snap = None
         try:
-            result = handle.result()
-            success = bool(getattr(result, "success", False))
-            files = [str(p) for p in (getattr(result, "generated_files", None) or [])]
-            target = self._jobs.get(job_id, {}).get("upscale_target")
-            size_warning = None
-            from PIL import Image
-            if target and success:
-                output = next((f for f in files if _kind_from_suffix(Path(f)) == "image"), None)
-                if not output:
-                    raise ValueError("Model returned no upscaled image.")
-                with Image.open(self.resolve_safe_file(output)) as img:
-                    if f"{img.width}x{img.height}" != target:
-                        size_warning = f"Completed at {img.width}x{img.height}. Requested {target}."
-            if success and sources:
-                for filename in files:
-                    try:
-                        path = self.resolve_safe_file(filename)
-                        if path.parent == self.outputs_dir() and _kind_from_suffix(path) in ("image", "video", "audio", "3d"):
-                            # WanGP strips input paths from media metadata. Keep a local
-                            # link to those inputs without embedding them in shared files.
-                            links = sources
-                            geometry = sources.get("outpaint", {}).get("geometry")
-                            if geometry and _kind_from_suffix(path) == "image":
-                                try:
-                                    with Image.open(path) as output:
-                                        box = _outpaint_box(geometry, output.size)
-                                    links = {**sources, "outpaint": {**sources["outpaint"], "box": box}}
-                                except (OSError, ValueError, TypeError, ImportError) as error:
-                                    print(f"[Studio] Could not determine outpaint placement: {error}")
-                            self._save_sources(path, links)
-                    except OSError as error:
-                        print(f"[Studio] Could not save media input links: {error}")
-            errors = [str(e) for e in (getattr(result, "errors", None) or [])]
-            cancelled = bool(getattr(handle, "cancel_requested", False))
+            try:
+                result = handle.result()
+                success = bool(getattr(result, "success", False))
+                files = [str(p) for p in (getattr(result, "generated_files", None) or [])]
+                target = self._jobs.get(job_id, {}).get("upscale_target")
+                size_warning = None
+                from PIL import Image
+                if target and success:
+                    output = next((f for f in files if _kind_from_suffix(Path(f)) == "image"), None)
+                    if not output:
+                        raise ValueError("Model returned no upscaled image.")
+                    with Image.open(self.resolve_safe_file(output)) as img:
+                        if f"{img.width}x{img.height}" != target:
+                            size_warning = f"Completed at {img.width}x{img.height}. Requested {target}."
+                if success and sources:
+                    for filename in files:
+                        try:
+                            path = self.resolve_safe_file(filename)
+                            if path.parent == self.outputs_dir() and _kind_from_suffix(path) in ("image", "video", "audio", "3d"):
+                                # WanGP strips input paths from media metadata. Keep a local
+                                # link to those inputs without embedding them in shared files.
+                                links = sources
+                                geometry = sources.get("outpaint", {}).get("geometry")
+                                if geometry and _kind_from_suffix(path) == "image":
+                                    try:
+                                        with Image.open(path) as output:
+                                            box = _outpaint_box(geometry, output.size)
+                                        links = {**sources, "outpaint": {**sources["outpaint"], "box": box}}
+                                    except (OSError, ValueError, TypeError, ImportError) as error:
+                                        print(f"[Studio] Could not determine outpaint placement: {error}")
+                                self._save_sources(path, links)
+                        except OSError as error:
+                            print(f"[Studio] Could not save media input links: {error}")
+                errors = [str(e) for e in (getattr(result, "errors", None) or [])]
+                cancelled = bool(getattr(handle, "cancel_requested", False))
+                with self._lock:
+                    cancelled = cancelled or job_id in self._cancel_requested
+                    cur = self._jobs.get(job_id)
+                    if cur is not None:
+                        if success and isinstance(handle, SoundtrackJob):
+                            if cancelled:
+                                handle.close()
+                                success = False
+                            else:
+                                self._soundtracks[job_id] = (handle, sources)
+                                cur["soundtrack_ready"] = True
+                                size_warning = "Preview ready · choose video or audio to save"
+                        cur["status"] = "cancelled" if cancelled and not success else "done" if success else "error"
+                        cur["progress"] = 100 if success else cur.get("progress", 0)
+                        cur["status_text"] = (size_warning or "Completed") if success else ("Cancelled" if cancelled else (errors[0] if errors else "Failed"))
+                        cur["outputs"] = files
+                        cur["error"] = None if success else ("; ".join(errors) or cur["status_text"])
+                        snap = copy.deepcopy(cur)
+            except Exception as error:
+                with self._lock:
+                    cur = self._jobs.get(job_id)
+                    if cur is not None:
+                        cur["status"] = "error"
+                        cur["status_text"] = str(error)
+                        cur["error"] = str(error)
+                        snap = copy.deepcopy(cur)
+                    else:
+                        snap = None
             with self._lock:
-                cancelled = cancelled or job_id in self._cancel_requested
+                self._job_handles.pop(job_id, None)
+                self._previews.pop(job_id, None)
+                self._cancel_requested.discard(job_id)
                 cur = self._jobs.get(job_id)
-                if cur is not None:
-                    if success and isinstance(handle, SoundtrackJob):
-                        if cancelled:
-                            handle.close()
-                            success = False
-                        else:
-                            self._soundtracks[job_id] = (handle, sources)
-                            cur["soundtrack_ready"] = True
-                            size_warning = "Preview ready · choose video or audio to save"
-                    cur["status"] = "cancelled" if cancelled and not success else "done" if success else "error"
-                    cur["progress"] = 100 if success else cur.get("progress", 0)
-                    cur["status_text"] = (size_warning or "Completed") if success else ("Cancelled" if cancelled else (errors[0] if errors else "Failed"))
-                    cur["outputs"] = files
-                    cur["error"] = None if success else ("; ".join(errors) or cur["status_text"])
-                    snap = copy.deepcopy(cur)
-        except Exception as error:
-            with self._lock:
-                cur = self._jobs.get(job_id)
-                if cur is not None:
-                    cur["status"] = "error"
-                    cur["status_text"] = str(error)
-                    cur["error"] = str(error)
-                    snap = copy.deepcopy(cur)
-                else:
-                    snap = None
-        with self._lock:
-            self._job_handles.pop(job_id, None)
-            self._previews.pop(job_id, None)
-            self._cancel_requested.discard(job_id)
-            self._prune_jobs_locked()
-        if snap is not None:
-            self.publish({"type": "job", "job": snap})
-            if snap["status"] == "done" and not snap.get("soundtrack_ready"):
-                output = next((Path(path).name for path in snap["outputs"]
-                               if _kind_from_suffix(Path(path)) is not None), None)
-                self.publish({"type": "gallery", "image": output})
+                if cur is not None and cur.get("status") in TERMINAL_JOB_STATES:
+                    cur["finished_at"] = cur.get("finished_at") or time.time()
+                    if snap is not None:
+                        snap["finished_at"] = cur["finished_at"]
+                self._prune_jobs_locked()
+                self._save_jobs_locked()
+            if snap is not None:
+                self.publish({"type": "job", "job": snap})
+                if snap["status"] == "done" and not snap.get("soundtrack_ready"):
+                    output = next((Path(path).name for path in snap["outputs"]
+                                   if _kind_from_suffix(Path(path)) is not None), None)
+                    self.publish({"type": "gallery", "image": output})
+        finally:
+            if on_finish is not None:
+                on_finish()
 
     def soundtrack_preview(self, job_id, kind):
         with self._lock:
@@ -2622,6 +2939,7 @@ class StudioService:
             record.update(soundtrack_ready=False, status_text="Saved" if output else "Discarded",
                           media_type=action if output else "video", outputs=[str(output)] if output else [])
             snapshot = copy.deepcopy(record)
+            self._save_jobs_locked()
         handle.close()
         self.publish({"type": "job", "job": snapshot})
         if output:
@@ -2630,6 +2948,7 @@ class StudioService:
 
     def list_jobs(self) -> list[dict[str, Any]]:
         with self._lock:
+            self._ensure_storage_initialized_locked()
             recent = sorted(self._jobs.values(), key=lambda job: job["created_at"], reverse=True)
             return [
                 {**copy.deepcopy(job), "preview": self._previews.get(job["id"])}
@@ -2639,6 +2958,7 @@ class StudioService:
 
     def cancel_job(self, job_id: str) -> dict[str, Any]:
         with self._lock:
+            self._ensure_storage_initialized_locked()
             cur = self._jobs.get(job_id)
             if cur is None:
                 raise KeyError(f"Unknown job: {job_id}")
@@ -2651,10 +2971,22 @@ class StudioService:
             cur["status_text"] = "Cancelling…"
             handle = self._job_handles.get(job_id)
             snap = copy.deepcopy(cur)
+            self._save_jobs_locked()
         if handle is not None:
             handle.cancel()
         self.publish({"type": "job", "job": snap})
         return snap
+
+    def cancel_all_jobs(self) -> dict[str, Any]:
+        with self._lock:
+            self._ensure_storage_initialized_locked()
+            active_ids = [
+                jid for jid, job in self._jobs.items()
+                if job.get("status") in ("queued", "running")
+            ]
+        for jid in active_ids:
+            self.cancel_job(jid)
+        return {"cancelled": active_ids, "count": len(active_ids), "jobs": self.list_jobs()}
 
     def _prune_jobs_locked(self) -> None:
         """Bound the job registry; caller must hold self._lock."""
@@ -2777,7 +3109,9 @@ class StudioService:
         stamped = []
         for p in folder.iterdir():
             try:
-                if p.is_file() and not p.is_symlink() and _kind_from_suffix(p) == "image":
+                if (p.is_file() and not p.is_symlink() and not p.name.startswith(".")
+                        and not p.name.endswith(("-mask.png", "-outpaint-base.png", "-outpaint-mask.png"))
+                        and _kind_from_suffix(p) == "image"):
                     stamped.append((p.stat().st_mtime, p))
             except OSError:
                 continue
@@ -2850,6 +3184,10 @@ class StudioService:
         links = self._source_links(path)
         if links.is_file() and not links.is_symlink():
             files.append(links)
+        if _kind_from_suffix(path) == "3d":
+            for extra in (path.with_suffix(".png"), path.with_name(f"{path.stem}_cameras.json")):
+                if extra.is_file() and not extra.is_symlink():
+                    files.append(extra)
         return files
 
     def delete_image(self, name: str, revision: str) -> dict:
@@ -2980,18 +3318,17 @@ class StudioService:
                     video.update(self._probe_media_meta(original))
             return dict(recipe, task=SOUNDTRACK_TASK, media_type="audio", attachments={"video_source": video},
                         fields={}, controls={}, loras=[], reference_mode="")
-        if sources.get("export_video"):
-            spec = sources["export_video"]
-            self._gallery_media(spec["path"], spec["revision"], ("video",))
-            return {"kind": "export_video", "recipe": spec}
-        if sources.get("crop_image"):
-            spec = sources["crop_image"]
-            self._gallery_media(spec["path"], spec["revision"], ("image",))
-            return {"kind": "crop_image", "recipe": spec}
-        if sources.get("crop_video"):
-            spec = sources["crop_video"]
-            self._gallery_media(spec["path"], spec["revision"], ("video",))
-            return {"kind": "crop_video", "recipe": spec}
+        for recipe_kind, expected_media in (("export_video", "video"), ("crop_image", "image"), ("crop_video", "video")):
+            if sources.get(recipe_kind):
+                spec = sources[recipe_kind]
+                try:
+                    self._gallery_media(spec["path"], spec["revision"], (expected_media,))
+                    return {"kind": recipe_kind, "recipe": spec}
+                except (FileNotFoundError, PermissionError, ValueError):
+                    raw_self = read_media_settings(str(path), kind)
+                    if has_wangp_settings(raw_self) and raw_self.get("model_type") and self._session().get_model_def(raw_self["model_type"]):
+                        break
+                    return {"kind": recipe_kind, "recipe": {**spec, "source_missing": True}, "source_missing": True}
         if pp and pp.get("process_id"):
             source = self._restore_source(path, pp.get("source"), ("image", "video"))
             if kind == "video" and source.get("path") == source.get("name") and source.get("path"):
@@ -3040,9 +3377,10 @@ class StudioService:
         )
         caps = _capabilities_for(model_def, model_def.get("metadata") or {})
 
+        recorded_task = sources.get("task")
         if media_type == "image":
             task = "Text to image"
-            if sources.get("task") == "AI Upscale":
+            if recorded_task == "AI Upscale":
                 task = "AI Upscale"
                 refs = []
             elif sources.get("edit_task") in EDIT_TASKS and caps.get(EDIT_TASKS[sources["edit_task"]]):
@@ -3052,6 +3390,10 @@ class StudioService:
             elif (has_src("image_guide") or sources.get("image_guide")) and is_outpainting:
                 task = "Outpaint image"
                 refs = []
+            elif recorded_task in ("Text to image", "Edit with references", "Image to image", "Inpaint", "Outpaint image"):
+                task = recorded_task
+                if task == "Outpaint image":
+                    refs = []
             elif has_src("image_mask") or saved.get("image_mode") == 2 or ("V" in flags and "A" in flags):
                 task = "Inpaint"
             elif has_src("image_guide"):
@@ -3061,6 +3403,11 @@ class StudioService:
         elif media_type == "video":
             if caps["remake"] or str(model).startswith("viggle_remake"):
                 task = "Remake a video"
+            elif recorded_task in (
+                "Text to video", "Animate an image", "First and last frame", "Reference to video",
+                "Edit a video", "Outpaint a video", "Extend a video", "Audio-driven video",
+            ):
+                task = recorded_task
             elif has_src("video_guide") and is_outpainting:
                 task = "Outpaint a video"
             elif has_src("video_guide"):
@@ -3083,7 +3430,10 @@ class StudioService:
         elif media_type == "speech":
             task = "Voice reference" if (has_src("audio_guide") or "A" in audio_flags) else "Text to speech"
         else:
-            task = "Image to 3D" if (refs or "I" in flags) else "Text to 3D"
+            if recorded_task in ("Image to 3D", "Text to 3D"):
+                task = recorded_task
+            else:
+                task = "Image to 3D" if (refs or "I" in flags) else "Text to 3D"
 
         weights = preparse_loras_multipliers(saved.get("loras_multipliers") or "")
         if media_type == "audio" and sources.get("audio_task") in ("Music", "Sound effects", "Audio variation"):
@@ -3235,16 +3585,18 @@ class StudioService:
         rel = out.relative_to(self.outputs_dir()).as_posix()
         return {"path": rel, "abs_path": str(out), "name": out.name, "kind": "image"}
 
-    def _queue_local(self, name, label, source, render, links):
+    def _queue_local(self, name, label, source, render, links, media_type="video"):
         job_id = uuid.uuid4().hex
-        record = dict(id=job_id, media_type="video", model_type="ffmpeg", model_name=label,
+        record = dict(id=job_id, media_type=media_type, model_type="ffmpeg", model_name=label,
                       task_name=label, prompt=name, edit_source=source, status="running", phase="render",
                       status_text="Processing", progress=0, outputs=[], error=None, created_at=time.time())
         handle = LocalRender(render)
         with self._lock:
+            self._ensure_storage_initialized_locked()
             self._jobs[job_id] = record
             self._job_handles[job_id] = handle
             snapshot = dict(record)
+            self._save_jobs_locked()
         self.publish({"type": "job", "job": snapshot})
         threading.Thread(target=self._watch_job, args=(job_id, handle, links),
                          name=f"StudioRender-{job_id}", daemon=True).start()
@@ -3262,23 +3614,25 @@ class StudioService:
             self._gallery_media(spec["path"], spec["revision"], ("video",))
             settings = read_media_settings(str(source), "video")
             if has_wangp_settings(settings) and settings.get("model_type"):
-                values = dict(settings, resolution="x".join(map(str, expected)))
-                values.pop("video_length", None)
-                if info["video"].get("nb_frames"):
-                    values["video_length"] = int(info["video"]["nb_frames"])
-                exported = self._session().prepare_settings_for_export(values)
-                if not has_wangp_settings(exported):
-                    raise ValueError("Could not export WanGP settings.")
-                staged.with_suffix(".json").write_text(json.dumps(exported), encoding="utf-8")
-                if not has_wangp_settings(read_media_settings(str(staged), "video")):
-                    raise ValueError("Could not verify WanGP settings.")
+                session = self._session()
+                if session.get_model_def(settings["model_type"]) is not None:
+                    values = dict(settings, resolution="x".join(map(str, expected)))
+                    values.pop("video_length", None)
+                    if info["video"].get("nb_frames"):
+                        values["video_length"] = int(info["video"]["nb_frames"])
+                    exported = session.prepare_settings_for_export(values)
+                    if not has_wangp_settings(exported):
+                        raise ValueError("Could not export WanGP settings.")
+                    staged.with_suffix(".json").write_text(json.dumps(exported), encoding="utf-8")
+                    if not has_wangp_settings(read_media_settings(str(staged), "video")):
+                        raise ValueError("Could not verify WanGP settings.")
             if stop.is_set():
                 raise InterruptedError("Cancelled")
             sidecar = staged.with_suffix(".json")
             if sidecar.exists():
-                destination.with_suffix(".json").hardlink_to(sidecar)
+                publish_file(sidecar, destination.with_suffix(".json"))
             try:
-                destination.hardlink_to(staged)
+                publish_file(staged, destination)
             except Exception:
                 if sidecar.exists():
                     destination.with_suffix(".json").unlink(missing_ok=True)
@@ -3327,13 +3681,14 @@ class StudioService:
             crf = spec.get("quality") or {"compatible": 20, "quality": 16, "small": 28, "silent": 20}[preset]
             width, height = w + w % 2, h + h % 2
             args += ["-map", "0:V:0", "-vf", f"pad={width}:{height}", "-c:v", "libx264",
-                     "-pix_fmt", "yuv420p", "-crf", str(crf), "-movflags", "+faststart"]
+                     "-pix_fmt", "yuv420p", "-crf", str(crf), "-map_metadata", "-1", "-movflags", "+faststart"]
             tracks = 0 if preset == "silent" else len(info["audio"])
             args += ["-map", "0:a", "-c:a", "aac"] if tracks else ["-an"]
             def render(stop):
                 return self._video_copy(path, dict(spec, output_width=width, output_height=height),
                                         args, tracks, stop, "export")
-        return self._queue_local(name, options[preset], name, render, links)
+        out_media_type = "audio" if preset == "audio" else "image" if preset == "gif" else "video"
+        return self._queue_local(name, options[preset], name, render, links, media_type=out_media_type)
 
     def crop_video(self, spec):
         path, _ = self._gallery_media(spec["path"], spec["revision"], ("video",))
@@ -3353,7 +3708,7 @@ class StudioService:
         out = self.outputs_dir() / temp.name
         try:
             self._gallery_media(name, revision, ("video",))
-            out.hardlink_to(temp)
+            publish_file(temp, out)
             try:
                 self._save_sources(out, {"task": "Grab frame", "video_source": name,
                                          "source_revision": revision, "timestamp": frame["timestamp"]})
@@ -3362,6 +3717,7 @@ class StudioService:
                 raise
         finally:
             temp.unlink(missing_ok=True)
+        self.publish({"type": "gallery", "image": out.name})
         return {"name": out.name, "path": out.name, "kind": "image", "timestamp": frame["timestamp"]}
 
     def extract_frame(self, name: str, revision: str, timestamp: float | None = None) -> dict[str, Any]:
@@ -3394,7 +3750,7 @@ class StudioService:
             out.unlink(missing_ok=True)
             raise
 
-    def _download_needed(self, label: str) -> bool | None:
+    def _download_needed(self, label: str, *, process_id: str = "", process_type: str = "") -> bool | None:
         """Best-effort: does this processor's model still need downloading?
 
         Matches the processor label against handler checkpoint inventories
@@ -3402,7 +3758,21 @@ class StudioService:
         Returns None when it cannot tell (UI then shows no badge).
         """
         try:
-            from postprocessing import spatial_upsamplers, temporal_upsamplers
+            from postprocessing import audio_processors, spatial_upsamplers, temporal_upsamplers
+            if process_type in ("voice_replacement", "audio_edit", "soundtrack") and process_id:
+                handler = audio_processors.find_processor(process_id)
+                if handler is not None:
+                    dl_fn = getattr(handler, "query_download_defs", None)
+                    if dl_fn:
+                        from shared.utils import files_locator
+                        packages = dl_fn() or []
+                        files = [os.path.join(folder, name)
+                                 for pkg in packages
+                                 for folder, names in zip(pkg.get("sourceFolderList", ()), pkg.get("fileList", ()))
+                                 for name in names]
+                        if not files:
+                            return False
+                        return not all(bool(files_locator.locate_file(f, error_if_none=False)) for f in files)
             handlers = []
             for module, kind in ((spatial_upsamplers, "spatial"), (temporal_upsamplers, "temporal")):
                 fn = getattr(module, "upsampler_handlers", None)
@@ -3450,25 +3820,52 @@ class StudioService:
     def list_postprocesses(self) -> dict[str, Any]:
         try:
             from postprocessing import catalog as pp_catalog
-            allowed_types = {pp_catalog.PROCESS_TYPE_SPATIAL_UPSAMPLING, pp_catalog.PROCESS_TYPE_TEMPORAL_UPSAMPLING}
-            result: dict[str, Any] = {"image": [], "video": [], "error": None}
-            for kind in ("image", "video"):
-                processes = [p for p in pp_catalog.query_processes(kind, enabled_only=True) if p.get("type") in allowed_types]
+            allowed_by_kind = {
+                "image": {pp_catalog.PROCESS_TYPE_SPATIAL_UPSAMPLING},
+                "video": {
+                    pp_catalog.PROCESS_TYPE_SPATIAL_UPSAMPLING,
+                    pp_catalog.PROCESS_TYPE_TEMPORAL_UPSAMPLING,
+                    pp_catalog.PROCESS_TYPE_VOICE_REPLACEMENT,
+                    pp_catalog.PROCESS_TYPE_SOUNDTRACK,
+                },
+                "audio": {pp_catalog.PROCESS_TYPE_AUDIO_EDIT},
+            }
+            result: dict[str, Any] = {"image": [], "video": [], "audio": [], "error": None}
+            for kind, allowed in allowed_by_kind.items():
+                processes = []
+                for p in pp_catalog.query_processes(kind, enabled_only=True):
+                    ptype = p.get("type")
+                    if ptype not in allowed:
+                        continue
+                    if ptype == pp_catalog.PROCESS_TYPE_SOUNDTRACK and not any(
+                        param.get("name") == "audio_media_id" for param in (p.get("parameters") or ())
+                    ):
+                        continue
+                    processes.append(p)
                 processes = pp_catalog.call_processes(processes)
                 for process in processes:
-                    process["download_needed"] = self._download_needed(str(process.get("label") or process.get("id") or ""))
+                    process["download_needed"] = self._download_needed(
+                        str(process.get("label") or process.get("id") or ""),
+                        process_id=str(process.get("id") or ""),
+                        process_type=str(process.get("type") or ""),
+                    )
                 result[kind] = processes
             return result
         except Exception as error:
-            return {"image": [], "video": [], "error": f"Could not load post-processing catalog: {error}"}
+            return {"image": [], "video": [], "audio": [], "error": f"Could not load post-processing catalog: {error}"}
 
     def _processor_settings(self, path, kind, payload):
         from postprocessing import catalog as pp_catalog
         process_id = payload["process_id"]
+        allowed_types = (
+            pp_catalog.PROCESS_TYPE_SPATIAL_UPSAMPLING,
+            pp_catalog.PROCESS_TYPE_TEMPORAL_UPSAMPLING,
+            pp_catalog.PROCESS_TYPE_VOICE_REPLACEMENT,
+            pp_catalog.PROCESS_TYPE_AUDIO_EDIT,
+            pp_catalog.PROCESS_TYPE_SOUNDTRACK,
+        )
         matches = pp_catalog.find_processes(kind, process_id, enabled_only=True)
-        if not matches or matches[0].get("status") == "disabled" or matches[0].get("type") not in (
-            pp_catalog.PROCESS_TYPE_SPATIAL_UPSAMPLING, pp_catalog.PROCESS_TYPE_TEMPORAL_UPSAMPLING
-        ):
+        if not matches or matches[0].get("status") == "disabled" or matches[0].get("type") not in allowed_types:
             raise KeyError(f"Unknown or disabled post-process for {kind}: {process_id}")
         process = matches[0]
         raw_params = dict(payload.get("parameters") or {})
@@ -3476,10 +3873,25 @@ class StudioService:
         if err or normalized is None:
             raise ValueError(err or "Invalid post-process parameters.")
         saved_params = copy.deepcopy(normalized)
+        audio_param_names = {"audio_media_id", "voice_sample_media_id", "voice_sample2_media_id"}
         for param in process.get("parameters", ()):
+            key = param["name"]
+            if param.get("media_type") == "audio" or key in audio_param_names:
+                raw_audio = normalized.get(key)
+                if not raw_audio:
+                    if param.get("required", True):
+                        raise ValueError("Choose the required audio file.")
+                    continue
+                if not isinstance(raw_audio, str):
+                    raise ValueError("Invalid audio file.")
+                source = self.resolve_safe_file(raw_audio)
+                if _kind_from_suffix(source) != "audio":
+                    raise ValueError("Choose an audio file from the gallery or Studio uploads.")
+                normalized[key] = str(source)
+                saved_params[key] = source.relative_to(self.outputs_dir()).as_posix() if source.is_relative_to(self.outputs_dir()) else source.name
+                continue
             if param.get("media_type") != "image":
                 continue
-            key = param["name"]
             refs = normalized.get(key, [])
             if not isinstance(refs, list) or (param.get("required", True) and not refs):
                 raise ValueError("Choose the required reference images.")
@@ -3495,6 +3907,13 @@ class StudioService:
                 rel_paths.append(source.relative_to(path.parent).as_posix())
             normalized[key] = paths
             saved_params[key] = rel_paths
+        is_audio_proc = process.get("type") in (
+            pp_catalog.PROCESS_TYPE_VOICE_REPLACEMENT,
+            pp_catalog.PROCESS_TYPE_AUDIO_EDIT,
+            pp_catalog.PROCESS_TYPE_SOUNDTRACK,
+        )
+        if is_audio_proc:
+            return process, saved_params, process_id, dict(normalized), normalized.get("seed", -1)
         value = pp_catalog.build_process_value(process, normalized)
         if not value:
             raise ValueError(f"Invalid parameters for {process.get('label') or process_id}.")
@@ -3509,26 +3928,35 @@ class StudioService:
         process_id = str(payload.get("process_id") or "").strip()
         if not process_id:
             raise ValueError("process_id is required.")
-        path, kind = self._gallery_media(name, revision, allowed_kinds=("image", "video"))
+        path, kind = self._gallery_media(name, revision, allowed_kinds=("image", "video", "audio"))
         session = self._session()
         process, saved_params, value, extra, seed = self._processor_settings(path, kind, payload)
-        is_spatial = process["type"] == pp_catalog.PROCESS_TYPE_SPATIAL_UPSAMPLING
-        kwargs = {"spatial_upsampling": value if is_spatial else "",
-                  "temporal_upsampling": "" if is_spatial else value, "seed": seed, **extra}
+        ptype = process["type"]
+        is_audio_proc = ptype in (
+            pp_catalog.PROCESS_TYPE_VOICE_REPLACEMENT,
+            pp_catalog.PROCESS_TYPE_AUDIO_EDIT,
+            pp_catalog.PROCESS_TYPE_SOUNDTRACK,
+        )
         secondary = payload.get("secondary")
         pair = None
         if secondary:
-            if kind != "video":
-                raise ValueError("Combined processing requires a video.")
+            if kind != "video" or is_audio_proc:
+                raise ValueError("Combined processing is only supported for video upscaling and interpolation.")
             other, params, value2, extra2, seed2 = self._processor_settings(path, kind, secondary)
-            if other["type"] == process["type"] or any(p.get("category") == "refiner" for p in (other, process)):
+            if other["type"] == ptype or any(p.get("category") == "refiner" for p in (other, process)):
                 raise ValueError("Choose one upscaler and one interpolator. Run refinement separately.")
             if extra.keys() & extra2.keys() or (seed >= 0 and seed2 >= 0 and seed != seed2):
                 raise ValueError("These processors require conflicting settings. Run them in separate passes.")
-            kwargs[other["type"]] = value2
-            kwargs.update(extra2)
-            kwargs["seed"] = seed if seed >= 0 else seed2
+            kwargs_secondary = {other["type"]: value2, **extra2}
             pair = {"process_id": other["id"], "parameters": params, "label": other.get("label") or other["id"]}
+        else:
+            kwargs_secondary = {}
+            seed2 = -1
+        if not is_audio_proc:
+            is_spatial = ptype == pp_catalog.PROCESS_TYPE_SPATIAL_UPSAMPLING
+            kwargs = {"spatial_upsampling": value if is_spatial else "",
+                      "temporal_upsampling": "" if is_spatial else value, "seed": seed if seed >= 0 else seed2,
+                      **extra, **kwargs_secondary}
         label = process.get("label") or process_id
         if pair:
             label += " + " + pair["label"]
@@ -3536,7 +3964,7 @@ class StudioService:
         record = {
             "id": job_id,
             "model_type": process_id,
-            "edit_source": name if kind in ("image", "video") else None,
+            "edit_source": name if kind in ("image", "video", "audio") else None,
             "model_name": label,
             "media_type": kind,
             "prompt": f"{label}: {path.name}"[:160],
@@ -3560,14 +3988,39 @@ class StudioService:
             },
         }
         with self._lock:
+            self._ensure_storage_initialized_locked()
             self._jobs[job_id] = record
             self._prune_jobs_locked()
+            self._save_jobs_locked()
         try:
-            handle = session.submit_media_postprocessing(str(path), callbacks=self._job_callbacks(job_id, kind), **kwargs)
+            callbacks = self._job_callbacks(job_id, kind)
+            if ptype == pp_catalog.PROCESS_TYPE_AUDIO_EDIT:
+                handle = session.submit_audio_postprocessing(
+                    str(path),
+                    postprocess_audio=process_id,
+                    replace_voice_sample=extra.get("voice_sample_media_id"),
+                    replace_voice_sample2=extra.get("voice_sample2_media_id"),
+                    callbacks=callbacks,
+                )
+            elif is_audio_proc:
+                handle = session.submit_audio_remux(
+                    str(path),
+                    postprocess_audio=process_id,
+                    audio_source=extra.get("audio_media_id"),
+                    postprocess_audio_prompt=str(extra.get("prompt") or ""),
+                    postprocess_audio_neg_prompt=str(extra.get("negative_prompt") or ""),
+                    seed=int(seed if seed is not None else -1),
+                    replace_voice_sample=extra.get("voice_sample_media_id"),
+                    replace_voice_sample2=extra.get("voice_sample2_media_id"),
+                    callbacks=callbacks,
+                )
+            else:
+                handle = session.submit_media_postprocessing(str(path), callbacks=callbacks, **kwargs)
         except Exception as error:
             with self._lock:
                 self._cancel_requested.discard(job_id)
-                record.update(status="error", status_text=str(error), error=str(error))
+                record.update(status="error", status_text=str(error), error=str(error), finished_at=time.time())
+                self._save_jobs_locked()
             self.publish({"type": "job", "job": copy.deepcopy(record)})
             raise ValueError(f"Post-process failed to queue: {error}") from error
         with self._lock:
@@ -3595,16 +4048,23 @@ class StudioService:
                         entries.append((stat.st_mtime, stat.st_mtime_ns, stat.st_size, entry, entry_kind))
                     except OSError:
                         continue
+        mesh_stems = {entry.stem for _, _, _, entry, entry_kind in entries if entry_kind == "3d"}
+        if mesh_stems:
+            entries = [
+                item for item in entries
+                if not (item[4] == "image" and item[3].suffix.lower() == ".png" and item[3].stem in mesh_stems)
+            ]
         entries.sort(key=lambda item: item[0], reverse=True)
         total = len(entries)
         needle = str(query or "").strip().lower()
         kind_filter = str(kind or "all").strip().lower()
         eff_limit = max(1, min(int(limit), 1000))
 
+        candidates = [entry for entry in entries if kind_filter == "all" or entry[4] == kind_filter]
         matched: list[tuple[float, int, int, Path, str, dict[str, Any], dict[str, Any]]] = []
-        for mtime, mtime_ns, size, path, entry_kind in entries:
-            if kind_filter != "all" and entry_kind != kind_filter:
-                continue
+        for mtime, mtime_ns, size, path, entry_kind in candidates:
+            if not needle and len(matched) >= eff_limit:
+                break
             try:
                 stamp = media_settings_stamp(path)
                 links = self._source_links(path)
@@ -3631,9 +4091,9 @@ class StudioService:
                         }
                 except Exception:
                     meta = {}
-                if entry_kind in ("image", "video", "audio"):
+                if entry_kind in ("image", "video", "audio", "3d"):
                     probed = self._probe_media_meta(path)
-                    for k in ("dimensions", "duration_s", "fps", "frames", "codec", "audio_codec", "has_audio"):
+                    for k in ("dimensions", "duration_s", "fps", "frames", "codec", "audio_codec", "has_audio", "mesh_summary", "viewer_options"):
                         if k in probed:
                             meta[k] = probed[k]
                 cached_sources = self._read_sources(path) if links_mtime_ns else {}
@@ -3651,11 +4111,21 @@ class StudioService:
                     continue
             matched.append((mtime, mtime_ns, size, path, entry_kind, meta, cached_sources))
 
-        filtered_total = len(matched)
+        filtered_total = len(matched) if needle else len(candidates)
         items: list[dict[str, Any]] = []
         for mtime, mtime_ns, size, path, entry_kind, meta, cached_sources in matched[:eff_limit]:
             rel = path.relative_to(out_root).as_posix()
             lineage = self._extract_lineage(path, cached_sources) if cached_sources else None
+            extra_fields: dict[str, Any] = {
+                k: meta.pop(k)
+                for k in ("codec", "audio_codec", "has_audio", "mesh_summary", "viewer_options")
+                if k in meta
+            }
+            if entry_kind == "3d":
+                preview_file = path.with_suffix(".png")
+                cameras_file = path.with_name(f"{path.stem}_cameras.json")
+                extra_fields["preview_path"] = preview_file.relative_to(out_root).as_posix() if preview_file.is_file() else None
+                extra_fields["has_cameras"] = cameras_file.is_file()
             items.append(
                 {
                     "id": rel,
@@ -3669,7 +4139,7 @@ class StudioService:
                     "duration_s": meta.pop("duration_s", None),
                     "fps": meta.pop("fps", None),
                     "frames": meta.pop("frames", None),
-                    **{k: meta.pop(k) for k in ("codec", "audio_codec", "has_audio") if k in meta},
+                    **extra_fields,
                     "lineage": lineage,
                     "settings": meta,
                 }
@@ -3691,6 +4161,8 @@ class StudioService:
         ratio: str,
         margins: str,
         resolution: str,
+        *,
+        temp_artifacts: list[Path] | None = None,
     ) -> tuple[str, str]:
         from PIL import Image, ImageFilter
         with _load_image(source_path) as src:
@@ -3708,10 +4180,13 @@ class StudioService:
 
             stem = source_path.stem
             tag = uuid.uuid4().hex[:8]
-            padded_out = self.uploads_dir() / f"{tag}-{stem}-outpaint-base.png"
-            mask_out = self.uploads_dir() / f"{tag}-{stem}-outpaint-mask.png"
+            work_dir = self._work_dir()
+            padded_out = work_dir / f"{tag}-{stem}-outpaint-base.png"
+            mask_out = work_dir / f"{tag}-{stem}-outpaint-mask.png"
             canvas.save(padded_out, format="PNG")
             mask.save(mask_out, format="PNG")
+            if temp_artifacts is not None:
+                temp_artifacts.extend((padded_out, mask_out))
         return str(padded_out), str(mask_out)
 
     def crop_image(self, name: str, revision: str, x: int, y: int, width: int, height: int,
@@ -3767,7 +4242,7 @@ class StudioService:
             "settings": {},
         }
 
-    def _normalize_mask_image(self, raw_path: str) -> str:
+    def _normalize_mask_image(self, raw_path: str, *, temp_artifacts: list[Path] | None = None) -> str:
         from PIL import Image
 
         path = Path(raw_path)
@@ -3780,6 +4255,8 @@ class StudioService:
             bg = Image.new("RGB", rgba.size, (0, 0, 0))
             bg.paste(rgba, mask=rgba.getchannel("A"))
             gray = bg.convert("L")
-            out = self.uploads_dir() / f"{uuid.uuid4().hex[:8]}-{path.stem}-mask.png"
+            out = self._work_dir() / f"{uuid.uuid4().hex[:8]}-{path.stem}-mask.png"
             gray.save(out, format="PNG")
+            if temp_artifacts is not None:
+                temp_artifacts.append(out)
         return str(out)

@@ -4,6 +4,69 @@ Version history for the **WanGP_QOL** Studio & Showrunner enhancements, tracked 
 
 ---
 
+## v0.54.1 (2026-12-17)
+
+- Header now shows the Studio version next to the WanGP Studio name, read live from `plugin_info.json`, and the version badge links to the GitHub repo (https://github.com/omar92/WanGP-Studio) in a new tab.
+
+## v0.54.0 (2026-12-17)
+
+- Action-bar parity, Mask Painter zoom/cursor & keyboard/ARIA polish (`web/index.html`, `web/css/studio.css`, `web/js/app.js`, `tests/test_studio_ui.py`):
+  - **Preview / Lightbox / History action parity**: Unified **Load with new seed** across Preview (`#preview-variation-btn` for image, video, audio, and 3D) and Lightbox (`#lb-variation-btn` for audio/3D alongside image/video `Tools ▾`); added **Use as audio ref** (`#audio-use-ref-btn`, `#lb-audio-use-ref-btn`) to Preview and Lightbox for audio items; added **Add as reference** (`add-ref`) to Lightbox image `Edit ▾` and **Trim here & Extend**, **Save frame as PNG**, and **Use last frame → AI Edit** to Lightbox video `Edit ▾`.
+  - **History context-menu parity & bug fix**: Added missing image editors (*Character Swap*, *Quick Edit (Viggle Turbo)* via shared `runViggleTurbo()`, *Style Transfer*, *Image to image / Control*, *Remove Background*, *Layer Decomposition*) and capability-disabled guards across image/video items (`ai_upscale`, `end_frame`, `ref_images`, `remake`, `soundtrack`, `ai_edit`), fixing a broken `openAiUpscale(item)` call in `openCardContextMenu` to invoke `sendImageToAiUpscale(item)`.
+  - **Mask Painter zoom/pan & live brush cursor**: Added `#mask-zoom-out`, `#mask-zoom-label`, `#mask-zoom-in`, `#mask-zoom-fit`, wheel zoom (`100%`–`600%`), `Space + drag` / middle-mouse panning, and a live circular `#mask-cursor` tracking brush size over `#mask-draw-canvas`.
+  - **Keyboard & ARIA polish**: Added `ArrowDown`/`ArrowUp`/`Home`/`End`/`Escape` navigation + focus restoration to `.menu-trigger` for `.action-menu` popovers and `#card-context-menu` (with `ArrowRight`/`ArrowLeft` submenu support), `ArrowDown`/`ArrowUp`/`Home`/`End` selection and `role="presentation"` group headers in `#upscale-cards`, `aria-activedescendant` tracking on `#prompt-input` for `@` mentions, and guarded global `ArrowLeft`/`ArrowRight` gallery browsing inside buttons/menus/listboxes/dialogs.
+  - Added Playwright regression (`test_action_parity_mask_painter_zoom_and_keyboard_a11y`).
+
+## v0.53.0 (2026-12-17)
+
+- Native Voice Replacement, Audio Edit & dynamic Soundtrack discovery (`service.py`, `web/index.html`, `web/js/app.js`):
+  - Replaced hardcoded soundtrack model discovery with dynamic `_soundtrack_methods()` discovery from `postprocessing.audio_processors` (`AUDIO_PROCESSOR_TYPE_SOUNDTRACK`), keeping `SOUNDTRACK_METHODS` as fallback.
+  - Expanded `/api/postprocess/catalog` and `/api/postprocess` (`_processor_settings`, `_download_needed`, `postprocess`) to expose and run `audio_edit` processors on audio items (`session.submit_audio_postprocessing`) and `voice_replacement` / external `audio_media_id` soundtrack remux processors on video items (`session.submit_audio_remux`), with safe audio attachment resolution.
+  - Added **Audio tools…** for audio items (Preview, Lightbox, and History context menu), **Voice & Audio tools…** under Video `Tools ▾` / Lightbox / History `Enhance`, and audio file parameter uploaders inside `#upscale-dialog`.
+  - Added backend (`test_dynamic_soundtrack_and_audio_voice_postprocessors`) and Playwright (`test_audio_and_voice_postprocess_tools`) regressions under simulated sessions.
+
+## v0.52.0 (2026-12-17)
+
+- Persistent Queue recovery, `Cancel all` & stale temp sweep (`service.py`, `api.py`, `web/index.html`, `web/js/app.js`):
+  - Added `.studio-jobs.json` job history persistence across server restarts (marking interrupted `queued`/`running`/`cancelling` jobs as `error` with `"Interrupted by server restart."`) and automatic startup cleanup of stale `.studio-*` / `studioTile_*` / `studioOutpaint_*` / `studioSound_*` temp directories (`_sweep_stale_temp_dirs`).
+  - Added `cancel_all_jobs()`, `POST /api/jobs/cancel-all`, and the Queue header **Cancel all** button to stop all active jobs at once.
+  - Persisted job recovery snapshots in `localStorage` (`studio.jobRecovery.v1`, guarded until `api/jobs` hydrates) so **Retry** and **Edit settings** survive page reloads, and extended recovery to `postprocess`, `cut`, and `export` jobs alongside generation jobs.
+  - Added backend (`test_queue_persistence_cancel_all_and_temp_sweep`) and Playwright (`test_persistent_queue_recovery_and_cancel_all`) regressions under simulated sessions.
+
+## v0.51.0 (2026-12-17)
+
+- 3D gallery preview, paired sidecar management & trash cleanup (`service.py`, `api.py`, `web/js/app.js`, `web/css/studio.css`):
+  - Paired WanGP's `<stem>.png` thumbnail and `<stem>_cameras.json` sidecars with `.glb`/`.ply` outputs: hid `<stem>.png` from duplicate standalone image cards, rendered `<stem>.png` thumbnails on 3D History cards, and moved/restored `.png` and `_cameras.json` together in `.studio-trash` / `restore_trash`.
+  - Probed `mesh_summary` (`asset_summary`) and `viewer_options` (`splat_viewer_options`) on 3D gallery items and surfaced mesh/splat geometry stats in Preview, Lightbox Details, and `GET /api/media-meta`.
+  - Added cached on-demand 3D angle rendering via `GET /api/3d/view` (`render_asset_views`) and `.mesh-preview` angle controls (`Preview`, `Front`, `3/4`, `Left`, `Right`, `Back`, `Top`, `Download`) in Preview and Lightbox.
+  - Added backend (`test_3d_gallery_pairing_trash_and_view_endpoint`) and Playwright (`test_3d_preview_and_sidecar_pairing`) regressions under mocked 3D rendering.
+
+## v0.50.6 (2026-12-17)
+
+- Upstream compatibility crash-proofing (`service.py`, `web/js/app.js`, `tests/test_studio.py`, `tests/test_studio_ui.py`):
+  - **WearAct video-edit mode (`UV` → `UVI`)**: `_video_edit_choices` emits `"UVI"` when a hidden/forced guide choice requires a reference image and declares `"I"` in `image_ref_choices`; `_prepare_settings` enforces `"UVI"` when references are attached (preserving any `"A"` mask suffix) even if `"UV"` was submitted; added `capabilities.ref_needed` so `Edit a video` requires the garment reference before enabling Generate.
+  - **Vidu S3 Edit (`UV` ↔ `UVI`)**: Default to `"UV"` when no reference images are attached and `"UVI"` when references are attached; auto-correct `#video-edit-mode` when references are added or removed and enforce matching `"UV"`/`"UVI"` on the backend.
+  - **Reference-count guards**: Added verified `("vidu_s3_editing_mini", 2)` handler fallback, aligned `capabilities.single_reference` with `one_image_ref_needed`, and enforced `_reference_limit(...)` in `_prepare_settings` for video-edit models (failing early with the exact limit instead of falling back to 16).
+  - **FSRCNN & tests**: Verified dynamic post-process catalog handling ignores extra fields (`realtime`), normalizes `[1.5, 2.0]` multipliers, and handles checkpoint inventories cleanly; added unit and Playwright regressions under simulated sessions.
+
+## v0.50.5 (2026-12-17)
+
+- Backend & API fixes (`plugin.py`, `api.py`, `video.py`, `soundtrack.py`, `service.py`):
+  - Requested `exec_prompt_enhancer_engine` in `plugin.py` so live Music `Write lyrics & style` (`song_draft=True`) no longer fails with `AttributeError`.
+  - Added `-map_metadata -1` in `crop_args` and `export_video` so cropped/exported MP4s do not retain stale embedded source tags over updated `.json` sidecars; resolved `ffprobe` via sibling binaries / `resolve_media_binary` with PyAV fallback (`_inspect_video_pyav`) and uncached `render_copy` probing; added `publish_file` atomic copy fallback when `hardlink_to` fails; guarded `_video_copy` against unknown `model_type`s and used `.get("codec")` in `soundtrack.py`.
+  - Stopped `enhance()` from writing temporary mask/outpaint PNGs (`write_temp_media=False`), moved synthesized mask/outpaint inputs into `.studio-work/` with ref-counted batch cleanup on completion/error/cancel, and excluded internal generated files from `reference_uploads()`.
+  - Cleared stale preset prompt-type flags on non-audio tasks before applying current attachments; recorded `task` and `canvas["mode"]` in `.studio-sources` (fixing `Load settings` for `Audio-driven video` with visual inputs) and fell back cleanly when crop/export sources were deleted or changed.
+  - Accepted `None` for `GenerateRequest.seed`/`batch_size`, handled non-text WebSocket frames in `/api/events`, capped `_upscale_plan` pixel bounds, rotated EXIF dimensions in `_probe_media_meta`, degraded `preview_prompt` gracefully without attachments, sliced `list_gallery_page` before probing when `needle == ""`, clamped batch seeds, published `gallery` events in `save_frame`, and recorded accurate `media_type` in `export_video`.
+- Frontend & UI/UX fixes (`web/index.html`, `web/css/studio.css`, `web/js/app.js`):
+  - Added `popover="manual"` Top Layer toast rendering so notices stay visible above open `<dialog>.showModal()` modals; fixed 14 UTF-8 mojibake strings in `web/index.html`.
+  - Improved light-theme WCAG contrast (`.upscale-best`, `.upscale-download`, `.preset-part`, `.compare-banner .small-btn:hover`), viewport-clamped `.action-menu` popovers, upward Lightbox popovers, right-aligned `#prompt-history-popover`, Grid + Focus visibility (`.stage.gallery-expanded:not(.focus)`), and mobile Inspector ordering.
+  - Stopped background WS `preview` events from closing open `.action-menu` popovers when `Follow generation` is off; unified `Escape` menu precedence in Lightbox and Focus mode; added explicit `<video>`/`<audio>` teardown (`pause`/`removeAttribute('src')`/`load()`); added `refreshGallery()` on WS reconnect.
+  - Guarded `restoreSettings()` against partial metadata and out-of-order audio/preset state; disabled `#song-write` until schema loads and guarded `Edit a video` Strength visibility, `mediaSize()` / `layoutPair()` / `updateView()` zero-dimension math, `audio`/`3d` Compare gating, Crop/Trim inputs and `timeline.key()`, `paintLens()`, `syncVideoPair()` `ended` rewind, `continueCut()` Windows paths, embedded-tab grip resizing, and Model Picker bounds; added `Remove @ImageN` quick repair, `insertAfter` tray DnD, `removeGalleryImage()` count sync, and History context-menu Compare deduplication.
+- Docs & metadata (`README.md`, `ROADMAP.md`, `AGENTS.md`, `plugin_info.json`):
+  - Updated `README.md` (28-task count, `#reuse-lineage-and-recovery` anchor, current Preview/Lightbox/History action bars & menu labels, shortcuts table, Architecture & File Map, full `py_compile` module list, and the 4 missing API reference table routes), aligned `ROADMAP.md` tracker/labels and `AGENTS.md` guidance, and bumped `plugin_info.json` (`0.50.5`, `2026-12-17`, `wan2gp_version` `21.32`).
+- Tests (`tests/test_studio.py`, `tests/test_studio_ui.py`):
+  - Added 6 backend regression tests and `test_ui_regressions_top_layer_menus_compare_and_recovery` in Playwright (75 backend tests and 33 UI tests passing under simulated model sessions).
+
 ## v0.50.4 (2026-12-16)
 
 - README: selling-page opening highlighting best features and why Studio over the main WanGP UI.

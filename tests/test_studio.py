@@ -2376,3 +2376,569 @@ class StudioTests(TestCase):
                     sources = th.call_args.kwargs["args"][2] if th.call_args.kwargs else th.call_args.args[2]
                     self.assertEqual(sources.get("prompt_raw"), "Use @Image2 in scene", task_name)
                     self.assertEqual(sources.get("image_refs"), ["ref1.png", "ref2.png"], task_name)
+
+    def test_plugin_requests_song_draft_global(self):
+        from plugins.studio.plugin import StudioPlugin
+
+        plugin = StudioPlugin()
+        with patch.object(plugin, "add_tab"), patch.object(plugin, "register_web_app"):
+            plugin.setup_ui()
+        self.assertIn("exec_prompt_enhancer_engine", plugin.global_requests)
+
+    def test_video_cut_strips_embedded_metadata_and_handles_deleted_sources(self):
+        import time
+        from shared.utils.media_settings import has_wangp_settings, read_media_settings
+
+        with TemporaryDirectory() as folder:
+            service = StudioService(session_override=self.session, outputs_dir_override=folder)
+            path = Path(folder) / "embedded.mp4"
+            embedded = json.dumps({"type": "WanGP", "model_type": "example", "resolution": "128x96", "video_length": 20, "seed": 7})
+            subprocess.run([
+                service._ffmpeg_bin(), "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=128x96:rate=10",
+                "-t", "2", "-c:v", "libx264", "-metadata", f"comment={embedded}", str(path),
+            ], check=True)
+            spec = dict(path=path.name, revision=str(path.stat().st_mtime_ns), x=0, y=0, width=64, height=64,
+                        output_width=80, output_height=80, start=0.0, end=1.0)
+            client = TestClient(create_app(service))
+            res = client.post("/api/video/cut", json=spec)
+            self.assertEqual(res.status_code, 200, res.text)
+            job_id = res.json()["jobs"][0]["id"]
+            for _ in range(150):
+                job = service._jobs[job_id]
+                if job["status"] != "running":
+                    break
+                time.sleep(0.05)
+            self.assertEqual(job["status"], "done", job)
+            cut_path = Path(job["outputs"][0])
+            read_back = read_media_settings(str(cut_path), "video")
+            self.assertTrue(has_wangp_settings(read_back))
+            self.assertEqual(read_back["resolution"], "80x80")
+            self.assertEqual(read_back["video_length"], 10)
+
+            # Deleting the source video falls back to the trimmed video's own WanGP settings.
+            path.unlink()
+            restored = service.image_settings(cut_path.name, str(cut_path.stat().st_mtime_ns))
+            self.assertEqual(restored["model_type"], "example")
+            self.assertEqual(restored["resolution"], "80x80")
+
+            # Cropped image without WanGP settings returns source_missing instead of 404 when source is deleted.
+            src_img = Path(folder) / "orig.png"
+            src_img.write_bytes(_png_bytes((32, 32)))
+            cropped = service.crop_image(src_img.name, str(src_img.stat().st_mtime_ns), 0, 0, 16, 16)
+            src_img.unlink()
+            crop_restore = service.image_settings(cropped["name"], cropped["revision"])
+            self.assertEqual(crop_restore["kind"], "crop_image")
+            self.assertTrue(crop_restore["source_missing"])
+
+            # Unknown model_type during _video_copy does not fail the FFmpeg export/cut.
+            self.session.get_model_def.return_value = None
+            src2 = Path(folder) / "retired.mp4"
+            subprocess.run([
+                service._ffmpeg_bin(), "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=64x64:rate=10",
+                "-t", "1", "-c:v", "libx264", str(src2),
+            ], check=True)
+            src2.with_suffix(".json").write_text(json.dumps({"type": "WanGP", "model_type": "retired_model"}), encoding="utf-8")
+            copied = service._video_copy(src2, dict(path=src2.name, revision=str(src2.stat().st_mtime_ns),
+                                                 output_width=64, output_height=64),
+                                         ["-protocol_whitelist", "file", "-i", str(src2), "-c:v", "libx264", "-an"],
+                                         0, __import__("threading").Event(), "export")
+            self.assertTrue(copied.is_file())
+
+    def test_enhance_and_generate_cleanup_temp_masks(self):
+        from io import BytesIO
+        self.session.get_model_def.return_value = {
+            "metadata": {"main_output": ["image"]}, "image_outputs": True, "inpaint_support": True,
+        }
+        with TemporaryDirectory() as directory:
+            service = StudioService(session_override=self.session, outputs_dir_override=directory)
+            guide = service.upload_attachment("base.png", _png_bytes((32, 32)))
+            mbuf = BytesIO()
+            Image.new("RGBA", (32, 32), (255, 255, 255, 128)).save(mbuf, format="PNG")
+            mask = service.upload_attachment("paint.png", mbuf.getvalue())
+
+            host = Mock()
+            host.server_config = {"enhancer_enabled": True}
+            host.get_model_def.return_value = self.session.get_model_def.return_value
+            host.get_prompt_enhancer_choices.return_value = ([("Default", "T")], "T", None)
+            host.enhance_prompt.return_value = ("Enhanced prompt", "", "")
+            self.session._state = {}
+            self.session.get_default_settings.return_value.update(
+                multi_images_gen_type=0, multi_prompts_gen_type=0,
+                image_prompt_type="", audio_prompt_type="",
+            )
+            service.plugin = host
+
+            before_uploads = sorted(p.name for p in service.uploads_dir().iterdir())
+            out = service.enhance({
+                "model_type": "example", "task_name": "Inpaint", "prompt": "cat",
+                "attachments": {"image_guide": guide["path"], "image_mask": mask["path"]},
+            })
+            self.assertEqual(out["prompt"], "Enhanced prompt")
+            self.assertEqual(sorted(p.name for p in service.uploads_dir().iterdir()), before_uploads)
+            self.assertFalse(any(service._work_dir().iterdir()))
+
+            # Failed generate() cleans up synthesized mask PNGs in .studio-work/.
+            self.session.submit_task.side_effect = RuntimeError("queue down")
+            with self.assertRaisesRegex(ValueError, "queue down"):
+                service.generate({
+                    "model_type": "example", "task_name": "Inpaint", "prompt": "cat",
+                    "attachments": {"image_guide": guide["path"], "image_mask": mask["path"]},
+                })
+            self.assertFalse(any(service._work_dir().iterdir()))
+
+            # Successful generate() cleans up synthesized mask PNGs once the watcher finishes.
+            self.session.submit_task.side_effect = None
+            out_img = Path(directory) / "done.png"
+            out_img.write_bytes(_png_bytes((32, 32)))
+            self.session.submit_task.return_value = SimpleNamespace(
+                result=lambda: SimpleNamespace(success=True, generated_files=[str(out_img)], errors=[]),
+                cancel=lambda: None,
+            )
+            res = service.generate({
+                "model_type": "example", "task_name": "Inpaint", "prompt": "cat",
+                "attachments": {"image_guide": guide["path"], "image_mask": mask["path"]},
+            })
+            jid = res["jobs"][0]["id"]
+            import time
+            for _ in range(50):
+                if service._jobs[jid]["status"] == "done":
+                    break
+                time.sleep(0.05)
+            self.assertEqual(service._jobs[jid]["status"], "done")
+            self.assertFalse(any(service._work_dir().iterdir()))
+
+    def test_inspect_video_pyav_fallback_and_uncached_render_copy(self):
+        from threading import Event
+        from plugins.studio import video as studio_video
+
+        with TemporaryDirectory() as folder:
+            service = StudioService(session_override=self.session, outputs_dir_override=folder)
+            ffmpeg = service._ffmpeg_bin()
+            clip = Path(folder) / "pyav.mp4"
+            args = ["-f", "lavfi", "-i", "color=size=96x64:rate=12", "-t", "0.5", "-c:v", "libx264"]
+            studio_video.inspect_video.cache_clear()
+            with patch("plugins.studio.video.shutil.which", return_value=None), \
+                 patch("shared.utils.video_decode.resolve_media_binary", return_value=None):
+                info = studio_video.render_copy(ffmpeg, args, clip, Event(), expected_size=(96, 64))
+                self.assertEqual(info["display_size"], [96, 64])
+                self.assertEqual(studio_video.inspect_video.cache_info().currsize, 0)
+                details = studio_video.inspect_video(clip, info["revision"], info["size"])
+                self.assertEqual(details["display_size"], [96, 64])
+
+    def test_stale_preset_flags_cleared_and_audio_driven_video_restored(self):
+        self.session.get_model_def.return_value = {
+            "metadata": {"main_output": ["video"], "media_inputs": {"image": {"start": True, "reference": True}}},
+            "image_prompt_types_allowed": "SE",
+            "image_ref_choices": {"choices": [["Ref", "I"]]},
+            "audio_prompt_type_sources": {"choices": [["Audio", "A"]]},
+        }
+        self.session.get_default_settings.return_value = {"num_inference_steps": 12}
+        self.session.get_model_settings.return_value = {
+            "content": {"image_prompt_type": "S", "video_prompt_type": "V", "audio_prompt_type": "A", "guidance_scale": 3}
+        }
+        with TemporaryDirectory() as directory:
+            service = StudioService(session_override=self.session, outputs_dir_override=directory)
+            t2v, _, _ = service._prepare_settings(self.session, {
+                "model_type": "example", "task_name": "Text to video", "preset_id": "builtin:demo", "prompt": "clouds",
+            })
+            self.assertEqual(t2v["image_prompt_type"], "")
+            self.assertEqual(t2v["video_prompt_type"], "")
+            self.assertEqual(t2v["audio_prompt_type"], "")
+
+            # Audio-driven video with optional image_start restores as Audio-driven video.
+            import wave, time
+            root = Path(directory)
+            (root / "start.png").write_bytes(_png_bytes())
+            wav_buf = io.BytesIO()
+            with wave.open(wav_buf, "wb") as w:
+                w.setnchannels(1); w.setsampwidth(2); w.setframerate(8000); w.writeframes(b"\x00\x00" * 4000)
+            (root / "voice.wav").write_bytes(wav_buf.getvalue())
+            out_vid = root / "audio_driven.mp4"
+            from shared.tinyvae.media import encode_video
+            out_vid.write_bytes(encode_video([Image.new("RGB", (64, 64), "red")] * 6, 6, lambda: False).video)
+            out_vid.with_suffix(".json").write_text(json.dumps({
+                "type": "WanGP", "model_type": "example", "image_prompt_type": "S", "audio_prompt_type": "A",
+            }), encoding="utf-8")
+            self.session.submit_task.return_value = SimpleNamespace(
+                result=lambda: SimpleNamespace(success=True, generated_files=[str(out_vid)], errors=[]),
+                cancel=lambda: None,
+            )
+            res = service.generate({
+                "model_type": "example", "task_name": "Audio-driven video",
+                "attachments": {"audio_guide": "voice.wav", "image_start": "start.png"},
+            })
+            jid = res["jobs"][0]["id"]
+            for _ in range(50):
+                if service._jobs[jid]["status"] == "done":
+                    break
+                time.sleep(0.05)
+            restored = service.image_settings(out_vid.name, str(out_vid.stat().st_mtime_ns))
+            self.assertEqual(restored["task"], "Audio-driven video")
+
+    def test_ws_binary_frames_seed_null_save_frame_and_publish_fallback(self):
+        from plugins.studio.video import publish_file
+        with TemporaryDirectory() as directory:
+            service = StudioService(session_override=self.session, outputs_dir_override=directory)
+            endpoint = next(r.endpoint for r in create_app(service).routes if r.path == "/api/events")
+
+            async def run_ws():
+                msgs = [{"type": "websocket.receive", "bytes": b"\x00\x01"}, {"type": "websocket.disconnect", "code": 1000}]
+                class BinarySocket:
+                    async def accept(self): pass
+                    async def receive(self): return msgs.pop(0)
+                    async def send_text(self, text): pass
+                    async def close(self, code=1000): pass
+                await asyncio.wait_for(endpoint(BinarySocket()), timeout=2)
+
+            asyncio.run(run_ws())
+
+            client = TestClient(create_app(service))
+            with patch("plugins.studio.service.threading.Thread"):
+                r = client.post("/api/generate", json={
+                    "model_type": "example", "seed": None, "batch_size": None,
+                })
+                self.assertEqual(r.status_code, 200, r.text)
+                self.assertEqual(r.json()["jobs"][0]["seed"], -1)
+                r2 = client.post("/api/generate", json={
+                    "model_type": "example", "seed": 2**32 - 1, "batch_size": 2,
+                })
+                self.assertEqual([j["seed"] for j in r2.json()["jobs"]], [2**32 - 1, 0])
+
+            # publish_file falls back cleanly when hardlink_to raises OSError.
+            src = Path(directory) / "src.bin"
+            dst = Path(directory) / "dst.bin"
+            src.write_bytes(b"hello")
+            with patch.object(Path, "hardlink_to", side_effect=OSError("unsupported")):
+                publish_file(src, dst)
+            self.assertEqual(dst.read_bytes(), b"hello")
+
+            # preview_prompt degrades gracefully without attachments for Layer Decomposition.
+            self.session.get_model_def.return_value = {
+                "metadata": {"main_output": ["image"]}, "image_outputs": True,
+                "specialities": ["layer decomposition"], "guide_custom_choices_image": {"choices": [["Layer", "V"]]},
+            }
+            self.assertEqual(service.preview_prompt({
+                "model_type": "example", "task_name": "Layer Decomposition", "prompt": "",
+            })["prompt"], "Decompose this image into 4 layers.")
+
+            # save_frame publishes a gallery WS event.
+            events = []
+            unsub = service.subscribe(events.append)
+            try:
+                from shared.tinyvae.media import encode_video
+                vid = Path(directory) / "clip.mp4"
+                vid.write_bytes(encode_video([Image.new("RGB", (32, 32), "red")] * 6, 6, lambda: False).video)
+                service.save_frame(vid.name, str(vid.stat().st_mtime_ns), 0.0)
+            finally:
+                unsub()
+            self.assertTrue(any(e["type"] == "gallery" for e in events))
+
+    def test_upstream_wearact_vidu_s3_and_fsrcnn_compatibility(self):
+        with TemporaryDirectory() as directory:
+            service = StudioService(session_override=self.session, outputs_dir_override=directory)
+            root = Path(directory)
+            (root / "garment.png").write_bytes(_png_bytes())
+            (root / "ref2.png").write_bytes(_png_bytes())
+            (root / "ref3.png").write_bytes(_png_bytes())
+            from shared.tinyvae.media import encode_video
+            vid = root / "clip.mp4"
+            vid.write_bytes(encode_video([Image.new("RGB", (32, 32), "red")] * 6, 6, lambda: False).video)
+
+            wearact_meta = {
+                "model_type": "wearact_demo", "name": "WearAct 480p",
+                "main_output": ["video"], "availability": {"status": "available"},
+                "media_inputs": {"video": {"control": True}, "image": {"reference": True}},
+            }
+            wearact_def = {
+                "metadata": wearact_meta, "architecture": "wearact",
+                "lock_inference_steps": True, "no_lora": True, "one_image_ref_needed": True,
+                "guide_custom_choices": {
+                    "choices": [("Virtual Try-On", "UV")], "default": "UV", "visible": False,
+                },
+                "image_ref_choices": {
+                    "choices": [("Match Garment Photo Aspect Ratio", "KI"), ("Use Selected Resolution", "I")],
+                    "default": "I",
+                },
+            }
+            vidu_meta = {
+                "model_type": "vidu_edit_demo", "name": "Vidu S3 Editing Mini",
+                "main_output": ["video"], "availability": {"status": "available"},
+                "media_inputs": {"video": {"control": True}, "image": {"reference": True}},
+            }
+            vidu_def = {
+                "metadata": vidu_meta, "architecture": "vidu_s3_editing_mini",
+                "lock_inference_steps": True, "no_lora": True,
+                "guide_custom_choices": {
+                    "choices": [("Edit the Control Video", "UV"), ("Edit the Control Video with Reference Images", "UVI")],
+                    "default": "UV",
+                },
+            }
+            self.session.list_model_metadata.return_value = [wearact_meta, vidu_meta]
+            self.session.get_model_def.side_effect = lambda mt: {"wearact_demo": wearact_def, "vidu_edit_demo": vidu_def}.get(mt)
+
+            catalog = {m["model_type"]: m for m in service.list_catalog()["models"]}
+            self.assertEqual(catalog["wearact_demo"]["video_edit_modes"], [{"label": "Virtual Try-On", "value": "UVI"}])
+            self.assertEqual(catalog["wearact_demo"]["reference_limit"], 1)
+            self.assertTrue(catalog["wearact_demo"]["capabilities"]["single_reference"])
+            self.assertTrue(catalog["wearact_demo"]["capabilities"]["ref_needed"])
+            self.assertEqual(catalog["vidu_edit_demo"]["reference_limit"], 2)
+
+            # WearAct: 1 ref submits UVI even if client sends UV; 0 refs or 2 refs fail clearly.
+            settings, _, _ = service._prepare_settings(self.session, {
+                "model_type": "wearact_demo", "task_name": "Edit a video",
+                "video_edit_mode": "UV",
+                "attachments": {"video_guide": vid.name, "image_refs": ["garment.png"]},
+            })
+            self.assertEqual(settings["video_prompt_type"], "UVI")
+            with self.assertRaisesRegex(ValueError, "requires a reference image"):
+                service._prepare_settings(self.session, {
+                    "model_type": "wearact_demo", "task_name": "Edit a video",
+                    "attachments": {"video_guide": vid.name},
+                })
+            with self.assertRaisesRegex(ValueError, "at most 1 file"):
+                service._prepare_settings(self.session, {
+                    "model_type": "wearact_demo", "task_name": "Edit a video",
+                    "attachments": {"video_guide": vid.name, "image_refs": ["garment.png", "ref2.png"]},
+                })
+
+            # Vidu S3 Edit: 0 refs -> UV (even if UVI sent); 1-2 refs -> UVI (even if UV sent); >2 fails.
+            s_no_refs, _, _ = service._prepare_settings(self.session, {
+                "model_type": "vidu_edit_demo", "task_name": "Edit a video",
+                "video_edit_mode": "UVI",
+                "attachments": {"video_guide": vid.name},
+            })
+            self.assertEqual(s_no_refs["video_prompt_type"], "UV")
+            s_with_refs, _, _ = service._prepare_settings(self.session, {
+                "model_type": "vidu_edit_demo", "task_name": "Edit a video",
+                "video_edit_mode": "UV",
+                "attachments": {"video_guide": vid.name, "image_refs": ["garment.png", "ref2.png"]},
+            })
+            self.assertEqual(s_with_refs["video_prompt_type"], "UVI")
+            with self.assertRaisesRegex(ValueError, "at most 2 files"):
+                service._prepare_settings(self.session, {
+                    "model_type": "vidu_edit_demo", "task_name": "Edit a video",
+                    "attachments": {"video_guide": vid.name, "image_refs": ["garment.png", "ref2.png", "ref3.png"]},
+                })
+
+            # FSRCNN catalog compatibility: extra 'realtime' key + float/int multiplier enum + checkpoint inventory.
+            from postprocessing import catalog as pp_catalog
+            from postprocessing import spatial_upsamplers
+            fsrcnn_proc = {
+                "id": "fsrcnn", "label": "FSRCNN", "description": "Lightweight neural upscaler.",
+                "type": pp_catalog.PROCESS_TYPE_SPATIAL_UPSAMPLING, "media": ["image", "video"],
+                "realtime": True, "status": "enabled",
+                "parameters": [{"name": "multiplier", "type": "number", "enum": [1.5, 2.0], "required": True}],
+            }
+            fake_handler = SimpleNamespace(query_checkpoint_inventory=lambda: [{
+                "name": "FSRCNN", "variant": "×2 FP16",
+                "download_defs": [{"repoId": "DeepBeepMeep/Wan2.1", "sourceFolderList": ["FSRCNN"],
+                                   "fileList": [["FSRCNN_x2_fp16.safetensors"]]}],
+            }])
+            with patch.object(pp_catalog, "query_processes", return_value=[fsrcnn_proc]), \
+                 patch.object(pp_catalog, "find_processes", return_value=[fsrcnn_proc]), \
+                 patch.object(spatial_upsamplers, "build_upsampling_value", side_effect=lambda pid, mult: f"{pid}*{mult:g}"), \
+                 patch.object(spatial_upsamplers, "upsampler_handlers", return_value=[fake_handler]):
+                listed = service.list_postprocesses()
+                self.assertIsNone(listed["error"])
+                entry = next(p for p in listed["image"] if p["id"] == "fsrcnn")
+                self.assertTrue(entry["download_needed"])
+                _, norm_half, val_half, _, _ = service._processor_settings(root / "garment.png", "image", {
+                    "process_id": "fsrcnn", "parameters": {"multiplier": "1.5"},
+                })
+                self.assertEqual(norm_half["multiplier"], 1.5)
+                self.assertEqual(val_half, "fsrcnn*1.5")
+                _, norm_two, val_two, _, _ = service._processor_settings(root / "garment.png", "image", {
+                    "process_id": "fsrcnn", "parameters": {"multiplier": "2"},
+                })
+                self.assertEqual(norm_two["multiplier"], 2.0)
+                self.assertEqual(val_two, "fsrcnn*2")
+
+    def test_3d_gallery_pairing_trash_and_view_endpoint(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            glb = root / "robot.glb"
+            glb.write_bytes(b"glTF\x02\x00\x00\x00")
+            png = root / "robot.png"
+            png.write_bytes(_png_bytes())
+            cams = root / "robot_cameras.json"
+            cams.write_text("[]", encoding="utf-8")
+            standalone = root / "solo.png"
+            standalone.write_bytes(_png_bytes())
+
+            service = StudioService(session_override=self.session, outputs_dir_override=directory)
+            fake_summary = {"kind": "mesh", "faces": 1200, "vertices": 650, "textured": True, "frame_count": 1}
+            with patch("shared.utils.mesh_outputs.asset_summary", return_value=fake_summary):
+                page = service.list_gallery_page(limit=20)
+                names = [item["name"] for item in page["items"]]
+                self.assertIn("robot.glb", names)
+                self.assertIn("solo.png", names)
+                self.assertNotIn("robot.png", names)
+                self.assertEqual(page["total"], 2)
+                robot = next(item for item in page["items"] if item["name"] == "robot.glb")
+                self.assertEqual(robot["preview_path"], "robot.png")
+                self.assertTrue(robot["has_cameras"])
+                self.assertEqual(robot["mesh_summary"], fake_summary)
+
+            # Deleting robot.glb moves .glb, .png, and _cameras.json together; restore_trash restores all three.
+            deleted = service.delete_image("robot.glb", robot["revision"])
+            self.assertFalse(glb.exists())
+            self.assertFalse(png.exists())
+            self.assertFalse(cams.exists())
+            service.restore_trash(deleted["trash_id"])
+            self.assertTrue(glb.is_file())
+            self.assertTrue(png.is_file())
+            self.assertTrue(cams.is_file())
+
+            # /api/3d/view validates inputs and returns PNG bytes via render_asset_views.
+            client = TestClient(create_app(service))
+            rev = str(glb.stat().st_mtime_ns)
+            with patch("shared.utils.mesh_outputs.render_asset_views", return_value=[Image.new("RGBA", (64, 64), (10, 20, 30, 255))]) as render_mock:
+                res = client.get("/api/3d/view", params={"path": "robot.glb", "revision": rev, "angle": "front", "resolution": 256})
+                self.assertEqual(res.status_code, 200)
+                self.assertEqual(res.headers["content-type"], "image/png")
+                self.assertTrue(res.content.startswith(b"\x89PNG"))
+                self.assertEqual(render_mock.call_count, 1)
+                # Second request hits cache.
+                res2 = client.get("/api/3d/view", params={"path": "robot.glb", "revision": rev, "angle": "front", "resolution": 256})
+                self.assertEqual(res2.status_code, 200)
+                self.assertEqual(render_mock.call_count, 1)
+
+            bad = client.get("/api/3d/view", params={"path": "robot.glb", "revision": rev, "angle": "diagonal"})
+            self.assertEqual(bad.status_code, 400)
+
+    def test_queue_persistence_cancel_all_and_temp_sweep(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            stale_verify = root / ".studio-verify-abc123"
+            stale_tile = root / ("studioTile_" + "a" * 32)
+            trash = root / ".studio-trash"
+            sources = root / ".studio-sources"
+            uploads = root / "studio_uploads"
+            for folder in (stale_verify, stale_tile, trash, sources, uploads):
+                folder.mkdir()
+
+            service = StudioService(session_override=self.session, outputs_dir_override=directory)
+            removed = service._sweep_stale_temp_dirs(max_age_s=0)
+            self.assertEqual(removed, 2)
+            self.assertFalse(stale_verify.exists())
+            self.assertFalse(stale_tile.exists())
+            self.assertTrue(trash.is_dir())
+            self.assertTrue(sources.is_dir())
+            self.assertTrue(uploads.is_dir())
+
+            # Cancel-all cancels every queued/running job via POST /api/jobs/cancel-all.
+            handles = []
+            def fake_submit(*args, **kwargs):
+                h = SimpleNamespace(result=lambda: SimpleNamespace(success=False, generated_files=[], errors=[]), cancel=Mock())
+                handles.append(h)
+                return h
+            self.session.submit_task.side_effect = fake_submit
+            client = TestClient(create_app(service))
+            with patch("plugins.studio.service.threading.Thread"):
+                res = service.generate({"model_type": "example", "batch_size": 2, "seed": 1})
+                self.assertEqual(len(res["jobs"]), 2)
+            cancelled = client.post("/api/jobs/cancel-all")
+            self.assertEqual(cancelled.status_code, 200)
+            self.assertEqual(cancelled.json()["count"], 2)
+            for h in handles:
+                h.cancel.assert_called_once()
+
+            # Restarting StudioService reloads terminal jobs and marks interrupted running jobs as error.
+            (root / ".studio-jobs.json").write_text(json.dumps([
+                {"id": "done1", "model_type": "example", "status": "done", "created_at": 10.0, "outputs": ["a.png"]},
+                {"id": "run1", "model_type": "example", "status": "running", "created_at": 20.0, "outputs": []},
+            ]), encoding="utf-8")
+            restarted = StudioService(session_override=self.session, outputs_dir_override=directory)
+            by_id = {j["id"]: j for j in restarted.list_jobs()}
+            self.assertEqual(by_id["done1"]["status"], "done")
+            self.assertEqual(by_id["run1"]["status"], "error")
+            self.assertEqual(by_id["run1"]["error"], "Interrupted by server restart.")
+
+    def test_dynamic_soundtrack_and_audio_voice_postprocessors(self):
+        import wave
+        from postprocessing import audio_processors
+        from postprocessing import catalog as pp_catalog
+        from plugins.studio.service import _soundtrack_methods, _soundtrack_models
+
+        mock_handler = SimpleNamespace(
+            enabled=lambda: True,
+            query_audio_processor_def=lambda: {
+                "name": "MockSound", "description": "Dynamic soundtrack",
+                "methods": [("MockSound", "mock_sound")],
+            },
+            query_download_defs=lambda: [],
+        )
+        with patch.object(audio_processors, "processor_handlers", return_value=[mock_handler]), \
+             patch.object(audio_processors, "handler_method_available", return_value=True), \
+             patch.object(audio_processors, "method_metadata", return_value={"types": ("soundtrack",), "needs_audio_source": False, "needs_negative_prompt": True}), \
+             patch.object(audio_processors, "find_processor", return_value=mock_handler):
+            methods = _soundtrack_methods()
+            self.assertEqual(methods["studio_mock_sound"], "mock_sound")
+            models = list(_soundtrack_models())
+            self.assertTrue(any(m["model_type"] == "studio_mock_sound" and m["availability"]["status"] == "available" for m in models))
+
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            wav = root / "voice.wav"
+            with wave.open(str(wav), "wb") as w:
+                w.setparams((1, 2, 8000, 0, "NONE", "NONE"))
+                w.writeframes(b"\x00\x00" * 4000)
+            from shared.tinyvae.media import encode_video
+            vid = root / "clip.mp4"
+            vid.write_bytes(encode_video([Image.new("RGB", (32, 32), "red")] * 6, 6, lambda: False).video)
+
+            audio_edit_proc = {
+                "id": "remove_vocals", "label": "Remove Vocals", "description": "Strip vocals",
+                "type": pp_catalog.PROCESS_TYPE_AUDIO_EDIT, "media": ["audio"], "status": "enabled", "parameters": [],
+            }
+            voice_proc = {
+                "id": "seedvc_one_speaker", "label": "Replace Voice", "description": "Swap speaker",
+                "type": pp_catalog.PROCESS_TYPE_VOICE_REPLACEMENT, "media": ["video"], "status": "enabled",
+                "parameters": [{"name": "voice_sample_media_id", "type": "string", "required": True}],
+            }
+            custom_sound_proc = {
+                "id": "custom", "label": "Custom Audio Track", "description": "Replace with audio file",
+                "type": pp_catalog.PROCESS_TYPE_SOUNDTRACK, "media": ["video"], "status": "enabled",
+                "parameters": [{"name": "audio_media_id", "type": "string", "required": True}],
+            }
+            ai_sound_proc = {
+                "id": "mmaudio", "label": "MMAudio", "description": "AI soundtrack",
+                "type": pp_catalog.PROCESS_TYPE_SOUNDTRACK, "media": ["video"], "status": "enabled",
+                "parameters": [{"name": "prompt", "type": "string", "required": False}],
+            }
+
+            def fake_query(kind, enabled_only=True):
+                return {"image": [], "video": [voice_proc, custom_sound_proc, ai_sound_proc], "audio": [audio_edit_proc]}.get(kind, [])
+
+            def fake_find(kind, pid, enabled_only=True):
+                return [p for p in fake_query(kind, enabled_only) if p["id"] == pid]
+
+            service = StudioService(session_override=self.session, outputs_dir_override=directory)
+            self.session.submit_audio_postprocessing.return_value = SimpleNamespace(
+                result=lambda: SimpleNamespace(success=True, generated_files=[str(wav)], errors=[]),
+                cancel=lambda: None,
+            )
+            self.session.submit_audio_remux.return_value = SimpleNamespace(
+                result=lambda: SimpleNamespace(success=True, generated_files=[str(vid)], errors=[]),
+                cancel=lambda: None,
+            )
+            with patch.object(pp_catalog, "query_processes", side_effect=fake_query), \
+                 patch.object(pp_catalog, "find_processes", side_effect=fake_find):
+                listed = service.list_postprocesses()
+                self.assertEqual([p["id"] for p in listed["audio"]], ["remove_vocals"])
+                self.assertEqual([p["id"] for p in listed["video"]], ["seedvc_one_speaker", "custom"])
+
+                with patch("plugins.studio.service.threading.Thread"):
+                    service.postprocess({"path": wav.name, "revision": str(wav.stat().st_mtime_ns), "process_id": "remove_vocals"})
+                    self.session.submit_audio_postprocessing.assert_called_once()
+                    self.assertEqual(self.session.submit_audio_postprocessing.call_args.kwargs["postprocess_audio"], "remove_vocals")
+
+                    service.postprocess({
+                        "path": vid.name, "revision": str(vid.stat().st_mtime_ns),
+                        "process_id": "seedvc_one_speaker",
+                        "parameters": {"voice_sample_media_id": wav.name},
+                    })
+                    self.session.submit_audio_remux.assert_called_once()
+                    remux_kw = self.session.submit_audio_remux.call_args.kwargs
+                    self.assertEqual(remux_kw["postprocess_audio"], "seedvc_one_speaker")
+                    self.assertEqual(remux_kw["replace_voice_sample"], str(wav.resolve()))

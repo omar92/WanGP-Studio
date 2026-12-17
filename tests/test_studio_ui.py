@@ -89,6 +89,25 @@ class StudioBrowserTests(TestCase):
             session.get_default_settings.side_effect = lambda key: dict(
                 audio_scale=.9 if key == "stable_demo" else .5, negative_prompt="noise",
                 num_inference_steps=8, guidance_scale=1)
+        if self._testMethodName == "test_upstream_vidu_s3_wearact_and_fsrcnn":
+            vidu_meta = dict(model_type="vidu_edit", name="Vidu S3 Edit", main_output=["video"],
+                             availability={"status": "available"},
+                             media_inputs={"video": {"control": True}, "image": {"reference": True}})
+            wearact_meta = dict(model_type="wearact_demo", name="WearAct", main_output=["video"],
+                                availability={"status": "available"},
+                                media_inputs={"video": {"control": True}, "image": {"reference": True}})
+            session.list_model_metadata.return_value.extend([vidu_meta, wearact_meta])
+            definitions["vidu_edit"] = dict(
+                metadata=vidu_meta, architecture="vidu_s3_editing_mini",
+                lock_inference_steps=True, no_lora=True,
+                guide_custom_choices={"choices": [("Edit Control", "UV"), ("Edit with Refs", "UVI")], "default": "UV"},
+            )
+            definitions["wearact_demo"] = dict(
+                metadata=wearact_meta, architecture="wearact",
+                lock_inference_steps=True, no_lora=True, one_image_ref_needed=True,
+                guide_custom_choices={"choices": [("Virtual Try-On", "UV")], "default": "UV", "visible": False},
+                image_ref_choices={"choices": [("Garment Ratio", "KI"), ("Selected", "I")], "default": "I"},
+            )
         session.get_model_def.side_effect = definitions.get
         self.service = StudioService(session_override=session, outputs_dir_override=str(root))
         self.session = session
@@ -1119,7 +1138,7 @@ class StudioBrowserTests(TestCase):
 
         # Menu parity: video Variations + Grab frame -> AI Edit + image Use as end frame.
         page.locator("#preview-more-menu .menu-trigger").click()
-        page.locator('#preview-more-menu [data-video-action="variation"]').click()
+        page.locator('#preview-variation-btn').click()
         page.wait_for_function("$('seed-input').value === '-1' && $('prompt-input').value === 'Prompt clip_a.mp4'")
 
         page.locator(".media-card", has_text="first.png").click()
@@ -1754,4 +1773,413 @@ class StudioBrowserTests(TestCase):
         self.assertEqual(p_aud["prompt"], "Speak with image 2")
         self.assertEqual(p_aud["attachments"]["image_refs"][1], "second.png")
         self.assertEqual(Path(q_aud["image_refs"][1]).name, "second.png")
+        self.assertFalse(self.errors)
+
+    def test_ui_regressions_top_layer_menus_compare_and_recovery(self):
+        import wave
+        page = self.page
+        root = Path(self.service.outputs_dir())
+
+        # 1. Toast renders in Top Layer (:popover-open) while #lightbox is open, and Escape closes menu before Lightbox.
+        page.locator(".media-card", has_text="first.png").press("Enter")
+        page.wait_for_function("$('lightbox').open")
+        page.locator("#lb-image-edit-menu .menu-trigger").click()
+        popover = page.locator("#lb-image-edit-menu .menu-popover")
+        self.assertTrue(popover.is_visible())
+        box = popover.bounding_box()
+        self.assertIsNotNone(box)
+        self.assertGreaterEqual(box["y"], 0)
+        self.assertGreaterEqual(box["x"], 0)
+        self.assertLessEqual(box["x"] + box["width"], 1600)
+        self.assertLessEqual(box["y"] + box["height"], 950)
+        page.keyboard.press("Escape")
+        self.assertTrue(page.evaluate("$('lightbox').open"))
+        self.assertTrue(popover.is_hidden())
+        page.locator(".lightbox-actions .compare-source-btn").wait_for()
+        page.evaluate("state.lightboxItem.settings = { prompt: 'Copy me' }; $('lb-copy-prompt-btn').disabled = false;")
+        page.locator("#lb-copy-prompt-btn").click()
+        page.wait_for_function("$('toast-stack').matches(':popover-open') && /Prompt copied|Clipboard unavailable/.test($('toast-stack').textContent)")
+        toast_box = page.locator("#toast-stack .toast").first.bounding_box()
+        self.assertIsNotNone(toast_box)
+        self.assertGreater(toast_box["height"], 10)
+        page.keyboard.press("Escape")
+        page.wait_for_function("!$('lightbox').open")
+
+        # 2. Background WS preview with #follow unchecked does NOT close open .action-menu popovers.
+        page.uncheck("#follow")
+        page.locator("#image-edit-menu .menu-trigger").click()
+        self.assertTrue(page.locator("#image-edit-menu .menu-popover").is_visible())
+        job = dict(id="bg1", model_type="demo", status="running", progress=25, created_at=1)
+        self.service._jobs["bg1"] = job
+        self.service.publish({"type": "job", "job": job})
+        self.service._job_callbacks("bg1", "image").on_preview(SimpleNamespace(image=self.clip.image))
+        page.wait_for_function("$('live-mini').textContent.includes('25%')")
+        self.assertTrue(page.locator("#image-edit-menu .menu-popover").is_visible())
+        page.keyboard.press("Escape")
+
+        # 3. Gallery Grid + Focus mode (via Space) keeps stage preview visible instead of hiding all children.
+        page.locator("#gallery-layout-toggle").click()
+        self.assertTrue(page.locator("#stage").evaluate("el => el.classList.contains('gallery-expanded')"))
+        page.evaluate("document.activeElement?.blur()")
+        page.keyboard.press("Space")
+        self.assertTrue(page.locator("#stage").evaluate("el => el.classList.contains('focus')"))
+        self.assertTrue(page.locator(".preview-stage").is_visible())
+        page.keyboard.press("Escape")
+        self.assertFalse(page.locator("#stage").evaluate("el => el.classList.contains('focus')"))
+        page.locator("#gallery-layout-toggle").click()
+
+        # 4. Prompt history popover stays within viewport/dock bounds and doesn't overflow right edge.
+        page.evaluate("recordPromptHistory({text:'Bounded popover prompt', task:'Text to video', refs:[]})")
+        page.locator("#prompt-history-btn").click()
+        hist_box = page.locator("#prompt-history-list").bounding_box()
+        self.assertIsNotNone(hist_box)
+        self.assertGreaterEqual(hist_box["x"], 0)
+        self.assertLessEqual(hist_box["x"] + hist_box["width"], 1600)
+        page.keyboard.press("Escape")
+
+        # 5. restoreSettings handles partial/legacy metadata without throwing.
+        page.evaluate("""async () => {
+          await restoreSettings({ model_type: 'rapid_turbo', media_type: 'image', task: 'Text to image', prompt: 'Legacy shot' }, {});
+        }""")
+        page.wait_for_function("$('prompt-input').value === 'Legacy shot' && state.activeModel === 'rapid_turbo'")
+
+        # 6. Audio items disable Compare buttons & deduplicate context menu "Compare with another".
+        with wave.open(str(root / "tone.wav"), "wb") as wav:
+            wav.setparams((1, 2, 16000, 0, "NONE", "NONE"))
+            wav.writeframes(bytes(16000))
+        page.evaluate("window.testSocket.close()")
+        page.locator(".media-card", has_text="tone.wav").wait_for()
+        page.locator(".media-card", has_text="tone.wav").click()
+        self.assertTrue(page.locator("#compare").is_disabled())
+        page.locator(".media-card", has_text="tone.wav").click(button="right")
+        self.assertEqual(page.locator("#card-context-menu button", has_text="Compare with another").count(), 1)
+        page.keyboard.press("Escape")
+
+        # 7. Missing-reference model shows quick "Remove @Image1" button in #mention-status.
+        page.locator(".mode-tab[data-mode='video']").click()
+        page.select_option("#task", label="Edit a video")
+        page.fill("#prompt-input", "Describe @Image1")
+        page.wait_for_function("!$('mention-status').classList.contains('hidden')")
+        page.locator("#mention-status button", has_text="Remove @Image1").click()
+        self.assertNotIn("@Image1", page.input_value("#prompt-input"))
+
+        # 8. Reference tray drop with insertAfter moves Card 0 after Card 1.
+        page.locator(".mode-tab[data-mode='image']").click()
+        page.select_option("#task", label="Edit with references")
+        page.evaluate("""() => {
+          addReference({path:'first.png', name:'first.png', uid:'u1'});
+          addReference({path:'second.png', name:'second.png', uid:'u2'});
+          renderAttachmentChips();
+        }""")
+        page.evaluate("""() => {
+          const cards = document.querySelectorAll('.ref-card');
+          const dt = new DataTransfer();
+          dt.setData('application/x-studio-index', '0');
+          cards[1].dataset.insertAfter = '1';
+          cards[1].dispatchEvent(new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer: dt }));
+        }""")
+        page.wait_for_function("state.attachments.image_refs[0].name === 'second.png' && state.attachments.image_refs[1].name === 'first.png'")
+        self.assertFalse(self.errors)
+
+    def test_upstream_vidu_s3_wearact_and_fsrcnn(self):
+        page = self.page
+        page.locator(".mode-tab[data-mode='video']").click()
+        page.select_option("#task", label="Edit a video")
+        page.evaluate(f"""async () => {{
+          state.attachments.video_guide = {{ path: {self.guide!r}, name: 'clip.mp4' }};
+          inputsChanged();
+          await selectModel('vidu_edit');
+        }}""")
+        page.wait_for_function("$('video-edit-mode').value === 'UV'")
+
+        # Adding 1 reference switches Vidu S3 Edit from UV -> UVI; removing switches back to UV.
+        page.evaluate("""() => {
+          addReference({ path: 'first.png', name: 'first.png' });
+          inputsChanged();
+        }""")
+        page.wait_for_function("$('video-edit-mode').value === 'UVI'")
+        page.evaluate("""() => {
+          addReference({ path: 'second.png', name: 'second.png' });
+          state.attachments.image_refs.push({ path: 'first.png', name: 'third.png' });
+          inputsChanged();
+        }""")
+        page.wait_for_function("$('attention').textContent.includes('Maximum 2 images') && $('generate-btn').disabled")
+        page.evaluate("""() => {
+          state.attachments.image_refs = [];
+          inputsChanged();
+        }""")
+        page.wait_for_function("$('video-edit-mode').value === 'UV'")
+
+        # WearAct requires 1 reference image and exposes UVI.
+        page.evaluate("selectModel('wearact_demo')")
+        page.wait_for_function("$('video-edit-mode').value === 'UVI' && $('attention').textContent.includes('Add a reference image') && $('generate-btn').disabled")
+        page.evaluate("""() => {
+          addReference({ path: 'first.png', name: 'garment.png' });
+          inputsChanged();
+        }""")
+        page.wait_for_function("!$('generate-btn').disabled")
+
+        # FSRCNN catalog payload with extra 'realtime' key renders cleanly in Upscale dialog.
+        page.route("**/api/postprocess/catalog*", lambda route: route.fulfill(
+            status=200,
+            content_type="application/json",
+            body='{"image":[{"id":"fsrcnn","label":"FSRCNN","description":"Lightweight neural upscaler.","type":"spatial_upsampling","media":["image","video"],"realtime":true,"download_needed":true,"parameters":[{"name":"multiplier","type":"number","enum":[1.5,2],"required":true}]}],"video":[],"error":null}',
+        ))
+        page.locator(".mode-tab[data-mode='image']").click()
+        page.locator(".media-card", has_text="first.png").click()
+        page.locator("#image-enhance-menu .menu-trigger").click()
+        page.locator("#image-enhance-menu [data-image-action='upscale']").click()
+        page.wait_for_function("$('upscale-dialog').open && $('upscale-process').value === 'fsrcnn'")
+        self.assertEqual(page.locator("#upscale-run-btn").text_content(), "Download & run")
+        self.assertEqual(page.locator("[data-param-name='multiplier']").input_value(), "2")
+        page.select_option("[data-param-name='multiplier']", "1.5")
+        self.assertEqual(page.locator("[data-param-name='multiplier']").input_value(), "1.5")
+        self.assertFalse(self.errors)
+
+    def test_3d_preview_and_sidecar_pairing(self):
+        page = self.page
+        out_dir = self.service.outputs_dir()
+        (out_dir / "model.glb").write_bytes(b"glTF\x02\x00\x00\x00")
+        Image.new("RGB", (64, 64), "navy").save(out_dir / "model.png")
+        (out_dir / "model_cameras.json").write_text("[]", encoding="utf-8")
+        with patch("shared.utils.mesh_outputs.asset_summary", return_value={"kind": "mesh", "faces": 400, "vertices": 220, "textured": True, "frame_count": 1}), \
+             patch("shared.utils.mesh_outputs.render_asset_views", return_value=[Image.new("RGBA", (64, 64), (40, 120, 200, 255))]):
+            self.service.publish({"type": "gallery", "image": "model.glb"})
+            page.locator(".media-card", has_text="model.glb").wait_for()
+            # Paired model.png is hidden from gallery cards and rendered as model.glb thumbnail.
+            self.assertEqual(page.locator(".media-card", has_text="model.png").count(), 0)
+            self.assertEqual(page.locator(".media-card[data-id='model.glb'] img").count(), 1)
+
+            page.wait_for_function("document.querySelector('#preview .mesh-preview') !== null")
+            self.assertIn("400 faces", page.locator("#preview-video-info").text_content())
+
+            # Clicking Front fetches /api/3d/view cleanly.
+            with page.expect_response("**/api/3d/view*") as view_res:
+                page.locator("#preview .mesh-angle-btn", has_text="Front").click()
+            self.assertEqual(view_res.value.status, 200)
+
+            # Lightbox also renders .mesh-preview and 3D Geometry details.
+            page.locator("#inspect").click()
+            page.wait_for_function("$('lightbox').open && document.querySelector('#lightbox-media .mesh-preview') !== null")
+            self.assertIn("400 faces", page.locator("#lightbox-details").text_content())
+            page.keyboard.press("Escape")
+        self.assertFalse(self.errors)
+
+    def test_persistent_queue_recovery_and_cancel_all(self):
+        page = self.page
+        page.locator("#queue-pill").click()
+        page.wait_for_function("document.querySelector('#queue-section') && !$('queue-section').closest('.inspector')?.classList.contains('hidden')")
+
+        # Cancel all stops active jobs cleanly.
+        handles = []
+        done_event = threading.Event()
+        self.addCleanup(done_event.set)
+        def fake_submit(*args, **kwargs):
+            def wait_res():
+                done_event.wait(5)
+                return SimpleNamespace(success=False, generated_files=[], errors=["Cancelled"])
+            h = SimpleNamespace(result=wait_res, cancel=done_event.set)
+            handles.append(h)
+            return h
+        self.session.submit_task.side_effect = fake_submit
+        page.select_option("#batch-select", "2")
+        page.fill("#prompt-input", "Cancel batch test")
+        page.locator("#generate-btn").click()
+        page.wait_for_function("!$('cancel-all-jobs').classList.contains('hidden') && !$('cancel-all-jobs').disabled")
+        with page.expect_response("**/api/jobs/cancel-all") as cancel_res:
+            page.locator("#cancel-all-jobs").click()
+        self.assertEqual(cancel_res.value.status, 200)
+        self.assertEqual(cancel_res.value.json()["count"], 2)
+
+        # Failed postprocess job persists recovery snapshot across page.reload().
+        from postprocessing import catalog
+        img_procs = [{"id": "lanczos", "label": "Lanczos", "description": "Fast resize",
+                      "type": catalog.PROCESS_TYPE_SPATIAL_UPSAMPLING, "media": ["image"], "download_needed": False,
+                      "parameters": [{"name": "multiplier", "type": "number", "enum": [2], "required": True}]}]
+        self.service.list_postprocesses = lambda: {"image": img_procs, "video": [], "error": None}
+        self.enterContext(patch.object(catalog, "find_processes", return_value=img_procs))
+        self.enterContext(patch.object(catalog, "build_process_value", return_value="lanczos2"))
+        self.session.submit_media_postprocessing.return_value = SimpleNamespace(
+            result=lambda: SimpleNamespace(success=False, generated_files=[], errors=["Simulated upscale error"]),
+            cancel=lambda: None,
+        )
+        page.locator(".mode-tab[data-mode='image']").click()
+        page.locator("#image-enhance-menu .menu-trigger").click()
+        page.locator("#image-enhance-menu [data-image-action='upscale']").click()
+        page.wait_for_function("$('upscale-dialog').open")
+        with page.expect_response("**/api/postprocess") as pp_res:
+            page.locator("#upscale-run-btn").click()
+        self.assertEqual(pp_res.value.status, 200)
+        pp_id = pp_res.value.json()["jobs"][0]["id"]
+        page.wait_for_function(f"state.jobs.find(j => j.id === {pp_id!r})?.status === 'error'")
+
+        page.reload()
+        page.wait_for_function("window.state?.schemas.size > 0")
+        page.locator("#queue-pill").click()
+        page.wait_for_function("document.querySelectorAll('#job-list .job-actions button').length >= 2")
+        page.locator("#job-list .job-actions button", has_text="Edit settings").first.click()
+        page.wait_for_function("$('upscale-dialog').open && $('upscale-process').value === 'lanczos'")
+        self.assertFalse(self.errors)
+
+    def test_audio_and_voice_postprocess_tools(self):
+        import wave
+        from postprocessing import catalog
+        page = self.page
+        root = self.service.outputs_dir()
+        with wave.open(str(root / "tone.wav"), "wb") as wav:
+            wav.setparams((1, 2, 16000, 0, "NONE", "NONE"))
+            wav.writeframes(bytes(16000))
+        (root / "clip_pp.mp4").write_bytes(self.clip.video)
+
+        audio_procs = [{"id": "remove_vocals", "label": "Remove Vocals", "description": "Strip vocals",
+                        "type": catalog.PROCESS_TYPE_AUDIO_EDIT, "media": ["audio"], "download_needed": False, "parameters": []}]
+        voice_procs = [{"id": "seedvc_one_speaker", "label": "Replace Voice", "description": "Swap speaker",
+                        "type": catalog.PROCESS_TYPE_VOICE_REPLACEMENT, "media": ["video"], "download_needed": False,
+                        "parameters": [{"name": "voice_sample_media_id", "type": "string", "required": True}]}]
+        self.service.list_postprocesses = lambda: {"image": [], "video": voice_procs, "audio": audio_procs, "error": None}
+        self.enterContext(patch.object(catalog, "find_processes",
+                                       side_effect=lambda kind, pid, **kw: [p for p in (audio_procs if kind == "audio" else voice_procs) if p["id"] == pid]))
+        self.session.submit_audio_postprocessing.return_value = SimpleNamespace(
+            result=lambda: SimpleNamespace(success=True, generated_files=[str(root / "tone.wav")], errors=[]),
+            cancel=lambda: None,
+        )
+
+        self.service.publish({"type": "gallery", "image": "tone.wav"})
+        page.locator(".media-card", has_text="tone.wav").wait_for()
+        page.wait_for_function("!$('audio-enhance-btn').classList.contains('hidden')")
+        page.locator("#audio-enhance-btn").click()
+        page.wait_for_function("$('upscale-dialog').open && $('upscale-title').textContent === 'Audio tools'")
+        with page.expect_response("**/api/postprocess") as audio_res:
+            page.locator("#upscale-run-btn").click()
+        self.assertEqual(audio_res.value.status, 200)
+        self.session.submit_audio_postprocessing.assert_called_once()
+        pp_id = audio_res.value.json()["jobs"][0]["id"]
+        page.wait_for_function(f"state.jobs.find(j => j.id === {pp_id!r})?.status === 'done'")
+        page.locator("#upscale-dialog").wait_for(state="hidden")
+
+        self.service.publish({"type": "gallery", "image": "clip_pp.mp4"})
+        page.locator(".media-card", has_text="clip_pp.mp4").wait_for()
+        page.wait_for_function("!$('video-enhance-menu').classList.contains('hidden')")
+        page.locator("#video-enhance-menu .menu-trigger").click()
+        page.locator("#video-enhance-menu [data-video-action='voice-tools']").click()
+        page.wait_for_function("$('upscale-dialog').open && $('upscale-title').textContent === 'Voice & Audio tools'")
+        self.assertTrue(page.locator("#pair-row").evaluate("el => el.classList.contains('hidden')"))
+        self.assertEqual(page.locator("[data-param-name='voice_sample_media_id'][data-media-kind='audio']").count(), 1)
+        page.keyboard.press("Escape")
+        self.assertFalse(self.errors)
+
+    def test_action_parity_mask_painter_zoom_and_keyboard_a11y(self):
+        import wave
+        from postprocessing import catalog
+        page = self.page
+        root = self.service.outputs_dir()
+        with wave.open(str(root / "ref_tone.wav"), "wb") as wav:
+            wav.setparams((1, 2, 16000, 0, "NONE", "NONE"))
+            wav.writeframes(bytes(8000))
+
+        img_inpaint_meta = dict(model_type="regular", main_output=["image"], availability={"status": "available"},
+                                media_inputs={"image": {"reference": True, "control": True, "mask": True}})
+        orig_get_def = self.session.get_model_def.side_effect
+        regular_def = dict(orig_get_def("regular"), inpaint_support=True, metadata=img_inpaint_meta)
+        self.session.get_model_def.side_effect = lambda k: regular_def if k == "regular" else orig_get_def(k)
+        page.reload()
+        page.wait_for_function("window.state?.models?.some(m => m.model_type === 'regular' && m.capabilities?.inpaint)")
+
+        # 1. Verify preview / lightbox / history context-menu parity & capability guards.
+        page.locator("#preview-more-menu .menu-trigger").click()
+        page.wait_for_function("!$('preview-more-menu').querySelector('.menu-popover').classList.contains('hidden')")
+        self.assertTrue(page.locator("#preview-variation-btn").is_visible())
+        page.keyboard.press("Escape")
+
+        self.assertEqual(page.locator("#lb-image-edit-menu [data-image-action='add-ref']").count(), 1)
+        for act in ("continue-current", "save-frame", "last-frame-edit"):
+            self.assertEqual(page.locator(f"#lb-video-edit-menu [data-video-action='{act}']").count(), 1)
+
+        card = page.locator(".media-card", has_text="first.png")
+        card.click(button="right")
+        page.wait_for_function("!$('card-context-menu').classList.contains('hidden')")
+        ctx_text = page.locator("#card-context-menu").inner_text()
+        self.assertIn("Edit", ctx_text)
+        page.keyboard.press("Escape")
+        page.wait_for_function("$('card-context-menu').classList.contains('hidden')")
+
+        # Audio preview + lightbox "Use as audio ref" and non-AV variation button.
+        self.service.publish({"type": "gallery", "image": "ref_tone.wav"})
+        page.locator(".media-card", has_text="ref_tone.wav").wait_for()
+        page.wait_for_function("!$('audio-use-ref-btn').classList.contains('hidden')")
+        page.locator("#inspect").click()
+        page.wait_for_function("$('lightbox').open")
+        self.assertTrue(page.locator("#lb-audio-use-ref-btn").is_visible())
+        self.assertTrue(page.locator("#lb-variation-btn").is_visible())
+        page.locator("#lb-audio-use-ref-btn").click()
+        page.wait_for_function("state.attachments.audio_guide?.name === 'ref_tone.wav' && !$('lightbox').open")
+
+        # 2. Mask Painter zoom/fit & live brush cursor via real UI Inpaint action.
+        page.locator(".media-card", has_text="first.png").click()
+        page.wait_for_function("document.querySelector('.media-card.selected')?.textContent.includes('first.png')")
+        page.locator("#image-edit-menu .menu-trigger").click()
+        page.wait_for_function("!$('image-edit-menu').querySelector('.menu-popover').classList.contains('hidden')")
+        page.locator("#image-edit-menu [data-image-action='inpaint']").click()
+        page.wait_for_function("$('mask-painter').open")
+        self.assertEqual(page.locator("#mask-zoom-label").inner_text(), "100%")
+        page.locator("#mask-zoom-in").click()
+        self.assertEqual(page.locator("#mask-zoom-label").inner_text(), "125%")
+        self.assertIn("scale(1.25)", page.locator("#mask-canvas-wrap").evaluate("el => el.style.transform"))
+        page.locator("#mask-zoom-fit").click()
+        self.assertEqual(page.locator("#mask-zoom-label").inner_text(), "100%")
+        box = page.locator("#mask-draw-canvas").bounding_box()
+        page.mouse.move(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
+        page.wait_for_function("!$('mask-cursor').classList.contains('hidden')")
+        self.assertEqual(page.locator("#mask-cursor").evaluate("el => el.style.width"), "44px")
+        page.keyboard.press("Escape")
+        page.wait_for_function("!$('mask-painter').open")
+
+        # 3. Keyboard navigation & ARIA polish: action menu, ArrowRight guard, mention picker, upscale listbox.
+        page.wait_for_function("document.querySelector('.media-card.selected')?.textContent.includes('first.png')")
+        trigger = page.locator("#image-edit-menu .menu-trigger")
+        trigger.focus()
+        page.keyboard.press("ArrowRight")
+        self.assertTrue(page.evaluate("document.querySelector('.media-card.selected')?.textContent.includes('first.png')"))
+
+        trigger.click()
+        page.wait_for_function("!$('image-edit-menu').querySelector('.menu-popover').classList.contains('hidden')")
+        page.keyboard.press("ArrowDown")
+        self.assertEqual(page.evaluate("document.activeElement?.getAttribute('role')"), "menuitem")
+        page.keyboard.press("Escape")
+        page.wait_for_function("$('image-edit-menu').querySelector('.menu-popover').classList.contains('hidden')")
+        self.assertTrue(page.evaluate("document.activeElement === $('image-edit-menu').querySelector('.menu-trigger')"))
+
+        page.select_option("#task", label="Edit with references")
+        page.evaluate("""() => {
+          state.attachments.image_refs = [
+            { name: 'first.png', path: 'first.png', uid: 'm1' },
+            { name: 'second.png', path: 'second.png', uid: 'm2' },
+          ];
+          renderAttachmentChips();
+        }""")
+        prompt = page.locator("#prompt-input")
+        prompt.fill("")
+        prompt.type("Mix @")
+        page.wait_for_function("!$('mention-picker').classList.contains('hidden')")
+        self.assertEqual(prompt.get_attribute("aria-activedescendant"), "mention-opt-0")
+        page.keyboard.press("ArrowDown")
+        self.assertEqual(prompt.get_attribute("aria-activedescendant"), "mention-opt-1")
+        page.keyboard.press("Escape")
+        self.assertIsNone(prompt.get_attribute("aria-activedescendant"))
+
+        img_procs = [
+            {"id": "lanczos", "label": "Lanczos", "description": "Fast resize",
+             "type": catalog.PROCESS_TYPE_SPATIAL_UPSAMPLING, "media": ["image"], "download_needed": False, "parameters": []},
+            {"id": "realesrgan_x2", "label": "Real-ESRGAN", "description": "Photo upscale",
+             "type": catalog.PROCESS_TYPE_SPATIAL_UPSAMPLING, "media": ["image"], "download_needed": False, "parameters": []},
+        ]
+        self.service.list_postprocesses = lambda: {"image": img_procs, "video": [], "error": None}
+        page.locator("#image-enhance-menu .menu-trigger").click()
+        page.locator("#image-enhance-menu [data-image-action='upscale']").click()
+        page.wait_for_function("$('upscale-dialog').open && document.querySelectorAll('#upscale-cards .upscale-card').length === 2")
+        self.assertEqual(page.locator("#upscale-cards .upscale-group-head").first.get_attribute("role"), "presentation")
+        page.locator("#upscale-cards .upscale-card").first.focus()
+        page.keyboard.press("ArrowDown")
+        self.assertEqual(page.locator("#upscale-cards .upscale-card").nth(1).get_attribute("aria-selected"), "true")
+        page.keyboard.press("Escape")
         self.assertFalse(self.errors)

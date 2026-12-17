@@ -3,6 +3,7 @@ const STORAGE_MODELS = 'studio.lastModelByMode.v1';
 const STORAGE_THEME = 'studio.theme.v1';
 const STORAGE_PROMPT_HISTORY = 'studio.promptHistory.v1';
 const STORAGE_POSTPROCESS_LAST = 'studio.postprocess.last.v1';
+const STORAGE_JOB_RECOVERY = 'studio.jobRecovery.v1';
 
 const STANDARD_RES = {
   '16:9': { '480p': '832x480', '720p': '1280x720', '1080p': '1920x1088' },
@@ -114,8 +115,19 @@ async function api(path, opts = {}) {
 }
 
 function toast(message, kind = 'info', actions = []) {
+  const stack = $('toast-stack');
   const el = document.createElement('div');
   el.className = `toast ${kind === 'error' ? 'error' : ''}`;
+  const removeToast = () => {
+    el.remove();
+    if (!stack.childElementCount && typeof stack.hidePopover === 'function') {
+      try {
+        if (stack.matches(':popover-open')) stack.hidePopover();
+      } catch {
+        // ignore if popover is not open
+      }
+    }
+  };
   const text = document.createElement('span');
   text.textContent = message;
   el.appendChild(text);
@@ -128,20 +140,28 @@ function toast(message, kind = 'info', actions = []) {
       btn.className = 'small-btn toast-btn';
       btn.textContent = action.label;
       btn.addEventListener('click', () => {
-        el.remove();
+        removeToast();
         action.onClick?.();
       });
       row.appendChild(btn);
     }
     el.appendChild(row);
   }
-  $('toast-stack').appendChild(el);
+  stack.appendChild(el);
+  if (typeof stack.showPopover === 'function') {
+    try {
+      if (stack.matches(':popover-open')) stack.hidePopover();
+      stack.showPopover();
+    } catch {
+      // ignore if popover API is unsupported
+    }
+  }
   const ttl = actions.length ? 6800 : 4200;
-  let timer = setTimeout(() => el.remove(), ttl);
+  let timer = setTimeout(removeToast, ttl);
   el.addEventListener('mouseenter', () => clearTimeout(timer));
   el.addEventListener('mouseleave', () => {
     clearTimeout(timer);
-    timer = setTimeout(() => el.remove(), 2400);
+    timer = setTimeout(removeToast, 2400);
   });
   return el;
 }
@@ -473,7 +493,10 @@ function closeMentionPicker() {
     picker.classList.add('hidden');
     picker.replaceChildren();
   }
-  if (input) input.setAttribute('aria-expanded', 'false');
+  if (input) {
+    input.setAttribute('aria-expanded', 'false');
+    input.removeAttribute('aria-activedescendant');
+  }
 }
 
 function insertAtCaret(pos) {
@@ -553,6 +576,7 @@ function updateMentionPicker() {
   candidates.forEach((item, i) => {
     const btn = document.createElement('button');
     btn.type = 'button';
+    btn.id = 'mention-opt-' + i;
     btn.className = 'mention-option' + (i === mentionPickerState.index ? ' active' : '');
     btn.setAttribute('role', 'option');
     btn.setAttribute('aria-selected', String(i === mentionPickerState.index));
@@ -576,6 +600,7 @@ function updateMentionPicker() {
   picker.append(footer);
   picker.classList.remove('hidden');
   input.setAttribute('aria-expanded', 'true');
+  input.setAttribute('aria-activedescendant', 'mention-opt-' + mentionPickerState.index);
 }
 
 function updateMentionBadgesAndHighlight() {
@@ -647,12 +672,25 @@ function updateMentionBadgesAndHighlight() {
   }
   if (!statusEl) return;
   if (enabled && mentions.length && !modelSupportsRefs) {
-    statusEl.replaceChildren();
-    const tokens = [...new Set(mentions.map(m => `@Image${m.index}`))].join(', ');
+    const tokens = [...new Set(mentions.map(m => `@Image${m.index}`))];
     const modelLabel = getActiveModelRecord()?.name || 'Selected model';
-    const msg = document.createElement('span');
-    msg.textContent = `Broken mention${mentions.length > 1 ? 's' : ''}: ${modelLabel} does not accept reference images (${tokens} will not be resolved)`;
-    statusEl.append(msg);
+    const text = `Broken mention${mentions.length > 1 ? 's' : ''}: ${modelLabel} does not accept reference images (${tokens.join(', ')} will not be resolved)`;
+    const sig = `nomodel|${text}|${tokens.join(',')}`;
+    if (statusEl.dataset.sig !== sig) {
+      statusEl.dataset.sig = sig;
+      statusEl.replaceChildren();
+      const msg = document.createElement('span');
+      msg.textContent = text;
+      statusEl.append(msg);
+      for (const token of tokens) {
+        const remove = document.createElement('button');
+        remove.type = 'button';
+        remove.className = 'small-btn';
+        remove.textContent = 'Remove ' + token;
+        remove.onclick = () => removeToken(token);
+        statusEl.append(remove);
+      }
+    }
     statusEl.classList.remove('hidden');
     return;
   }
@@ -660,20 +698,30 @@ function updateMentionBadgesAndHighlight() {
   const unmentioned = (enabled && mentions.length && !dismissedUnmentioned)
     ? refs.map((r, i) => ({ r, pos: i + 1 })).filter(({ r, pos }) => !isRefPinned(pos - 1) && r.path && !counts.has(pos)).map(({ pos }) => `@Image${pos}`)
     : [];
-  statusEl.replaceChildren();
   if (!broken.length && !unmentioned.length && !counts.size) {
+    delete statusEl.dataset.sig;
+    statusEl.replaceChildren();
     statusEl.classList.add('hidden');
     return;
   }
-  const msg = document.createElement('span');
   const parts = [];
   if (!broken.length && counts.size) parts.push(counts.size + (counts.size === 1 ? ' reference used' : ' references used') + ' · All mentions linked');
   if (broken.length) parts.push(`Broken mention${broken.length > 1 ? 's' : ''}: ${broken.join(', ')} not attached`);
   if (unmentioned.length) parts.push(`Unmentioned reference${unmentioned.length > 1 ? 's' : ''}: ${unmentioned.join(', ')}`);
-  msg.textContent = parts.join(' · ');
+  const text = parts.join(' · ');
+  const sig = `status|${text}|${broken.join(',')}|${unmentioned.length}`;
+  if (statusEl.dataset.sig === sig) {
+    statusEl.classList.remove('hidden');
+    return;
+  }
+  statusEl.dataset.sig = sig;
+  statusEl.replaceChildren();
+  const msg = document.createElement('span');
+  msg.textContent = text;
   statusEl.append(msg);
   for (const token of broken) {
     const remove = document.createElement('button');
+    remove.type = 'button';
     remove.className = 'small-btn';
     remove.textContent = 'Remove ' + token;
     remove.onclick = () => removeToken(token);
@@ -902,6 +950,8 @@ function inputsChanged() {
     }
   }
   renderAttachmentChips();
+  syncVideoEditMode();
+  saveDraft();
   renderActiveModelBar();
   renderReadout();
 }
@@ -1067,6 +1117,9 @@ function renderActiveModelBar() {
   $('neg-prompt-input').disabled = !negative;
   const missing = CAP_REQUIREMENTS.filter(([slot]) => task[1].includes(slot) && !hasInput(slot))
     .map(row => audioSource?.slots[row[0]] ? [row[0],row[1],audioSource.slots[row[0]]] : row);
+  if (m && m.capabilities?.ref_needed && task?.[2]?.includes('image_refs') && !hasInput('image_refs')) {
+    missing.push(['image_refs', '', 'a reference image']);
+  }
   if (m?.audio_controls?.required && !$('music-style').value.trim()) missing.push(['','','voice description']);
   const conflict = m && modelCompatibility(m).missing.join(' · ');
   const missingMask = state.attachments.video_mask?.missing;
@@ -1677,7 +1730,10 @@ function renderAttachmentChips() {
         if (isReorder) {
           const from = Number(dt.getData('application/x-studio-index'));
           const to = state.attachments.image_refs.indexOf(card.attachment);
-          moveReferenceCard(from, to);
+          const after = card.dataset.insertAfter === '1';
+          const dest = after ? to + 1 : to;
+          const finalTo = from < dest ? dest - 1 : dest;
+          moveReferenceCard(from, finalTo);
         } else if (isGallery) {
           const gPath = dt.getData('application/x-studio-gallery');
           const item = state.gallery.find(media => media.path === gPath);
@@ -2033,7 +2089,7 @@ function renderInspectorModel(schema) {
       const curMap = { ...(state.overridesByModel[tuningKey()] || {}) };
       if (nextVal === base || (Number.isNaN(nextVal) && field.type !== 'string')) {
         delete curMap[field.key];
-        if (Number.isNaN(nextVal)) input.value = base;
+        if (Number.isNaN(nextVal)) input.value = base == null ? '' : String(base);
         wrap.classList.remove('modified');
       } else {
         curMap[field.key] = nextVal;
@@ -2254,8 +2310,8 @@ function renderModelPickerList() {
       if (editKind()) {
         card.disabled = !compatible;
         if (compatible) {
-          badges.push('<span class="badge">' + model.editor.limit + ' images max</span>');
-          badges.push('<span class="badge">' + (model.upscale_limits.pixels / 1e6).toFixed(2) + ' MP</span>');
+          if (model.editor?.limit) badges.push('<span class="badge">' + model.editor.limit + ' images max</span>');
+          if (model.upscale_limits?.pixels) badges.push('<span class="badge">' + (model.upscale_limits.pixels / 1e6).toFixed(2) + ' MP</span>');
         }
       }
       if (isUpscale()) {
@@ -2268,7 +2324,7 @@ function renderModelPickerList() {
             limits.height && 'H ≤ ' + limits.height,
           ].filter(Boolean).join(' · ');
           if (budget) badges.push('<span class="badge">' + escapeHtml(budget) + '</span>');
-          badges.push('<span class="badge">' + (model.upscale_route.includes('G') ? 'Denoising' : 'Prompt guidance') + '</span>');
+          badges.push('<span class="badge">' + ((model.upscale_route || '').includes('G') ? 'Denoising' : 'Prompt guidance') + '</span>');
           const dims = upscaleDimensions.get(state.attachments.image_guide?.path);
           if (dims) {
             const block = model.vae_block_size;
@@ -2357,6 +2413,18 @@ function renderModelPickerList() {
 // Gallery & Lightbox
 let previewItem;
 let compareItem;
+function canCompareItem(item) {
+  return Boolean(item && ['image', 'video'].includes(item.kind));
+}
+function releaseMediaElements(container) {
+  if (!container) return;
+  for (const el of container.querySelectorAll('video, audio')) {
+    el.pause();
+    el.removeAttribute('src');
+    el.removeAttribute('poster');
+    el.load();
+  }
+}
 function isLivePreviewVisible() {
   return !$('live-preview').classList.contains('hidden') || !$('live-preview-video').classList.contains('hidden');
 }
@@ -2385,7 +2453,10 @@ function renderLivePreview() {
   document.querySelectorAll('.image-actions .video-only').forEach(button => {
     button.classList.toggle('hidden', kind !== 'video');
   });
-  if (kind !== 'video') closeActionMenus();
+  document.querySelectorAll('.image-actions .audio-only').forEach(button => {
+    button.classList.toggle('hidden', kind !== 'audio');
+  });
+  if (job) closeActionMenus();
   document.querySelectorAll('.image-actions .restore-image, .image-actions .delete-image').forEach(button => {
     button.classList.toggle('hidden', !!job || !previewItem);
   });
@@ -2397,7 +2468,8 @@ function renderLivePreview() {
   }
   $('preview-video-info').textContent = job ? '' : videoSummary(previewItem);
   $('preview-title').textContent = job ? `${job.phase === 'tiles' ? job.status_text : 'Generating'} · ${job.progress}%` : 'Preview';
-  $('inspect').disabled = $('compare').disabled = !!job || !previewItem;
+  $('inspect').disabled = !!job || !previewItem;
+  $('compare').disabled = !!job || (!compareItem && !canCompareItem(previewItem));
   updateView();
   if (!showVideo && liveVideo.hasAttribute('src')) {
     liveVideo.pause();
@@ -2419,7 +2491,9 @@ function renderLivePreview() {
 }
 
 function preview(item) {
+  const changedItem = previewItem?.path !== item?.path;
   previewItem = item;
+  if (changedItem) closeActionMenus();
   if (videoCompareController) {
     videoCompareController.destroy();
     videoCompareController = null;
@@ -2427,11 +2501,12 @@ function preview(item) {
   const panel = $('preview');
   resetComparison();
   $('divider').value = '50';
+  releaseMediaElements(panel);
   panel.replaceChildren();
   panel.classList.remove('wiping');
   fitView();
   renderLivePreview();
-  $('compare').disabled = isLivePreviewVisible() || (!compareItem && !item);
+  $('compare').disabled = isLivePreviewVisible() || (!compareItem && !canCompareItem(item));
   $('compare').textContent = compareItem ? 'Exit comparison' : 'Compare with another…';
   if (!item) {
     panel.textContent = state.gallery.length ? 'No matching media' : 'Your preview will appear here';
@@ -2441,13 +2516,17 @@ function preview(item) {
   const sources = [...new Set([compareItem, item])].filter(Boolean);
   const videoPair = sources.length === 2 && sources.every(s => s.kind === 'video');
   for (const source of sources) {
+    if (source.kind === '3d' && sources.length === 1) {
+      renderMeshPreview(source, panel);
+      continue;
+    }
     const url = 'api/file?path=' + encodeURIComponent(source.path);
     const kind = { image: 'img', audio: 'audio', video: 'video' }[source.kind];
     const element = document.createElement(kind || 'a');
     if (kind) {
       element.src = url;
-      element.controls = true;
-      element.alt = source.name;
+      if (kind === 'audio' || kind === 'video') element.controls = true;
+      if (kind === 'img') element.alt = source.name;
     } else {
       element.href = url + '&download=1';
       element.textContent = source.name;
@@ -2629,11 +2708,30 @@ function toggleCardSelection(item, { range = false } = {}) {
   renderGallery();
 }
 
+function menuFocusableItems(container) {
+  return [...container.querySelectorAll('button[role="menuitem"]')].filter(
+    b => !b.disabled && !b.classList.contains('hidden') && !b.closest('.hidden')
+  );
+}
+
+function moveMenuFocus(container, delta, edge = null) {
+  const items = menuFocusableItems(container);
+  if (!items.length) return false;
+  if (edge === 'start') { items[0].focus(); return true; }
+  if (edge === 'end') { items.at(-1).focus(); return true; }
+  const idx = items.indexOf(document.activeElement);
+  const next = idx < 0 ? (delta > 0 ? 0 : items.length - 1) : (idx + delta + items.length) % items.length;
+  items[next].focus();
+  return true;
+}
+
 function closeCardContextMenu() {
   const menu = $('card-context-menu');
-  if (!menu) return;
+  if (!menu) return false;
+  const wasOpen = !menu.classList.contains('hidden');
   menu.classList.add('hidden');
   menu.replaceChildren();
+  return wasOpen;
 }
 
 function openCardContextMenu(item, x, y) {
@@ -2652,11 +2750,6 @@ function openCardContextMenu(item, x, y) {
       if (previewItem?.path === item.path) $('star-result').textContent = starred.has(item.path) ? '★' : '☆';
       renderGallery();
     }},
-    { label: compareItem?.path === item.path ? 'Exit comparison' : 'Compare with another\u2026', fn: () => {
-      if (compareItem?.path === item.path) { compareItem = null; preview(previewItem || item); }
-      else if (!previewItem || previewItem.path === item.path) { compareItem = item; preview(item); }
-      else { compareItem = item; preview(previewItem); }
-    }},
     { label: 'Copy prompt', disabled: !item.settings?.prompt, fn: () => {
       navigator.clipboard.writeText(item.settings.prompt).then(() => toast('Prompt copied.'));
     }},
@@ -2665,6 +2758,16 @@ function openCardContextMenu(item, x, y) {
     const canAiEdit = modelsForMode('image').some(m => m.capabilities.ai_edit);
     const canAnimate = modelsForMode('video').some(m => m.capabilities.start_frame);
     const canRefs = modelsForMode('image').some(m => m.capabilities.ref_images);
+    const canSwap = modelsForMode('image').some(m => m.capabilities.character_swap);
+    const canViggle = Boolean(viggleBase());
+    const canStyle = modelsForMode('image').some(m => m.capabilities.style_transfer);
+    const canImg2Img = modelsForMode('image').some(m => m.capabilities.image_edit);
+    const canLayers = modelsForMode('image').some(m => m.capabilities.layers);
+    const canMatting = modelsForMode('image').some(m => m.capabilities.matting);
+    const canAiUpscale = modelsForMode('image').some(m => m.capabilities.ai_upscale);
+    const canEndFrame = modelsForMode('video').some(m => m.capabilities.end_frame);
+    const canRefVideo = modelsForMode('video').some(m => m.capabilities.ref_images);
+    const canTo3d = modelsForMode('3d').some(m => m.capabilities.ref_images);
     const canAppendRef = Boolean(task && [...task[1], ...task[2]].includes('image_refs'));
     const canInpaint = modelsForMode('image').some(m => m.capabilities.inpaint);
     const canOutpaint = modelsForMode('image').some(m => m.capabilities.image_outpaint);
@@ -2673,37 +2776,46 @@ function openCardContextMenu(item, x, y) {
       { head: 'Edit' },
       { label: 'AI Edit', disabled: !canAiEdit, fn: () => openEditor(item, 'AI Edit') },
       { label: 'Edit with references', disabled: !canRefs, fn: () => sendImageToTask(item, 'image', 'Edit with references', 'image_refs') },
+      { label: 'Character Swap', disabled: !canSwap, fn: () => openEditor(item, 'Character Swap') },
+      { label: 'Quick Edit (Viggle Turbo)', disabled: !canViggle, fn: () => runViggleTurbo(item) },
+      { label: 'Style Transfer', disabled: !canStyle, fn: () => openEditor(item, 'Style Transfer') },
       { label: 'Inpaint', disabled: !canInpaint, fn: () => sendImageToTask(item, 'image', 'Inpaint', 'image_guide', true) },
       { label: 'Outpaint canvas', disabled: !canOutpaint, fn: () => sendImageToTask(item, 'image', 'Outpaint image', 'image_guide') },
+      { label: 'Image to image / Control', disabled: !canImg2Img, fn: () => sendImageToTask(item, 'image', 'Image to image', 'image_guide') },
       { label: 'Crop & Resize', fn: () => openCropDialog(item) },
+      { label: 'Remove Background', disabled: !canMatting, fn: () => openEditor(item, 'Remove Background') },
+      { label: 'Layer Decomposition', disabled: !canLayers, fn: () => openEditor(item, 'Layer Decomposition') },
       { head: 'Enhance' },
       { label: 'Upscale & Post-Process', fn: () => openUpscaleDialog(item) },
-      { label: 'AI Upscale', fn: () => openAiUpscale(item) },
+      { label: 'AI Upscale', disabled: !canAiUpscale, fn: () => sendImageToAiUpscale(item) },
       { head: 'Use in' },
       { label: 'Add as reference', disabled: !canAppendRef, fn: () => receiveMedia(null, item, 'image_refs', null) },
-      { label: 'Use as end frame', fn: () => sendImageToTask(item, 'video', 'First and last frame', 'image_end', false, false) },
-      { label: 'Reference to video', fn: () => sendImageToTask(item, 'video', 'Reference to video', 'image_refs', false, true) },
-      { label: 'Turn into 3D', fn: () => sendImageToTask(item, '3d', 'Image to 3D', 'image_refs') },
+      { label: 'Use as end frame', disabled: !canEndFrame, fn: () => sendImageToTask(item, 'video', 'First and last frame', 'image_end', false, false) },
+      { label: 'Reference to video', disabled: !canRefVideo, fn: () => sendImageToTask(item, 'video', 'Reference to video', 'image_refs', false, true) },
+      { label: 'Turn into 3D', disabled: !canTo3d, fn: () => sendImageToTask(item, '3d', 'Image to 3D', 'image_refs') },
     );
   } else if (item.kind === 'video') {
+    const canEditLast = modelsForMode('image').some(m => m.capabilities.ai_edit);
     rows.push(
       { label: 'Extend', disabled: !modelsForMode('video').some(m => m.capabilities.source_video), fn: () => sendVideoToTask(item, 'Extend a video', 'video_source') },
       { head: 'Edit' },
       { label: 'Edit / Restyle video', disabled: !modelsForMode('video').some(m => m.capabilities.video_edit), fn: () => sendVideoToTask(item, 'Edit a video', 'video_guide') },
-      { label: 'Remake a video', fn: () => sendVideoToTask(item, 'Remake a video', 'video_guide') },
+      { label: 'Remake a video', disabled: !modelsForMode('video').some(m => m.capabilities.remake), fn: () => sendVideoToTask(item, 'Remake a video', 'video_guide') },
       { label: 'Outpaint canvas', disabled: !modelsForMode('video').some(m => m.capabilities.video_outpaint), fn: () => sendVideoToTask(item, 'Outpaint a video', 'video_guide') },
       { label: 'Crop, resize & trim', fn: () => openCut(item) },
       { head: 'Enhance' },
       { label: 'Upscale resolution', fn: () => openUpscaleDialog(item) },
-      { label: 'Generate audio', fn: () => sendVideoToTask(item, soundtrackTask, 'video_source') },
+      { label: 'Generate audio', disabled: !modelsForMode('audio').some(m => m.capabilities.soundtrack), fn: () => sendVideoToTask(item, soundtrackTask, 'video_source') },
+      { label: 'Voice & Audio tools\u2026', fn: () => openUpscaleDialog(item, null, 'voice_replacement') },
       { label: 'Interpolate frames', fn: () => openUpscaleDialog(item, null, 'interpolate') },
       { head: 'Frames' },
       { label: 'Choose frame\u2026', fn: () => chooseFrame(item) },
       { label: 'Animate last frame', disabled: !modelsForMode('video').some(m => m.capabilities.start_frame), fn: () => useLastFrame(item) },
-      { label: 'AI Edit last frame', fn: () => useLastFrame(item, 'ai-edit') },
+      { label: 'AI Edit last frame', disabled: !canEditLast, fn: () => useLastFrame(item, 'ai-edit') },
     );
   } else if (item.kind === 'audio') {
     rows.push(
+      { label: 'Audio tools\u2026', fn: () => openUpscaleDialog(item, null, 'audio_edit') },
       { head: 'Use in' },
       { label: 'Use as audio reference', fn: () => receiveMedia(null, item, null, null) },
     );
@@ -2714,7 +2826,7 @@ function openCardContextMenu(item, x, y) {
     { label: 'Load with new seed', disabled: !item.settings?.model_type, fn: () => imageAction(null, true, item) },
     { label: 'Load prompt + seed', disabled: !canRemix, fn: () => reusePromptAndSeed(item) },
     { head: 'Compare' },
-    { label: 'Compare with another\u2026', fn: () => {
+    { label: compareItem?.path === item.path ? 'Exit comparison' : 'Compare with another\u2026', disabled: compareItem?.path !== item.path && !canCompareItem(item), fn: () => {
       if (compareItem?.path === item.path) { compareItem = null; preview(previewItem || item); }
       else if (!previewItem || previewItem.path === item.path) { compareItem = item; preview(item); }
       else { compareItem = item; preview(previewItem); }
@@ -2817,6 +2929,49 @@ function openCardContextMenu(item, x, y) {
   const top = Math.max(8, Math.min(y, window.innerHeight - rect.height - 8));
   menu.style.left = `${left}px`;
   menu.style.top = `${top}px`;
+  menu.onkeydown = (e) => {
+    const activeSub = e.target.closest('.menu-sub');
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+      e.preventDefault();
+      if (activeSub) moveMenuFocus(activeSub, e.key === 'ArrowDown' ? 1 : -1);
+      else moveTopMenuFocus(menu, e.key === 'ArrowDown' ? 1 : -1);
+    } else if (e.key === 'Home' || e.key === 'End') {
+      e.preventDefault();
+      const targetBox = activeSub || menu;
+      if (activeSub) moveMenuFocus(activeSub, 1, e.key === 'Home' ? 'start' : 'end');
+      else moveTopMenuFocus(targetBox, 1, e.key === 'Home' ? 'start' : 'end');
+    } else if (e.key === 'ArrowRight') {
+      const wrap = e.target.closest('.menu-sub-wrap');
+      const sub = wrap?.querySelector('.menu-sub');
+      if (wrap && sub && !activeSub) {
+        e.preventDefault();
+        wrap.querySelector('button[aria-haspopup="menu"]')?.click();
+        moveMenuFocus(sub, 1, 'start');
+      }
+    } else if (e.key === 'ArrowLeft' && activeSub) {
+      e.preventDefault();
+      activeSub.classList.add('hidden');
+      activeSub.parentElement?.querySelector('button[aria-haspopup="menu"]')?.focus();
+    } else if (e.key === 'Escape') {
+      e.preventDefault();
+      if (activeSub) {
+        activeSub.classList.add('hidden');
+        activeSub.parentElement?.querySelector('button[aria-haspopup="menu"]')?.focus();
+      } else closeCardContextMenu();
+    }
+  };
+  moveTopMenuFocus(menu, 1, 'start');
+}
+
+function moveTopMenuFocus(menu, delta, edge = null) {
+  const items = [...menu.querySelectorAll(':scope > button[role="menuitem"], :scope > .menu-sub-wrap > button[role="menuitem"]')].filter(b => !b.disabled);
+  if (!items.length) return false;
+  if (edge === 'start') { items[0].focus(); return true; }
+  if (edge === 'end') { items.at(-1).focus(); return true; }
+  const idx = items.indexOf(document.activeElement);
+  const next = idx < 0 ? (delta > 0 ? 0 : items.length - 1) : (idx + delta + items.length) % items.length;
+  items[next].focus();
+  return true;
 }
 
 const hoverObserver = new IntersectionObserver(entries => {
@@ -2903,6 +3058,16 @@ function renderGallery() {
       img.alt = item.name;
       img.loading = 'lazy';
       thumb.appendChild(img);
+    } else if (item.kind === '3d' && item.preview_path) {
+      const img = document.createElement('img');
+      img.src = `api/file?path=${encodeURIComponent(item.preview_path)}`;
+      img.draggable = false;
+      img.alt = item.name;
+      img.loading = 'lazy';
+      img.onerror = () => {
+        if (img.parentNode === thumb) img.replaceWith(Object.assign(document.createElement('span'), { className: 'badge', textContent: '3D' }));
+      };
+      thumb.appendChild(img);
     } else {
       thumb.innerHTML = `<span class="badge">${escapeHtml(item.kind.toUpperCase())}</span>`;
     }
@@ -2934,6 +3099,7 @@ function renderGallery() {
     cmpBtn.className = 'card-quick-btn' + (isCompared ? ' active' : '');
     cmpBtn.title = isCompared ? 'Exit comparison' : 'Compare';
     cmpBtn.setAttribute('aria-label', cmpBtn.title);
+    cmpBtn.disabled = !isCompared && !canCompareItem(item);
     cmpBtn.textContent = '⇔';
     cmpBtn.addEventListener('click', (e) => {
       e.stopPropagation();
@@ -3037,7 +3203,7 @@ function updateImageActions(container, item) {
       ? (item.lineage?.postprocess ? 'Reopen Upscale & Post-Process with the same processor and settings' : 'Load the full model, prompt, task and settings that made this')
       : 'No generation or post-process settings in this media. Use Edit instead.';
   }
-  for (const button of container.querySelectorAll('[data-image-action="variation"],[data-video-action="variation"]')) {
+  for (const button of container.querySelectorAll('[data-image-action="variation"],[data-video-action="variation"],#preview-variation-btn,#lb-variation-btn')) {
     button.disabled = missingModel;
     button.title = missingModel ? 'No generation settings in this media. Use Edit instead.' : 'Reuse model and settings with a random seed';
   }
@@ -3082,10 +3248,12 @@ function openLightbox(item) {
   $('lb-star-btn').textContent = isStarred ? '★' : '☆';
   $('lb-star-btn').classList.toggle('is-starred', isStarred);
   $('lb-compare-btn').textContent = compareItem?.path === item.path ? 'Exit compare' : 'Compare';
+  $('lb-compare-btn').disabled = !compareItem && !canCompareItem(item);
   const url = `api/file?path=${encodeURIComponent(item.path)}`;
   $('lb-video-info').textContent = videoSummary(item);
   $('lightbox-title').textContent = item.name;
   const media = $('lightbox-media');
+  releaseMediaElements(media);
   media.innerHTML = '';
   if (item.kind === 'video') {
     const v = document.createElement('video');
@@ -3108,6 +3276,8 @@ function openLightbox(item) {
     a.src = url;
     a.controls = true;
     media.appendChild(a);
+  } else if (item.kind === '3d') {
+    renderMeshPreview(item, media);
   } else {
     media.innerHTML = `<span class="badge">${escapeHtml(item.name)}</span>`;
   }
@@ -3120,10 +3290,13 @@ function openLightbox(item) {
   const srcLabel = lin?.source_name
     ? `${lin.source_name}${lin.source_exists ? (lin.source_is_upload ? ' (upload)' : '') : ' (deleted)'}`
     : '';
+  const meshDesc = item.kind === '3d' ? meshSummaryText(item) : '';
   $('lightbox-details').innerHTML = `
     ${lin?.task ? `<div><strong>Task:</strong> ${escapeHtml(lin.task)}</div>` : ''}
     ${srcLabel ? `<div><strong>Source:</strong> ${escapeHtml(srcLabel)}</div>` : ''}
     <div><strong>Model:</strong> ${escapeHtml(s.model_type || lin?.postprocess?.label || 'Unknown')}</div>
+    ${meshDesc ? `<div><strong>3D Geometry:</strong> ${escapeHtml(meshDesc)}</div>` : ''}
+    ${item.viewer_options?.navigation ? `<div><strong>Navigation:</strong> ${escapeHtml(item.viewer_options.navigation)}</div>` : ''}
     ${(item.dimensions || s.resolution) ? `<div><strong>Dimensions:</strong> ${escapeHtml(item.dimensions || s.resolution)}</div>` : ''}
     ${item.duration_s != null ? `<div><strong>Duration:</strong> ${escapeHtml(`${Number(item.duration_s).toFixed(2)}s`)}</div>` : ''}
     ${item.fps != null ? `<div><strong>FPS:</strong> ${escapeHtml(String(item.fps))}</div>` : ''}
@@ -3149,6 +3322,10 @@ function openLightbox(item) {
   document.querySelectorAll('#lightbox .image-only').forEach(button => {
     button.classList.toggle('hidden', !isImage);
   });
+  document.querySelectorAll('#lightbox .audio-only').forEach(button => {
+    button.classList.toggle('hidden', item.kind !== 'audio');
+  });
+  $('lb-variation-btn').classList.toggle('hidden', isImage || isVideo);
   closeActionMenus();
   $('lb-download-link').href = `${url}&download=1`;
   $('lightbox').showModal();
@@ -3186,9 +3363,25 @@ async function openJobResult(job) {
 }
 
 // Jobs / Queue rendering
-// Recovery is scoped to this page. Never substitute another task's current draft.
-const recovery = new Map();
+const recovery = new Map(Object.entries(loadJson(STORAGE_JOB_RECOVERY, {}) || {}));
 const clearedJobs = new Set();
+let jobsLoaded = false;
+
+function saveRecovery() {
+  const entries = [...recovery.entries()].slice(-30);
+  if (entries.length < recovery.size) {
+    recovery.clear();
+    for (const [k, v] of entries) recovery.set(k, v);
+  }
+  saveJson(STORAGE_JOB_RECOVERY, Object.fromEntries(entries));
+}
+
+function recordLocalJobRecovery(jobs, entry) {
+  for (const job of jobs || []) {
+    if (job?.id) recovery.set(job.id, entry);
+  }
+  saveRecovery();
+}
 
 async function queueRequest(snapshot) {
   const result = await api('api/generate', {
@@ -3196,9 +3389,10 @@ async function queueRequest(snapshot) {
   });
   for (const [index, job] of (result.jobs || []).entries()) {
     const seed = job.seed ?? (snapshot.payload.seed >= 0 ? snapshot.payload.seed + index : -1);
-    recovery.set(job.id, {...snapshot, payload:{...snapshot.payload, seed, batch_size:1}});
+    recovery.set(job.id, { kind: 'generate', ...snapshot, payload:{...snapshot.payload, seed, batch_size:1} });
     upsertJob(job);
   }
+  saveRecovery();
   renderJobs();
   if (result.error) toast(result.error, 'error');
   else toast(`Queued ${result.jobs?.length || 1} job(s).`);
@@ -3207,6 +3401,63 @@ async function queueRequest(snapshot) {
 async function recoverGeneration(id, retry, adjustment) {
   const saved = recovery.get(id);
   if (!saved || submitting) return;
+  if (saved.kind === 'postprocess') {
+    if (retry) {
+      submitting = true;
+      try {
+        const res = await api('api/postprocess', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(saved.payload),
+        });
+        recordLocalJobRecovery(res.jobs, saved);
+        for (const job of res.jobs || []) upsertJob(job);
+        toast('Post-process queued.');
+      } catch (err) {
+        toast(err.message, 'error');
+      } finally {
+        submitting = false;
+      }
+      return;
+    }
+    return openUpscaleDialog(saved.item, saved.preset, saved.action || 'upscale');
+  }
+  if (saved.kind === 'cut') {
+    if (retry) {
+      submitting = true;
+      try {
+        const res = await api('api/video/cut', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(saved.payload),
+        });
+        recordLocalJobRecovery(res.jobs, saved);
+        for (const job of res.jobs || []) upsertJob(job);
+        toast('Video cut queued.');
+      } catch (err) {
+        toast(err.message, 'error');
+      } finally {
+        submitting = false;
+      }
+      return;
+    }
+    return openCut(saved.item, saved.payload);
+  }
+  if (saved.kind === 'export') {
+    if (retry) {
+      submitting = true;
+      try {
+        const res = await api('api/video/export', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(saved.payload),
+        });
+        recordLocalJobRecovery(res.jobs, saved);
+        for (const job of res.jobs || []) upsertJob(job);
+        toast('Export queued.');
+      } catch (err) {
+        toast(err.message, 'error');
+      } finally {
+        submitting = false;
+      }
+      return;
+    }
+    return openExport(saved.item, saved.payload);
+  }
   const {payload, mode, draft, preset, tuning, overrides} = saved;
   submitting = true;
   try {
@@ -3249,11 +3500,28 @@ async function recoverGeneration(id, retry, adjustment) {
   }
 }
 
+$('cancel-all-jobs').onclick = async () => {
+  const btn = $('cancel-all-jobs');
+  btn.disabled = true;
+  try {
+    const res = await api('api/jobs/cancel-all', { method: 'POST' });
+    if (Array.isArray(res.jobs)) {
+      state.jobs = reconcileJobs(res.jobs, new Map(state.jobs.map(j => [j.id, j])), pendingPreviews);
+      renderJobs();
+    }
+    toast(res.count ? `Cancelled ${res.count} job(s).` : 'No active jobs to cancel.');
+  } catch (err) {
+    toast(err.message, 'error');
+    renderJobs();
+  }
+};
+
 $('clear-finished').onclick = () => {
   for (const job of state.jobs.filter(j => !isActiveJob(j) && !j.soundtrack_ready)) {
     clearedJobs.add(job.id);
     recovery.delete(job.id);
   }
+  saveRecovery();
   renderJobs();
 };
 
@@ -3272,6 +3540,9 @@ function renderJobs() {
   const list = $('job-list');
   list.innerHTML = '';
   const finished = state.jobs.filter(j => !isActiveJob(j) && !clearedJobs.has(j.id));
+  const cancelAllBtn = $('cancel-all-jobs');
+  cancelAllBtn.classList.toggle('hidden', activeCount === 0);
+  cancelAllBtn.disabled = !active.some(j => j.status !== 'cancelling');
   $('clear-finished').disabled = !finished.some(j => !j.soundtrack_ready);
   $('sound-last').classList.toggle('hidden', !finished.some(j => j.soundtrack_ready));
   if (!active.length && !finished.length) {
@@ -3279,8 +3550,17 @@ function renderJobs() {
     return;
   }
   const recent = finished.filter((j,i) => i < 8 || j.soundtrack_ready);
-  const retained = new Set([...active, ...recent].map(job => job.id));
-  for (const id of recovery.keys()) if (!retained.has(id)) recovery.delete(id);
+  if (jobsLoaded) {
+    const retained = new Set([...active, ...recent].map(job => job.id));
+    let pruned = false;
+    for (const id of [...recovery.keys()]) {
+      if (!retained.has(id)) {
+        recovery.delete(id);
+        pruned = true;
+      }
+    }
+    if (pruned) saveRecovery();
+  }
   for (const job of [...active, ...recent]) {
     const card = document.createElement('div');
     card.className = 'job-card';
@@ -3315,6 +3595,7 @@ function renderJobs() {
         e.stopPropagation();
         clearedJobs.add(job.id);
         recovery.delete(job.id);
+        saveRecovery();
         renderJobs();
       });
       card.querySelector('.job-head').appendChild(dismissBtn);
@@ -3348,10 +3629,10 @@ function renderJobs() {
       row.className = 'job-actions';
       const actions = [['Edit settings', false], ['Retry', true]];
       const saved = recovery.get(job.id);
-      if (/out of memory|oom|cuda|vram|allocation|memory|too large|exceeds/i.test(job.error || job.status_text)) {
+      if (saved?.draft && /out of memory|oom|cuda|vram|allocation|memory|too large|exceeds/i.test(job.error || job.status_text)) {
         if (saved.draft.upscale && !saved.draft.upscale['upscale-tiled'])
           actions.push(['Enable tiled upscale', false, 'tile']);
-        else if (saved.draft.values['res-tier-select'] === '1080p')
+        else if (saved.draft.values?.['res-tier-select'] === '1080p')
           actions.push(['Switch to 720p', false, '720p']);
       }
       for (const [label, retry, adjustment] of actions) {
@@ -3515,7 +3796,7 @@ function generationPayload() {
     if (keepRaw) payload.keep_frames_video_source = parseInt(keepRaw, 10);
   } else if (taskName === 'Edit a video') {
     if ($('video-edit-mode').value) payload.video_edit_mode = $('video-edit-mode').value;
-    payload.denoising_strength = parseFloat($('video-edit-strength').value || '0.75');
+    if ($('video-edit-mode').value.includes('G')) payload.denoising_strength = parseFloat($('video-edit-strength').value || '0.75');
   } else if (taskName === 'Edit with references' && !payload.reference_mode) {
     const mode = $('image-framing').value === 'manual' ? 'I' : 'KI';
     if (getActiveModelRecord().image_reference_modes?.includes(mode)) payload.reference_mode = mode;
@@ -3572,7 +3853,7 @@ function syncSongTools() {
   const tokens = $('music-style').value.toLowerCase().split(',').map(t => t.trim());
   for (const button of $('song-chips').querySelectorAll('button'))
     button.setAttribute('aria-pressed', tokens.includes(button.value.toLowerCase()));
-  $('song-write').disabled = enhancing || !$('song-idea').value.trim();
+  $('song-write').disabled = enhancing || !state.schemas.has(state.activeModel) || !$('song-idea').value.trim();
 }
 function initSongTools() {
   const style = $('music-style'), lyrics = $('prompt-input'), idea = $('song-idea');
@@ -3611,6 +3892,7 @@ function initSongTools() {
   style.addEventListener('input', syncSongTools);
   idea.oninput = syncSongTools;
   $('song-write').onclick = async () => {
+    if (!state.schemas.has(state.activeModel)) return;
     const original = idea.value, revision = draftRevision;
     const signature = JSON.stringify(generationPayload());
     const {prompt_parts, prompt_raw, ...request} = JSON.parse(signature);
@@ -3623,8 +3905,8 @@ function initSongTools() {
         body:JSON.stringify({...request, prompt:original.trim(), song_draft:true})});
       if (original !== idea.value || revision !== draftRevision || signature !== JSON.stringify(generationPayload()))
         return toast('Draft changed. Try writing again.');
-      set(style, song.alt_prompt);
-      set(lyrics, song.prompt);
+      set(style, song.alt_prompt ?? '');
+      set(lyrics, song.prompt ?? '');
       saveDraft();
     } catch (error) { toast(error.message); }
     finally {
@@ -3880,18 +4162,23 @@ function reconcileJobs(incoming, before, previews) {
   return [...jobs.values()].sort((a, b) => b.created_at - a.created_at);
 }
 
+let wsConnectedOnce = false;
 function connectEvents() {
   const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
   const basePath = location.pathname.endsWith('/') ? location.pathname : `${location.pathname}/`;
   const ws = new WebSocket(`${proto}//${location.host}${basePath}api/events`);
   let pendingPreviews = new Map();
   ws.addEventListener('open', async () => {
+    const reconnected = wsConnectedOnce;
+    wsConnectedOnce = true;
     const before = new Map(state.jobs.map(job => [job.id, job]));
     try {
       const data = await api('api/jobs');
       if (ws.readyState !== WebSocket.OPEN) return;
       state.jobs = reconcileJobs(data.jobs, before, pendingPreviews);
+      jobsLoaded = true;
       renderJobs();
+      if (reconnected) refreshGallery();
     } catch {
       ws.close(); // Retry the snapshot on a new connection.
     } finally {
@@ -3942,6 +4229,7 @@ function saveTuning() {
 function removeGalleryImage(path) {
   if (state.lightboxItem?.path === path) $('lightbox').close();
   if (compareItem?.path === path) compareItem = null;
+  state.selectedPaths.delete(path);
   if (starred.delete(path)) saveJson('studio.starred', [...starred]);
   for (const ref of state.attachments.image_refs) {
     if (ref.path === path) {
@@ -3960,14 +4248,22 @@ function removeGalleryImage(path) {
     renderReadout();
     saveDraft();
   }
+  const existed = state.gallery.some(item => item.path === path);
   state.gallery = state.gallery.filter(item => item.path !== path);
+  if (existed) {
+    if (state.galleryTotal > 0) state.galleryTotal -= 1;
+    if (state.galleryFilteredTotal > 0) state.galleryFilteredTotal -= 1;
+  }
   renderGallery();
 }
 
 async function restoreSettings(saved, item) {
-  if (saved.task === soundtrackTask && saved.attachments.video_source) {
-    saved.attachments.video_source.soundMode = saved.soundtrack_mode;
-    saved.attachments.video_source.soundVolume = saved.soundtrack_volume;
+  const savedAttachments = saved.attachments || {};
+  const savedFields = saved.fields || {};
+  const savedLoras = Array.isArray(saved.loras) ? saved.loras : [];
+  if (saved.task === soundtrackTask && savedAttachments.video_source) {
+    savedAttachments.video_source.soundMode = saved.soundtrack_mode;
+    savedAttachments.video_source.soundVolume = saved.soundtrack_volume;
   }
   const model = state.models.find(m => m.model_type === saved.model_type);
   if (!model) throw new Error('The saved model is unavailable.');
@@ -4024,22 +4320,34 @@ async function restoreSettings(saved, item) {
     }
   }
   const overrides = {};
-  for (const field of schema.fields) {
-    if (!sliderOwns(field.key) && saved.fields[field.key] != null) overrides[field.key] = saved.fields[field.key];
+  for (const field of schema.fields || []) {
+    if (!sliderOwns(field.key) && savedFields[field.key] != null) overrides[field.key] = savedFields[field.key];
   }
   state.overridesByModel[model.model_type] = overrides;
   saveJson(STORAGE_OVERRIDES, state.overridesByModel);
-  const restored = { model: model.model_type, controls: saved.controls, referenceMode: saved.reference_mode };
+  const restored = { model: model.model_type, controls: saved.controls || {}, referenceMode: saved.reference_mode };
   if (targetMode === 'video') {
     restored.frames = saved.video_length;
     restored.duration = saved.duration_s;
   }
-  if (saved.attachments.image_refs?.length || ['Edit with references', 'Reference to video', 'Remake a video', 'Image to 3D'].includes(saved.task)) {
-    if (!saved.attachments.image_refs?.length) saved.attachments.image_refs = [{ missing: true, name: '' }];
-    if (saved.attachments.image_refs.some(ref => ref.missing)) {
+  const refsList = Array.isArray(savedAttachments.image_refs) ? savedAttachments.image_refs : [];
+  if (refsList.length || ['Edit with references', 'Reference to video', 'Remake a video', 'Image to 3D'].includes(saved.task)) {
+    const nextRefs = refsList.length ? refsList : [{ missing: true, name: '' }];
+    savedAttachments.image_refs = nextRefs;
+    if (nextRefs.some(ref => ref.missing)) {
       restored.source = { path: item.path, revision: item.revision };
     }
   }
+  const audioValues = { ...values };
+  if (saved.audio_scale != null) audioValues['audio-strength'] = saved.audio_scale;
+  if (saved.duration_s != null) audioValues['audio-duration'] = saved.duration_s;
+  const restoredAudio = {
+    model: saved.model_type,
+    flags: saved.audio_prompt_type,
+    mode: saved.model_mode,
+    negative: saved.negative_prompt != null,
+    values: audioValues,
+  };
   await setMode(targetMode, saved.task, {
     upscale: saved.task === 'AI Upscale' ? {
       'upscale-scale': [...$('upscale-scale').options].some(o => o.value === String(saved.upscale_scale))
@@ -4050,17 +4358,22 @@ async function restoreSettings(saved, item) {
       'upscale-tiled': saved.upscale_tiled,
       ...Object.fromEntries(preserveKeys.map(key => ['upscale-' + key, saved.upscale_preserve?.includes(key)])),
     } : undefined,
-    audio:{model:saved.model_type, flags:saved.audio_prompt_type, mode:saved.model_mode, negative:saved.negative_prompt != null, values:{...values, "audio-strength":saved.audio_scale, "audio-duration":saved.duration_s}},
-    customInstructions:saved.prompt_parts?.custom ?? !!saved.prompt, values, restored, outpaintMode: restoredOutpaintMode, attachments: { image_refs: [], ...saved.attachments },
+    audio: restoredAudio,
+    customInstructions: saved.prompt_parts?.custom ?? !!saved.prompt,
+    values,
+    restored,
+    outpaintMode: restoredOutpaintMode,
+    attachments: { image_refs: [], ...savedAttachments },
   });
   state.presetId = '';
   patch = presetBase(defaultProfile);
   patch.prompts.prompt = saved.prompt_parts?.preset || "";
-  state.loras = saved.loras.filter(lora => schema.loras.includes(lora.file));
+  if (model.audio_controls) initAudio(schema, defaultProfile, restoredAudio);
+  state.loras = savedLoras.filter(lora => (schema.loras || []).includes(lora.file));
   saveTuning();
   renderInspectorModel(schema);
   renderActiveModelBar();
-  const missing = saved.loras.filter(lora => !schema.loras.includes(lora.file));
+  const missing = savedLoras.filter(lora => !(schema.loras || []).includes(lora.file));
   const notices = [saved.variation ? 'Variation ready · Press Generate to use a random seed' : 'Settings restored'];
   if (needsRes && saved.resolution && resolution !== saved.resolution) notices.push('Using fallback size ' + resolution);
   if (missing.length) notices.push('Missing LoRAs: ' + missing.map(l => l.file).join(', '));
@@ -4189,6 +4502,14 @@ function bindEvents() {
   });
   document.querySelectorAll('.image-actions > button[data-image-action="variation"], .image-actions > button[data-video-action="variation"]')
     .forEach(btn => btn.onclick = () => imageAction(btn, true));
+  $('preview-variation-btn').onclick = () => { closeActionMenus(); imageAction($('preview-variation-btn'), true); };
+  $('lb-variation-btn').onclick = () => imageAction($('lb-variation-btn'), true);
+  $('audio-use-ref-btn').onclick = () => previewItem && receiveMedia(null, previewItem, null, null);
+  $('lb-audio-use-ref-btn').onclick = async () => {
+    if (!state.lightboxItem) return;
+    $('lightbox').close();
+    await receiveMedia(null, state.lightboxItem, null, null);
+  };
   $('preview-copy-prompt').onclick = () => {
     if (previewItem?.settings?.prompt)
       navigator.clipboard.writeText(previewItem.settings.prompt).then(() => toast('Prompt copied.'));
@@ -4196,14 +4517,26 @@ function bindEvents() {
   };
   $('compare').onclick = () => {
     closeActionMenus();
+    if (!compareItem && !canCompareItem(previewItem)) {
+      return toast('Comparison is only supported for image and video results.');
+    }
     compareItem = compareItem ? null : previewItem;
     if (compareItem) toast('Choose a second result below.');
     preview(previewItem);
   };
+  $('lightbox').addEventListener('cancel', (e) => {
+    const openTrigger = $('lightbox').querySelector('.action-menu .menu-trigger[aria-expanded="true"]');
+    if (openTrigger) {
+      e.preventDefault();
+      closeActionMenus();
+      openTrigger.focus();
+    }
+  });
   $('lightbox').onclose = () => {
     const video = $('lightbox-media').querySelector('video');
-    const preview = [...$('preview').querySelectorAll('video')].at(-1);
-    if (video && preview && state.lightboxItem?.path === previewItem?.path) preview.currentTime = video.currentTime;
+    const previewEl = [...$('preview').querySelectorAll('video')].at(-1);
+    if (video && previewEl && state.lightboxItem?.path === previewItem?.path) previewEl.currentTime = video.currentTime;
+    releaseMediaElements($('lightbox-media'));
     $('lightbox-media').replaceChildren();
   };
   $('upscale-controls').oninput = event => {
@@ -4327,6 +4660,7 @@ function bindEvents() {
           b.setAttribute('aria-selected', String(i === mentionPickerState.index));
           if (i === mentionPickerState.index) b.scrollIntoView({block:'nearest'});
         });
+        $('prompt-input').setAttribute('aria-activedescendant', 'mention-opt-' + mentionPickerState.index);
         return;
       }
       if (e.key === 'Enter' || e.key === 'Tab') {
@@ -4620,8 +4954,11 @@ function showInspect(open) {
 }
 
 function mediaSize(media, item) {
-  const [w,h] = (item?.dimensions || '').split('x').map(Number);
-  return [media.naturalWidth || media.videoWidth || w, media.naturalHeight || media.videoHeight || h];
+  const [w, h] = (item?.dimensions || '').split('x').map(Number);
+  return [
+    media.naturalWidth || media.videoWidth || (Number.isFinite(w) ? w : 0) || 0,
+    media.naturalHeight || media.videoHeight || (Number.isFinite(h) ? h : 0) || 0,
+  ];
 }
 
 // The outer image defines the coordinate system. Undo the crop's rotation
@@ -4651,7 +4988,7 @@ function layoutPair(frames, sizes, geometry, mode) {
     const rotate = inner ? geometry.rotate : 0;
     const flip = inner && geometry.flip;
     const [x,y,w,h] = inner ? rect : [0,0,geometry?.w || cw,geometry?.h || ch];
-    const fit = Math.min(W/cw, H/ch);
+    const fit = cw > 0 && ch > 0 ? Math.min(W/cw, H/ch) : 1;
     // Keep the same point centered when switching layouts or fullscreen.
     const previous = frame._projection?.canvasFit;
     if (previous > 0 && fit > 0 && Number.isFinite(fit) && fit !== previous) {
@@ -4675,7 +5012,11 @@ function layoutPair(frames, sizes, geometry, mode) {
     frame.dataset.label = i ? 'B' : 'A';
     frame.classList.toggle('front', i === (swapped !== blinking ? 0 : 1));
     frame._clip = overlap && !inner ? [rect[0]/w,rect[1]/h,rect[2]/w,rect[3]/h] : null;
-    frame._projection = {rotate,flip,project,canvasFit:fit,fit:project ? width/sizes[i][0] : Math.min(W/sizes[i][0],H/sizes[i][1])};
+    const [sw, sh] = sizes[i];
+    const baseFit = project
+      ? (sw > 0 ? width / sw : 1)
+      : (sw > 0 && sh > 0 ? Math.min(W / sw, H / sh) : 1);
+    frame._projection = {rotate, flip, project, canvasFit: fit, fit: Number.isFinite(baseFit) && baseFit > 0 ? baseFit : 1};
   });
 }
 
@@ -4828,8 +5169,7 @@ function syncVideoPair(v1, v2) {
       if (!dst.paused) return updateBar();
       const srcDur = Number.isFinite(src.duration) && src.duration > 0 ? src.duration : 0;
       if ((src.ended || (srcDur && src.currentTime >= srcDur - 0.05)) && dst.ended) {
-        setVideoTime(src, 0);
-        setVideoTime(dst, 0);
+        rewind();
       } else {
         setVideoTime(dst, aligned(src,dst));
       }
@@ -4982,7 +5322,8 @@ function updateView() {
   if (!geometry && select.value === 'overlap') select.value = 'auto';
   const mode = select.value;
   const aligned = mode !== 'fit' && geometry;
-  const matches = !videoPair || Math.abs(sizes[0][0]/sizes[0][1]-sizes[1][0]/sizes[1][1]) < .01;
+  const validSizes = pair && sizes[0][0] > 0 && sizes[0][1] > 0 && sizes[1][0] > 0 && sizes[1][1] > 0;
+  const matches = !videoPair || !validSizes || Math.abs(sizes[0][0]/sizes[0][1]-sizes[1][0]/sizes[1][1]) < .01;
   const canWipe = pair && (matches || ['manual','aligned'].includes(mode));
   if (!canWipe) panel.classList.remove('wiping');
   const difference = pair && $('compare-difference').checked && !blinking;
@@ -5030,9 +5371,9 @@ function updateView() {
     img.style.transform = 'translate(' + view.x + 'px,' + view.y + 'px) scale(' + view.scale + ')';
   }
   const img = images.at(-1);
-  if (img?.naturalWidth) {
-    const fit = pair ? frames[1]._projection.fit : Math.min(img.clientWidth/img.naturalWidth,img.clientHeight/img.naturalHeight);
-    $('actual').textContent = Math.round(100 * fit * (pair ? secondView : view).scale) + '%';
+  if (img?.naturalWidth && img.naturalHeight && img.clientWidth && img.clientHeight) {
+    const fit = pair ? frames[1]?._projection?.fit : Math.min(img.clientWidth/img.naturalWidth,img.clientHeight/img.naturalHeight);
+    if (Number.isFinite(fit) && fit > 0) $('actual').textContent = Math.round(100 * fit * (pair ? secondView : view).scale) + '%';
   }
 }
 
@@ -5320,7 +5661,8 @@ function setupWorkspace() {
     grip.onpointerdown = e => grip.setPointerCapture(e.pointerId);
     grip.onpointermove = e => {
       if (!grip.hasPointerCapture(e.pointerId)) return;
-      const w = side === 'left' ? e.clientX : innerWidth - e.clientX;
+      const rect = workspace.getBoundingClientRect();
+      const w = side === 'left' ? e.clientX - rect.left : rect.right - e.clientX;
       workspace.style.setProperty(key, w + 'px');
     };
     grip.onlostpointercapture = () => saveJson('studio.' + key, workspace.style.getPropertyValue(key));
@@ -5395,7 +5737,7 @@ function setupWorkspace() {
     ctx.fillRect(0,0,192,192);
     for (const [index,pane] of panes.entries()) {
       const m = pane.firstElementChild, r = m.getBoundingClientRect();
-      if (!(m.naturalWidth || m.readyState>=2)) continue;
+      if (!(m.naturalWidth || m.readyState>=2) || !pane._projection) continue;
       const {rotate,flip,project,fit} = pane._projection;
       const [sw,sh] = mediaSize(m);
       const scale = pane === panel.firstElementChild ? view.scale : secondView.scale;
@@ -5471,7 +5813,17 @@ function setupWorkspace() {
       $('compare-options').focus();
       return;
     }
-    if (e.key === 'Escape') closeCardContextMenu();
+    if (e.key === 'Escape') {
+      if (closeCardContextMenu()) return;
+      const openTrigger = !document.querySelector('dialog[open]')
+        ? document.querySelector('.action-menu .menu-trigger[aria-expanded="true"]')
+        : null;
+      if (openTrigger && closeActionMenus()) {
+        openTrigger.focus();
+        return;
+      }
+      if (!document.querySelector('dialog[open]') && closeActionMenus()) return;
+    }
     if ($('crop-dialog').open || $('frame-picker').open || $('video-cut').open || $('video-export').open) return;
     if ($('lightbox').open && !e.ctrlKey && !e.metaKey && !e.altKey) {
       if (e.target.closest('input,textarea,select,video,audio,[contenteditable]')) return;
@@ -5504,6 +5856,7 @@ function setupWorkspace() {
       } else $('focus-stage').click();
     }
     if (['ArrowLeft','ArrowRight'].includes(e.key)) {
+      if (e.target.closest('.action-menu, .ref-card, [role="menu"], [role="option"], [role="listbox"], dialog')) return;
       e.preventDefault();
       browse(visibleItems[visibleItems.indexOf(previewItem) + (e.key === 'ArrowLeft' ? -1 : 1)]);
     }
@@ -6383,7 +6736,37 @@ function setupProfiles() {
 }
 
 // Inpaint Mask Painter ------------------------------------------------------------------------------------------------
-const maskState = { mode: 'brush', history: [], pointer: null, baseline: document.createElement('canvas') };
+const maskState = { mode: 'brush', history: [], pointer: null, zoom: 1, panX: 0, panY: 0, space: false, panPointer: null, panOrigin: null, baseline: document.createElement('canvas') };
+
+function applyMaskTransform() {
+  maskState.zoom = Math.max(1, Math.min(6, maskState.zoom || 1));
+  if (maskState.zoom <= 1.001) { maskState.zoom = 1; maskState.panX = 0; maskState.panY = 0; }
+  const wrap = $('mask-canvas-wrap');
+  if (wrap) wrap.style.transform = `translate(${maskState.panX}px, ${maskState.panY}px) scale(${maskState.zoom})`;
+  const label = $('mask-zoom-label');
+  if (label) label.textContent = Math.round(maskState.zoom * 100) + '%';
+  $('mask-zoom-out').disabled = maskState.zoom <= 1.001;
+  $('mask-zoom-in').disabled = maskState.zoom >= 5.999;
+  $('mask-zoom-fit').disabled = maskState.zoom <= 1.001 && !maskState.panX && !maskState.panY;
+}
+
+function hideMaskCursor() {
+  $('mask-cursor')?.classList.add('hidden');
+}
+
+function updateMaskCursor(e = null) {
+  const cursor = $('mask-cursor');
+  const draw = $('mask-draw-canvas');
+  if (!cursor || !draw || !$('mask-painter').open || maskState.space || maskState.panPointer != null) return hideMaskCursor();
+  const size = Math.max(4, Number($('mask-size').value));
+  cursor.style.width = size + 'px';
+  cursor.style.height = size + 'px';
+  if (e) {
+    cursor.style.left = e.clientX + 'px';
+    cursor.style.top = e.clientY + 'px';
+    cursor.classList.remove('hidden');
+  }
+}
 
 // Work in strips to avoid allocating full-size pixel buffers for large images.
 function maskPixels(ctx, operation) {
@@ -6438,6 +6821,13 @@ async function openMaskPainter() {
     maskState.history = [];
     maskState.pointer = null;
     maskState.redo = [];
+    maskState.zoom = 1;
+    maskState.panX = 0;
+    maskState.panY = 0;
+    maskState.space = false;
+    maskState.panPointer = null;
+    applyMaskTransform();
+    hideMaskCursor();
     $('mask-undo-btn').disabled = $('mask-redo-btn').disabled = true;
     $('mask-brush-btn').click();
     $('mask-painter').showModal();
@@ -6455,6 +6845,14 @@ function setupMaskPainter() {
     maskState.history = [];
     maskState.redo = [];
     maskState.pointer = null;
+    maskState.panPointer = null;
+    maskState.space = false;
+    maskState.zoom = 1;
+    maskState.panX = 0;
+    maskState.panY = 0;
+    $('mask-stage').classList.remove('panning');
+    hideMaskCursor();
+    applyMaskTransform();
     draw.width = maskState.baseline.width = $('mask-base-canvas').width = 0;
   };
   dialog.oncancel = e => { if ($('mask-apply-btn').disabled) e.preventDefault(); };
@@ -6492,12 +6890,38 @@ function setupMaskPainter() {
     context.restore();
   }
 
-  $('mask-size').oninput = e => { $('brush-size-label').textContent = e.target.value + ' px'; };
+  $('mask-size').oninput = e => {
+    $('brush-size-label').textContent = e.target.value + ' px';
+    updateMaskCursor();
+  };
   $('mask-opacity').oninput = e => { draw.style.opacity = e.target.value / 100; };
+  $('mask-zoom-in').onclick = () => { maskState.zoom *= 1.25; applyMaskTransform(); };
+  $('mask-zoom-out').onclick = () => { maskState.zoom /= 1.25; applyMaskTransform(); };
+  $('mask-zoom-fit').onclick = () => { maskState.zoom = 1; maskState.panX = 0; maskState.panY = 0; applyMaskTransform(); };
+  $('mask-stage').addEventListener('wheel', e => {
+    e.preventDefault();
+    maskState.zoom *= e.deltaY < 0 ? 1.2 : 1 / 1.2;
+    applyMaskTransform();
+  }, { passive: false });
   dialog.addEventListener('keydown', e => {
+    if (e.code === 'Space' && !e.target.closest('button,input,select,textarea')) {
+      e.preventDefault();
+      if (!maskState.space) {
+        maskState.space = true;
+        $('mask-stage').classList.add('panning');
+        hideMaskCursor();
+      }
+      return;
+    }
     if (!(e.ctrlKey || e.metaKey) || !['z','y'].includes(e.key.toLowerCase())) return;
     e.preventDefault();
     $(e.key.toLowerCase() === 'y' || e.shiftKey ? 'mask-redo-btn' : 'mask-undo-btn').click();
+  });
+  dialog.addEventListener('keyup', e => {
+    if (e.code === 'Space') {
+      maskState.space = false;
+      $('mask-stage').classList.remove('panning');
+    }
   });
   function historyButtons() {
     $('mask-undo-btn').disabled = !maskState.history.length;
@@ -6518,19 +6942,42 @@ function setupMaskPainter() {
     return [(e.clientX-r.left)*draw.width/r.width, (e.clientY-r.top)*draw.height/r.height];
   };
   draw.onpointerdown = e => {
-    if (e.button !== 0 || maskState.pointer != null) return;
+    if ((e.button === 1 || (e.button === 0 && maskState.space)) && maskState.panPointer == null) {
+      e.preventDefault();
+      draw.setPointerCapture(e.pointerId);
+      maskState.panPointer = e.pointerId;
+      maskState.panOrigin = { x: e.clientX - maskState.panX, y: e.clientY - maskState.panY };
+      $('mask-stage').classList.add('panning');
+      hideMaskCursor();
+      return;
+    }
+    if (e.button !== 0 || maskState.pointer != null || maskState.panPointer != null) return;
     draw.setPointerCapture(e.pointerId);
     maskState.pointer = e.pointerId;
     record({mode:maskState.mode, width:Number($('mask-size').value)*draw.width/draw.getBoundingClientRect().width, points:point(e)});
+    updateMaskCursor(e);
   };
   draw.onpointermove = e => {
+    if (maskState.panPointer === e.pointerId && maskState.panOrigin) {
+      maskState.panX = e.clientX - maskState.panOrigin.x;
+      maskState.panY = e.clientY - maskState.panOrigin.y;
+      applyMaskTransform();
+      return;
+    }
+    updateMaskCursor(e);
     if (maskState.pointer !== e.pointerId) return;
     const action = maskState.history.at(-1);
     const start = action.points.length - 2;
     action.points.push(...point(e));
     paint(ctx, action, start);
   };
+  draw.onpointerleave = () => { if (maskState.pointer == null) hideMaskCursor(); };
   draw.onlostpointercapture = draw.onpointerup = draw.onpointercancel = e => {
+    if (maskState.panPointer === e.pointerId) {
+      maskState.panPointer = null;
+      maskState.panOrigin = null;
+      if (!maskState.space) $('mask-stage').classList.remove('panning');
+    }
     if (maskState.pointer === e.pointerId) maskState.pointer = null;
   };
   $('mask-undo-btn').onclick = () => {
@@ -6580,10 +7027,65 @@ function setupMaskPainter() {
 
 // Video Tools, Framing & Action Menus ----------------------------------------------------------------------------
 function closeActionMenus() {
+  let closed = false;
   for (const menu of document.querySelectorAll('.action-menu')) {
-    menu.querySelector('.menu-trigger')?.setAttribute('aria-expanded', 'false');
-    menu.querySelector('.menu-popover')?.classList.add('hidden');
+    const trigger = menu.querySelector('.menu-trigger');
+    const popover = menu.querySelector('.menu-popover');
+    if (popover && !popover.classList.contains('hidden')) closed = true;
+    trigger?.setAttribute('aria-expanded', 'false');
+    if (popover) {
+      popover.classList.add('hidden');
+      popover.style.position = '';
+      popover.style.left = '';
+      popover.style.top = '';
+      popover.style.right = '';
+      popover.style.bottom = '';
+    }
   }
+  return closed;
+}
+
+function positionMenuPopover(trigger, popover) {
+  popover.style.position = 'fixed';
+  popover.style.left = '0px';
+  popover.style.top = '0px';
+  popover.style.right = 'auto';
+  popover.style.bottom = 'auto';
+  const tr = trigger.getBoundingClientRect();
+  const pr = popover.getBoundingClientRect();
+  const spaceBelow = window.innerHeight - tr.bottom - 8;
+  const spaceAbove = tr.top - 8;
+  const preferDown = Boolean(popover.classList.contains('prompt-history-popover')
+    || (!popover.closest('.lightbox-actions') && !popover.closest('.image-actions')));
+  const openDown = preferDown
+    ? (spaceBelow >= pr.height || spaceBelow >= spaceAbove)
+    : (spaceAbove < pr.height && spaceBelow > spaceAbove);
+  const top = openDown
+    ? Math.min(tr.bottom + 6, Math.max(8, window.innerHeight - pr.height - 8))
+    : Math.max(8, tr.top - pr.height - 6);
+  const alignRight = tr.left + pr.width > window.innerWidth - 8;
+  const left = alignRight
+    ? Math.max(8, tr.right - pr.width)
+    : Math.min(tr.left, Math.max(8, window.innerWidth - pr.width - 8));
+  popover.style.top = `${Math.round(top)}px`;
+  popover.style.left = `${Math.round(left)}px`;
+}
+
+async function runViggleTurbo(item) {
+  const model = viggleBase();
+  if (!model) return toast('Qwen Image 2.1 base is unavailable.', 'error');
+  await sendImageToTask(item, 'image', 'AI Edit', 'image_refs', false, true);
+  if (task?.[0] !== 'AI Edit') return;
+  const original = state.attachments;
+  await selectModel(model.model_type);
+  if (state.attachments !== original || state.activeModel !== model.model_type) return;
+  const turbo = profiles().find(p => p.type === 'accelerator profile' && /viggle/i.test(p.name) && p.values.num_inference_steps === 6);
+  if (turbo && !profileFailure(turbo)) applyProfile(turbo, true);
+  else toast('Viggle six-step profile unavailable. Check the preset picker.', 'error');
+  mutateRefs({type:'restore', refs:[{path:item.path,name:item.name}]});
+  $('prompt-input').value = $('neg-prompt-input').value = '';
+  inputsChanged();
+  $('editor-panel').scrollIntoView({block:'center'});
 }
 
 function setupActionMenus() {
@@ -6598,6 +7100,8 @@ function setupActionMenus() {
       if (open) {
         popover.classList.remove('hidden');
         trigger.setAttribute('aria-expanded', 'true');
+        positionMenuPopover(trigger, popover);
+        moveMenuFocus(popover, 1, 'start');
       }
       return;
     }
@@ -6639,6 +7143,7 @@ function setupActionMenus() {
       else if (action === 'continue-last') continueFromHere(item, inLightbox, true);
       else if (action === 'variation') imageAction(videoBtn, true);
       else if (action === 'interpolate') openUpscaleDialog(item, null, action);
+      else if (action === 'voice-tools') openUpscaleDialog(item, null, 'voice_replacement');
       else if (action === 'upscale') openUpscaleDialog(item);
       return;
     }
@@ -6650,22 +7155,7 @@ function setupActionMenus() {
       const item = inLightbox ? state.lightboxItem : previewItem;
       closeActionMenus();
       if (!item) return;
-      if (action === 'viggle-turbo') {
-        const model = viggleBase();
-        if (!model) return toast('Qwen Image 2.1 base is unavailable.', 'error');
-        await sendImageToTask(item, 'image', 'AI Edit', 'image_refs', false, true);
-        if (task?.[0] !== 'AI Edit') return;
-        const original = state.attachments;
-        await selectModel(model.model_type);
-        if (state.attachments !== original || state.activeModel !== model.model_type) return;
-        const turbo = profiles().find(p => p.type === 'accelerator profile' && /viggle/i.test(p.name) && p.values.num_inference_steps === 6);
-        if (turbo && !profileFailure(turbo)) applyProfile(turbo, true);
-        else toast('Viggle six-step profile unavailable. Check the preset picker.', 'error');
-        mutateRefs({type:'restore', refs:[{path:item.path,name:item.name}]});
-        $('prompt-input').value = $('neg-prompt-input').value = '';
-        inputsChanged();
-        $('editor-panel').scrollIntoView({block:'center'});
-      }
+      if (action === 'viggle-turbo') await runViggleTurbo(item);
       else if (Object.hasOwn(editTasks, action)) await openEditor(item, action);
       else if (action === 'add-ref') receiveMedia(null, item, 'image_refs', null);
       else if (action === 'edit-refs') sendImageToTask(item, 'image', 'Edit with references', 'image_refs');
@@ -6684,7 +7174,28 @@ function setupActionMenus() {
     if (!e.target.closest('.action-menu')) closeActionMenus();
   });
   document.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape') closeActionMenus();
+    const trigger = e.target.closest('.action-menu .menu-trigger');
+    if (trigger && (e.key === 'ArrowDown' || e.key === 'ArrowUp')) {
+      e.preventDefault();
+      const popover = trigger.closest('.action-menu')?.querySelector('.menu-popover');
+      if (popover?.classList.contains('hidden')) trigger.click();
+      else if (popover) moveMenuFocus(popover, e.key === 'ArrowDown' ? 1 : -1, e.key === 'ArrowDown' ? 'start' : 'end');
+      return;
+    }
+    const popover = e.target.closest('.action-menu .menu-popover');
+    if (!popover || popover.classList.contains('hidden')) return;
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+      e.preventDefault();
+      moveMenuFocus(popover, e.key === 'ArrowDown' ? 1 : -1);
+    } else if (e.key === 'Home' || e.key === 'End') {
+      e.preventDefault();
+      moveMenuFocus(popover, 1, e.key === 'Home' ? 'start' : 'end');
+    } else if (e.key === 'Escape') {
+      e.preventDefault();
+      const btn = popover.closest('.action-menu')?.querySelector('.menu-trigger');
+      closeActionMenus();
+      btn?.focus();
+    }
   });
 }
 
@@ -6804,7 +7315,7 @@ function renderImageWorkflow() {
   const model = getActiveModelRecord();
   const caps = model?.capabilities || {};
   const strength = $('video-edit-mode').value.includes('G');
-  $('video-edit-strength').closest('label').classList.toggle('hidden', name === 'Image to image' && !strength);
+  $('video-edit-strength').closest('label').classList.toggle('hidden', ['Image to image', 'Edit a video'].includes(name) && !strength);
   const guide = {
     'Text to image':'Describe the subject, scene and lighting. Use the generation preset to change speed or quality.',
     'Edit with references':'Add the main image first. Drag the remaining images into prompt order. Some models keep the first image’s proportions.',
@@ -6975,6 +7486,36 @@ function initAudio(schema, profile, snapshot) {
   changeSource();
 }
 
+function syncVideoEditMode() {
+  const name = task?.[0] || '';
+  if (name !== 'Edit a video' && name !== 'Image to image') return;
+  const sel = $('video-edit-mode');
+  const prev = sel.value || sel.dataset.pending || '';
+  const modes = name === 'Image to image'
+    ? (getActiveModelRecord()?.image_edit_modes || [])
+    : (getActiveModelRecord()?.video_edit_modes || []);
+  const fallbackLabel = name === 'Image to image' ? 'Control Image' : 'Control Video';
+  const options = modes.length ? modes : [{ label: fallbackLabel, value: 'V' }];
+  sel.replaceChildren(...options.map(m => new Option(m.label, m.value)));
+  const hasRefs = Boolean(state.attachments.image_refs?.length);
+  const hasUvPair = name !== 'Image to image'
+    && options.some(m => m.value === 'UV')
+    && options.some(m => m.value === 'UVI');
+  const mismatchedPrev = hasUvPair && ((prev === 'UVI' && !hasRefs) || (prev === 'UV' && hasRefs));
+  if (prev && !mismatchedPrev && options.some(m => m.value === prev)) {
+    sel.value = prev;
+    delete sel.dataset.pending;
+  } else if (hasUvPair) {
+    sel.value = hasRefs ? 'UVI' : 'UV';
+    delete sel.dataset.pending;
+  } else {
+    const preferred = name === 'Image to image' ? ['V', 'VG', 'UV'] : ['GV', 'VGI', 'UVI', 'VU', 'VG', 'V'];
+    const def = preferred.find(v => options.some(m => m.value === v));
+    sel.value = def || options[0].value;
+  }
+  $('video-edit-strength-val').textContent = Number($('video-edit-strength').value || 0.75).toFixed(2);
+}
+
 function renderTaskControls() {
   renderPromptHistory();
   const name = task?.[0] || '';
@@ -7017,23 +7558,7 @@ function renderTaskControls() {
   if (editKind()) renderEditor();
 
   if (isEditTask) {
-    const sel = $('video-edit-mode');
-    const prev = sel.value || sel.dataset.pending || '';
-    const modes = name === 'Image to image'
-      ? (getActiveModelRecord()?.image_edit_modes || [])
-      : (getActiveModelRecord()?.video_edit_modes || []);
-    const fallbackLabel = name === 'Image to image' ? 'Control Image' : 'Control Video';
-    const options = modes.length ? modes : [{ label: fallbackLabel, value: 'V' }];
-    sel.replaceChildren(...options.map(m => new Option(m.label, m.value)));
-    if (prev && options.some(m => m.value === prev)) {
-      sel.value = prev;
-      delete sel.dataset.pending;
-    } else {
-      const preferred = name === 'Image to image' ? ['V', 'VG', 'UV'] : ['GV', 'VGI', 'UVI', 'VU', 'VG', 'V'];
-      const def = preferred.find(v => options.some(m => m.value === v));
-      sel.value = def || options[0].value;
-    }
-    $('video-edit-strength-val').textContent = Number($('video-edit-strength').value || 0.75).toFixed(2);
+    syncVideoEditMode();
   }
   renderImageWorkflow();
   if (isOutpaintTask) {
@@ -7211,7 +7736,7 @@ async function sendImageToAiUpscale(item) {
     $('neg-prompt-input').classList.add('hidden');
     $('prompt-input').value = '';
     $('neg-prompt-input').value = '';
-    saveDraft();
+    inputsChanged();
   }
 }
 
@@ -7353,9 +7878,11 @@ function openMediaEditor(item, info, recipe) {
     size();
   }
   for (const [key,axis] of [['width','ow'],['height','oh']]) {
-    ui[key].onchange=()=>change(()=>{
-      if (+ui[key].value>0) setSize(axis,+ui[key].value);
-    });
+    ui[key].onchange=()=>{
+      const raw = Number(ui[key].value);
+      if (Number.isFinite(raw) && raw > 0) change(()=>setSize(axis, raw));
+      else render();
+    };
   }
   ui.lock.onclick=()=>change(()=>{ s.lock=!s.lock; size(); });
   ui.clearSize.onclick=()=>change(()=>{ s.axis=null; s.lock=true; size(); });
@@ -7447,12 +7974,16 @@ function openMediaEditor(item, info, recipe) {
     const label=document.createElement('label'), input=document.createElement('input');
     input.type='number'; input.min='xy'.includes(k)?0:min;
     label.append(name,input); ui.exact.append(label); exact[k]=input;
-    input.onchange=()=>change(()=>{
-      const r=s.rect, value=Math.round(+input.value);
-      if (k==='x') r.x=clamp(value,0,width()-r.w);
-      if (k==='y') r.y=clamp(value,0,height()-r.h);
-      if (k==='w'||k==='h') resize(r,k==='w'?'e':'s',value-r.w,value-r.h);
-    });
+    input.onchange=()=>{
+      const raw = Number(input.value);
+      if (!Number.isFinite(raw)) { render(); return; }
+      change(()=>{
+        const r=s.rect, value=Math.round(raw);
+        if (k==='x') r.x=clamp(value,0,width()-r.w);
+        if (k==='y') r.y=clamp(value,0,height()-r.h);
+        if (k==='w'||k==='h') resize(r,k==='w'?'e':'s',value-r.w,value-r.h);
+      });
+    };
   }
   function resize(r,dir,dx,dy) {
     const west=dir.includes('w'), north=dir.includes('n');
@@ -7610,6 +8141,7 @@ function openMediaEditor(item, info, recipe) {
       if ($('lightbox').open) $('lightbox').close();
       if (video) {
         const job=result.jobs[0];
+        recordLocalJobRecovery(result.jobs, { kind: 'cut', payload: spec, item: { path: item.path, revision: item.revision, name: item.name, kind: item.kind } });
         if (next) cutDestinations.set(job.id,next);
         upsertJob(job);
         const known=state.jobs.find(j=>j.id===job.id);
@@ -7854,7 +8386,9 @@ async function openExport(item, recipe) {
       e.preventDefault();
       run.disabled = true;
       try {
-        const result = await send('export',{preset:select.value,quality:quality.disabled ? null : Number(quality.value)||null});
+        const expSettings = { preset:select.value, quality:quality.disabled ? null : Number(quality.value)||null };
+        const result = await send('export', expSettings);
+        recordLocalJobRecovery(result.jobs, { kind: 'export', payload: { path: item.path, revision: item.revision, ...expSettings }, item: { path: item.path, revision: item.revision, name: item.name, kind: item.kind } });
         for (const job of result.jobs) upsertJob(job);
         dialog.close();
         if ($('lightbox').open) $('lightbox').close();
@@ -7872,7 +8406,8 @@ async function continueCut(job) {
   if (!next || isActiveJob(job)) return;
   cutDestinations.delete(job.id);
   if (job.status !== 'done') return;
-  const name = job.outputs[0].split(/[\/]/).pop();
+  const name = job.outputs?.[0]?.split(/[\\/]/).pop();
+  if (!name) return;
   const {items} = await api('api/gallery?limit=1&q=' + encodeURIComponent(name));
   const item = items.find(i => i.name === name);
   if (!item) return toast('Open the saved video in History to continue.', 'error');
@@ -7950,7 +8485,11 @@ function setupTrim(v,info,item,url,signal,stateNow,change,checkpoint,render) {
   for (const key of ['start','end']) {
     const input=field(key);
     input.max=duration;
-    input.onchange=()=>change(()=>trim(key,+input.value));
+    input.onchange=()=>{
+      const raw = Number(input.value);
+      if (!Number.isFinite(raw)) { render(); return; }
+      change(()=>trim(key, raw));
+    };
     field(key==='start'?'in':'out').onclick=()=>change(()=>trim(key,v.currentTime));
   }
   const at=e=>{
@@ -7991,9 +8530,11 @@ function setupTrim(v,info,item,url,signal,stateNow,change,checkpoint,render) {
   return {
     reset(){setZoom(1); loop.checked=false; seek(0);},
     key(e) {
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
       const k=e.key.toLowerCase();
       if (k==='i'||k==='o') field(k==='i'?'in':'out').click();
       if (!['arrowleft','arrowright','home','end'].includes(k)) return;
+      if (!e.target.closest?.('.me-view, #cut-track, [data-el="timeline"]')) return;
       e.preventDefault();
       const delta=(k==='arrowleft'?-1:1)*(e.shiftKey?10:1);
       const target=t=>k==='home'?0:k==='end'?duration:step(delta,t);
@@ -8274,6 +8815,7 @@ async function continueFromHere(item, fromLightbox, atEnd) {
       rotate:0, flip:false, audio:Boolean(info.audio?.length)};
     const result = await api('api/video/cut', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(spec)});
     const job = result.jobs[0];
+    recordLocalJobRecovery(result.jobs, { kind: 'cut', payload: spec, item: { path: item.path, revision: item.revision, name: item.name, kind: item.kind } });
     cutDestinations.set(job.id, 'extend');
     upsertJob(job);
     const known = state.jobs.find(j => j.id === job.id);
@@ -8344,6 +8886,7 @@ function renderUpscaleOptions(list, preferredProcessId = null, presetParams = nu
     if (!items.length) continue;
     const head = document.createElement('div');
     head.className = 'upscale-group-head';
+    head.setAttribute('role', 'presentation');
     head.textContent = title;
     cards.appendChild(head);
     for (const proc of items) {
@@ -8414,7 +8957,98 @@ function addStreamDetails(item) {
   };
 }
 
+function meshSummaryText(item) {
+  if (item?.kind !== '3d') return '';
+  const m = item.mesh_summary;
+  const parts = [];
+  if (m?.kind === 'splats') {
+    parts.push('Gaussian Splats');
+    if (m.gaussians != null) parts.push(`${Number(m.gaussians).toLocaleString()} gaussians`);
+  } else if (m?.kind === 'mesh') {
+    parts.push('3D Mesh');
+    if (m.faces != null) parts.push(`${Number(m.faces).toLocaleString()} faces`);
+    if (m.vertices != null) parts.push(`${Number(m.vertices).toLocaleString()} vertices`);
+    if (m.textured) parts.push('Textured');
+    if (m.frame_count > 1) parts.push(`${m.frame_count} frames${m.fps ? ` · ${m.fps} fps` : ''}`);
+  } else {
+    parts.push('3D Asset');
+  }
+  if (item.has_cameras) parts.push('Cameras');
+  if (item.size) parts.push(formatBytes(item.size));
+  return parts.join(' · ');
+}
+
+function renderMeshPreview(item, container) {
+  const wrap = document.createElement('div');
+  wrap.className = 'mesh-preview';
+  const stage = document.createElement('div');
+  stage.className = 'mesh-preview-stage';
+  const img = document.createElement('img');
+  img.alt = item.name;
+  img.draggable = false;
+  const status = document.createElement('div');
+  status.className = 'mesh-preview-status muted hidden';
+  stage.append(img, status);
+
+  const bar = document.createElement('div');
+  bar.className = 'mesh-angle-bar';
+  bar.setAttribute('role', 'toolbar');
+  bar.setAttribute('aria-label', '3D view angles');
+  const angles = [];
+  if (item.preview_path) angles.push({ id: 'preview', label: 'Preview' });
+  angles.push(
+    { id: 'front', label: 'Front' },
+    { id: 'three_quarter', label: '3/4' },
+    { id: 'left', label: 'Left' },
+    { id: 'right', label: 'Right' },
+    { id: 'back', label: 'Back' },
+    { id: 'top', label: 'Top' },
+  );
+  const buttons = [];
+  const selectAngle = (id) => {
+    for (const btn of buttons) {
+      const active = btn.dataset.angle === id;
+      btn.classList.toggle('active', active);
+      btn.setAttribute('aria-pressed', String(active));
+    }
+    const nextUrl = id === 'preview' && item.preview_path
+      ? `api/file?path=${encodeURIComponent(item.preview_path)}`
+      : `api/3d/view?path=${encodeURIComponent(item.path)}&revision=${encodeURIComponent(item.revision || '')}&angle=${encodeURIComponent(id)}&resolution=512`;
+    status.textContent = id === 'preview' ? '' : 'Rendering 3D view…';
+    status.classList.toggle('hidden', id === 'preview');
+    img.classList.remove('hidden');
+    img.onload = () => { status.textContent = ''; status.classList.add('hidden'); };
+    img.onerror = () => {
+      img.classList.add('hidden');
+      status.textContent = `3D angle preview unavailable (${item.name}). Use Download to open locally.`;
+      status.classList.remove('hidden');
+    };
+    img.src = nextUrl;
+  };
+  for (const ang of angles) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'small-btn mesh-angle-btn';
+    btn.dataset.angle = ang.id;
+    btn.textContent = ang.label;
+    btn.onclick = () => selectAngle(ang.id);
+    buttons.push(btn);
+    bar.append(btn);
+  }
+  const dl = document.createElement('a');
+  dl.className = 'small-btn';
+  dl.href = `api/file?path=${encodeURIComponent(item.path)}&download=1`;
+  dl.download = item.name;
+  dl.textContent = 'Download';
+  bar.append(dl);
+
+  wrap.append(stage, bar);
+  container.append(wrap);
+  selectAngle(item.preview_path ? 'preview' : 'front');
+}
+
 function videoSummary(item) {
+  if (item?.kind === '3d') return meshSummaryText(item);
   if (item?.kind !== 'video') return '';
   const audio = item.audio_codec === null ? 'No audio' : item.audio_codec;
   return [item.dimensions, item.fps && item.fps + ' fps', item.duration_s && item.duration_s + ' s',
@@ -8422,29 +9056,37 @@ function videoSummary(item) {
 }
 
 async function openUpscaleDialog(item, preset = null, action = 'upscale') {
-  if (!item || !['image', 'video'].includes(item.kind)) return;
+  if (!item || !['image', 'video', 'audio'].includes(item.kind)) return;
   const request = ++processorRequest;
   try {
     const catalog = await api('api/postprocess/catalog', {cache:'no-store'});
     if (request !== processorRequest) return;
     if (catalog.error) return toast(catalog.error, 'error');
     const video = item.kind === 'video';
+    const audio = item.kind === 'audio';
     const available = (catalog[item.kind] || []).filter(p => p.status !== 'disabled');
     const saved = available.find(p => p.id === (preset?.processId || preset?.process_id));
-    const temporal = video && (preset ? saved?.type === 'temporal_upsampling' : action === 'interpolate');
-    const type = temporal ? 'temporal_upsampling' : 'spatial_upsampling';
-    const list = video ? available.filter(p => p.type === type) : available;
-    if (video && preset && !list.includes(saved)) return toast('Saved video processor is unavailable.', 'error');
-    const title = !video ? 'Upscale & Post-Process' : temporal ? 'Interpolate frames' : 'Upscale resolution';
+    const voiceOrSound = video && (preset ? ['voice_replacement', 'soundtrack'].includes(saved?.type) : action === 'voice_replacement');
+    const temporal = video && !voiceOrSound && (preset ? saved?.type === 'temporal_upsampling' : action === 'interpolate');
+    const type = audio ? 'audio_edit' : voiceOrSound ? 'voice_replacement' : temporal ? 'temporal_upsampling' : 'spatial_upsampling';
+    const list = audio
+      ? available
+      : voiceOrSound
+        ? available.filter(p => p.type === 'voice_replacement' || p.type === 'soundtrack')
+        : video
+          ? available.filter(p => p.type === type)
+          : available;
+    if ((video || audio) && preset && !list.includes(saved)) return toast('Saved processor is unavailable.', 'error');
+    const title = audio ? 'Audio tools' : voiceOrSound ? 'Voice & Audio tools' : !video ? 'Upscale & Post-Process' : temporal ? 'Interpolate frames' : 'Upscale resolution';
     if (!list.length) return toast(`No enabled processors for ${title}.`, 'error');
     upscaleTarget = item;
     processorList = list;
-    processorKey = video ? 'video_' + type : 'image';
+    processorKey = audio ? 'audio' : video ? 'video_' + type : 'image';
     $('upscale-form').classList.toggle('video-process', video);
     $('upscale-title').textContent = title;
-    $('processor-filter-label').textContent = video ? 'Hide known downloads' : 'Installed only';
+    $('processor-filter-label').textContent = (video || audio) ? 'Hide known downloads' : 'Installed only';
     const last = loadJson(STORAGE_POSTPROCESS_LAST, {});
-    const previous = last[processorKey] || (video && last.video);
+    const previous = last[processorKey] || (video && !voiceOrSound && last.video);
     const remembered = list.some(p => p.id === previous?.processId) ? previous : null;
     const activePreset = preset || remembered;
     $('processor-search').value = '';
@@ -8476,10 +9118,13 @@ function renderUpscaleParams(list, presetParams = null) {
   updateProcessorOutput();
 }
 
+const AUDIO_PARAM_NAMES = new Set(['audio_media_id', 'voice_sample_media_id', 'voice_sample2_media_id']);
+
 function renderProcessorFields(box, proc, presetParams) {
   box.innerHTML = '';
   for (const param of proc?.parameters || []) {
-    if (param.media_type && param.media_type !== 'image') continue;
+    const isAudioParam = param.media_type === 'audio' || AUDIO_PARAM_NAMES.has(param.name);
+    if (param.media_type && param.media_type !== 'image' && !isAudioParam) continue;
     const presetVal = presetParams && Object.hasOwn(presetParams, param.name) ? presetParams[param.name] : undefined;
     const wrap = document.createElement('label');
     wrap.className = 'field-stack';
@@ -8487,12 +9132,20 @@ function renderProcessorFields(box, proc, presetParams) {
     title.className = 'field-label';
     title.textContent = param.name.replaceAll('_', ' ');
     let input;
-    if (param.media_type === 'image') {
+    if (isAudioParam) {
+      input = document.createElement('input');
+      input.type = 'file';
+      input.accept = uploadExtensions.audio.join(',');
+      input.required = param.required !== false;
+      input.dataset.mediaKind = 'audio';
+      title.textContent += input.required ? ' (required audio)' : ' (optional audio)';
+    } else if (param.media_type === 'image') {
       input = document.createElement('input');
       input.type = 'file';
       input.multiple = param.type === 'array';
       input.accept = uploadExtensions.image.join(',');
       input.required = param.required !== false;
+      input.dataset.mediaKind = 'image';
       title.textContent += input.required ? ' (required)' : ' (optional)';
     } else if (Array.isArray(param.enum) && param.enum.length) {
       input = document.createElement('select');
@@ -8531,11 +9184,11 @@ function renderProcessorFields(box, proc, presetParams) {
 let secondaryChoices = [];
 
 function preparePair(available, type, saved) {
-  const isVideo = upscaleTarget.kind === 'video';
+  const pairable = upscaleTarget.kind === 'video' && ['spatial_upsampling', 'temporal_upsampling'].includes(type);
   const otherType = type === 'temporal_upsampling' ? 'spatial_upsampling' : 'temporal_upsampling';
-  secondaryChoices = isVideo ? available.filter(p => p.type === otherType && p.category !== 'refiner') : [];
+  secondaryChoices = pairable ? available.filter(p => p.type === otherType && p.category !== 'refiner') : [];
   const select = $('pair-select'), toggle = $('pair-toggle');
-  $('pair-row').classList.toggle('hidden', !isVideo);
+  $('pair-row').classList.toggle('hidden', !pairable);
   $('pair-label').textContent = otherType === 'temporal_upsampling' ? 'Also interpolate frames' : 'Also upscale resolution';
   select.replaceChildren(...secondaryChoices.map(p => new Option((p.label || p.id) +
     (p.download_needed === true ? ' · Download' : p.download_needed === false ? ' · Installed' : ' · Unknown'),p.id)));
@@ -8573,6 +9226,12 @@ function updateProcessorOutput() {
   const scale = Number($('upscale-params').querySelector('[data-param-name="multiplier"]')?.value);
   const dims = upscaleTarget?.dimensions?.split('x').map(Number);
   output.textContent = '';
+  if (upscaleTarget.kind === 'audio') {
+    const proc = processorList.find(p => p.id === $('upscale-process').value);
+    $('upscale-run-btn').textContent = proc?.download_needed ? 'Download & run' : 'Run';
+    output.textContent = proc ? `${proc.label || proc.id} · outputs a processed audio copy.` : '';
+    return;
+  }
   if (upscaleTarget.kind === 'video') {
     const proc = processorList.find(p => p.id === $('upscale-process').value);
     const {fps, frames} = upscaleTarget;
@@ -8581,6 +9240,10 @@ function updateProcessorOutput() {
     if (second) $('upscale-desc').textContent = 'WanGP handles both processors. If the combination fails, uncheck the second tool and run separate passes.';
     else $('upscale-desc').textContent = $('upscale-desc').dataset.single || '';
     $('upscale-run-btn').textContent = proc?.download_needed || second?.download_needed ? 'Download & run' : 'Run';
+    if (proc && ['voice_replacement', 'soundtrack'].includes(proc.type)) {
+      output.textContent = `${proc.label || proc.id} · updates the video soundtrack and keeps original video resolution.`;
+      return;
+    }
     if (second) {
       const other = Number($('pair-params').querySelector('[data-param-name="multiplier"]')?.value);
       const [spatial,motion] = proc.type === 'temporal_upsampling' ? [other,scale] : [scale,other];
@@ -8635,7 +9298,9 @@ function processorParameters(box, files) {
       const name = el.dataset.paramName;
       const type = el.dataset.paramType;
       if (el.type === 'file') {
-        for (const file of el.files) files.push({name,file,params});
+        const mediaKind = el.dataset.mediaKind || 'image';
+        const single = !el.multiple;
+        for (const file of el.files) files.push({name, file, params, mediaKind, single});
         continue;
       }
       if (!el.required && el.value === '' && el.type !== 'checkbox') continue;
@@ -8648,6 +9313,20 @@ function processorParameters(box, files) {
 }
 
 function setupUpscaleDialog() {
+  $('audio-enhance-btn').onclick = () => previewItem && openUpscaleDialog(previewItem, null, 'audio_edit');
+  $('lb-audio-tools-btn').onclick = () => state.lightboxItem && openUpscaleDialog(state.lightboxItem, null, 'audio_edit');
+  $('upscale-cards').addEventListener('keydown', (e) => {
+    if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(e.key)) return;
+    const cards = [...$('upscale-cards').querySelectorAll('.upscale-card')].filter(el => !el.classList.contains('hidden'));
+    if (!cards.length) return;
+    e.preventDefault();
+    const cur = cards.indexOf(document.activeElement);
+    const next = e.key === 'Home' ? 0
+      : e.key === 'End' ? cards.length - 1
+      : cur < 0 ? 0 : (cur + (e.key === 'ArrowDown' ? 1 : cards.length - 1)) % cards.length;
+    cards[next].focus();
+    cards[next].click();
+  });
   $('upscale-params').oninput = updateProcessorOutput;
   $('processor-search').oninput = $('processor-installed').onchange = filterProcessors;
   $('upscale-process').onchange = () => {
@@ -8669,29 +9348,40 @@ function setupUpscaleDialog() {
     $('upscale-process').disabled = true;
     $('upscale-cards').inert = $('processor-search').disabled = $('processor-installed').disabled = true;
     try {
-      for (const {name,file,params} of files) {
-        if (uploadKind(file) !== 'image') throw Error('Choose a supported reference image.');
+      for (const {name, file, params, mediaKind = 'image', single = false} of files) {
+        if (uploadKind(file) !== mediaKind) {
+          throw Error(mediaKind === 'audio' ? 'Choose a supported audio file.' : 'Choose a supported reference image.');
+        }
         const body = new FormData();
         body.append('file',file);
         const uploaded = await api('api/upload', {method:'POST',body});
         if (upscaleTarget !== target || !$('upscale-dialog').open) return;
-        (params[name] ??= []).push(uploaded.path);
+        if (single) params[name] = uploaded.path;
+        else (params[name] ??= []).push(uploaded.path);
       }
+      const ppPayload = {
+        path: target.path,
+        revision: target.revision,
+        process_id: processId,
+        parameters: params,
+        ...(secondary ? {secondary} : {}),
+      };
       const res = await api('api/postprocess', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          path: target.path,
-          revision: target.revision,
-          process_id: processId,
-          parameters: params,
-          ...(secondary ? {secondary} : {}),
-        }),
+        body: JSON.stringify(ppPayload),
       });
       const last = loadJson(STORAGE_POSTPROCESS_LAST, {});
       last[key] = { processId, parameters: params };
       if (secondary) last['video_' + second.type] = {processId:second.id,parameters:secondary.parameters};
       saveJson(STORAGE_POSTPROCESS_LAST, last);
+      recordLocalJobRecovery(res.jobs, {
+        kind: 'postprocess',
+        payload: ppPayload,
+        item: { path: target.path, revision: target.revision, name: target.name, kind: target.kind, dimensions: target.dimensions, fps: target.fps, duration_s: target.duration_s, codec: target.codec, audio_codec: target.audio_codec, size: target.size },
+        action: key === 'video_temporal_upsampling' ? 'interpolate' : key === 'video_voice_replacement' ? 'voice_replacement' : key === 'audio' ? 'audio_edit' : 'upscale',
+        preset: { processId, parameters: params, ...(secondary ? { secondary } : {}) },
+      });
       for (const job of res.jobs || []) upsertJob(job);
       $('upscale-dialog').close();
       if ($('lightbox').open) $('lightbox').close();
