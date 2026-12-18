@@ -71,7 +71,7 @@ class StudioBrowserTests(TestCase):
             definitions["music_demo"]["audio_prompt_type_sources"]["selection"].append("1")
             definitions["music_demo"]["custom_settings"] = [
                 dict(id="save_score", type="dropdown", label="Save score", default=0, choices=[("Off", 0), ("ABC", 1)])]
-        if self._testMethodName == "test_audio_switch":
+        if self._testMethodName in ("test_audio_switch", "test_lip_reading_long_chunking_speech_and_dub", "test_lip_reading_phase5_timeline_and_editing", "test_lip_reading_refresh_id_collision_stale_words_and_dub_limits", "test_lip_reading_reorder_selection_and_keyboard_focus", "test_lip_reading_transactional_timestamp_and_blur_first_click", "test_lip_reading_phase7a_multi_speaker_and_dubbing"):
             for key, seconds, strength in (("stable_demo", 60, .9), ("voice_demo", 0, .5)):
                 meta = dict(song, model_type=key, name="Speech" if key == "voice_demo" else "Effects")
                 session.list_model_metadata.return_value.append(meta)
@@ -118,7 +118,11 @@ class StudioBrowserTests(TestCase):
         self.addCleanup(sock.close)
         sock.bind(("127.0.0.1", 0))
         app = create_app(self.service)
-        if self._testMethodName == "test_video_processor_tools":
+        if self._testMethodName == "test_lip_reading_phase7a_multi_speaker_and_dubbing":
+            no_voice = dict(song, model_type="no_voice_demo", name="No Voice Clone", capabilities={"audio_drive": False})
+            session.list_model_metadata.return_value.append(no_voice)
+            definitions["no_voice_demo"] = dict(metadata=no_voice, no_lora=True)
+        if self._testMethodName in ("test_video_processor_tools", "test_lip_reading", "test_lip_reading_audio_download_confirm_and_alternatives", "test_lip_reading_long_chunking_speech_and_dub", "test_lip_reading_phase5_timeline_and_editing", "test_lip_reading_refresh_id_collision_stale_words_and_dub_limits", "test_lip_reading_reorder_selection_and_keyboard_focus", "test_lip_reading_transactional_timestamp_and_blur_first_click", "test_lip_reading_phase7a_multi_speaker_and_dubbing"):
             from fastapi import FastAPI
             mounted = FastAPI()
             mounted.mount("/studio-dev", app)
@@ -204,6 +208,99 @@ class StudioBrowserTests(TestCase):
         page.locator(".model-card", has_text="Download needed").filter(has_text="1.0 GB").first.wait_for()
         self.assertCountEqual(calls, ["missing", "partial"])
         page.keyboard.press("Escape")
+        self.assertFalse(self.errors)
+
+    def test_download_sizes_everywhere(self):
+        page = self.page
+        model_calls = []
+
+        def reply_model(route):
+            mt = route.request.url.split("/")[-2]
+            model_calls.append(mt)
+            size = 2 * (2**30) if mt == "missing_active" else 3 * (2**30)
+            route.fulfill(json={"model_type": mt, "download_size_bytes": size})
+
+        self.session.list_loras.return_value = {"loras": []}
+        self.session.get_model_settings.return_value = {
+            "settings": [{"id": "preset:Download Preset.json", "type": "accelerator profile"}],
+            "content": {"activated_loras": ["https://example.org/turbo.safetensors"], "loras_multipliers": "1.0"},
+        }
+        page.route("**/api/models/*/download-size", reply_model)
+        page.route("**/api/models/*/presets/**/download-size", lambda route: route.fulfill(
+            json={"model_type": "demo", "preset_id": "preset:Download Preset.json", "download_size_bytes": 512 * (1024**2)}
+        ))
+        page.route("**/api/postprocess/catalog", lambda route: route.fulfill(json={
+            "image": [{
+                "id": "seedvr2_test", "label": "SeedVR2 3B", "type": "spatial_upsampling",
+                "status": "enabled", "parameters": [], "download_needed": True, "download_size_bytes": None,
+            }],
+            "video": [], "audio": [], "error": None,
+        }))
+        page.route("**/api/postprocess/image/seedvr2_test/download-size", lambda route: route.fulfill(
+            json={"kind": "image", "process_id": "seedvr2_test", "download_size_bytes": 1536 * (1024**2)}
+        ))
+
+        page.evaluate("""() => {
+          const demo = state.models.find(m => m.model_type === 'demo');
+          const schema = state.schemas.get('demo');
+          for (const extra of [
+            {...demo, model_type: 'missing_active', name: 'Missing Active', family: 'AlphaFamily', family_label: 'AlphaFamily', availability: {status: 'missing'}},
+            {...demo, model_type: 'beta_ok', name: 'Beta OK', family: 'BetaFamily', family_label: 'BetaFamily', availability: {status: 'available'}},
+            {...demo, model_type: 'collapsed_missing', name: 'Collapsed Missing', family: 'ZebraFamily', family_label: 'ZebraFamily', availability: {status: 'missing'}},
+          ]) {
+            state.models.push(extra);
+            state.schemas.set(extra.model_type, structuredClone(schema));
+          }
+          schema.presets.push({
+            id: 'preset:Download Preset.json',
+            name: 'Download Preset',
+            type: 'accelerator profile',
+            values: {},
+            files: [{file: 'turbo_lora.safetensors', multiplier: '1.0', status: 'download', url: 'https://example.org/turbo.safetensors'}],
+            prompts: {},
+          });
+        }""")
+
+        # 1) Active model bar fetches and shows size without opening the model picker.
+        page.evaluate("selectModel('missing_active')")
+        page.wait_for_function("$('active-model-meta').textContent.includes('Download needed · 2.0 GB')")
+        self.assertIn("missing_active", model_calls)
+
+        # 2) Collapsed model family loads download size when expanded.
+        page.evaluate("selectModel('demo')")
+        page.click("#model-picker-btn")
+        page.uncheck("#installed")
+        self.assertNotIn("collapsed_missing", model_calls)
+        zebra_group = page.locator("#model-list details.model-group", has_text="ZebraFamily")
+        zebra_group.locator("summary").click()
+        zebra_group.locator(".model-card", has_text="Download needed · 3.0 GB").wait_for()
+        page.keyboard.press("Escape")
+
+        # 3) Postprocess / Upscale dialog fetches and displays size on badge and run button.
+        page.locator(".media-card", has_text="first.png").click()
+        # Clicking an already selected card opens the Lightbox.
+        if page.locator("#lightbox").is_visible():
+            page.keyboard.press("Escape")
+        page.locator("#image-enhance-menu .menu-trigger").click()
+        page.locator("#image-enhance-menu [data-image-action='upscale']").click()
+        page.wait_for_function("$('upscale-dialog').open")
+        page.locator("#upscale-cards .upscale-download", has_text="1.5 GB").wait_for()
+        page.wait_for_function("$('upscale-run-btn').textContent.includes('1.5 GB')")
+        page.keyboard.press("Escape")
+        page.wait_for_function("!$('upscale-dialog').open")
+
+        # 4) Preset download size shows in Preset Browser, Profile Bar, and Generate confirmation dialog.
+        page.click("#profile-open")
+        page.locator("#profile-list .profile-pick", has_text="Download Preset").filter(has_text="512 MB").wait_for()
+        page.locator("#profile-list .profile-pick", has_text="Download Preset").click()
+        page.click("#apply-profile")
+        page.wait_for_function("$('profile-state').textContent.includes('Download needed · 512 MB')")
+        page.fill("#prompt-input", "test download prompt")
+        page.click("#generate-btn")
+        page.locator("#studio-prompt-dialog").wait_for(state="visible")
+        self.assertIn("512 MB", page.locator("#studio-dialog-message").text_content())
+        page.click("#studio-dialog-cancel")
+        page.wait_for_function("!$('studio-prompt-dialog').open")
         self.assertFalse(self.errors)
 
     def test_editor_outpaint_directions(self):
@@ -501,6 +598,1476 @@ class StudioBrowserTests(TestCase):
             page.click("#crop-save-btn")
         self.assertEqual(repeated.value.request.post_data_json, spec)
         self.assertTrue(repeated.value.ok)
+        self.assertFalse(self.errors)
+
+    @patch("plugins.studio.lipread_jobs.readiness", return_value={"ready": True, "device": "CPU"})
+    @patch("plugins.studio.lipread_jobs.worker")
+    def test_lip_reading(self, worker, readiness):
+        from threading import Event
+        page = self.page
+        path = Path(self.service.outputs_dir()) / "speaker.mp4"
+        path.write_bytes(encode_video([Image.new("RGB", (160, 96), "blue") for _ in range(18)],
+                                      6, lambda: False).video)
+        box = [.2, .1, .4, .7]
+        hold = None
+        entered = None
+
+        def simulate(spec, update, cancel):
+            if spec["preview"]:
+                return {"boxes": [box]}
+            if hold is not None and not hold.is_set():
+                update(dict(stage="Tracking face"))
+                entered.set()
+                hold.wait(5)
+            return {"result": dict(start_ms=spec["start_ms"], end_ms=spec["end_ms"],
+                                   estimated_transcript="Estimate", face_coverage=.95, elapsed_s=1)}
+        worker.side_effect = simulate
+        page.goto(page.url + "studio-dev/")
+        self.assertEqual(page.locator("#lip-open").count(), 0)
+        card = page.locator(".media-card", has_text=path.name)
+        card.press("Enter")
+        page.click("#lb-video-tools-menu .menu-trigger")
+        page.click('#lb-video-tools-menu [data-video-action="lipread"]')
+        page.locator("#lip-run:enabled").wait_for()
+        # Cancel and retry flow.
+        track = page.locator("#lip-track")
+        track.scroll_into_view_if_needed()
+        rect = track.bounding_box()
+        y = rect["y"] + rect["height"] / 2
+        page.mouse.move(rect["x"] + rect["width"] * .8, y)
+        page.mouse.down()
+        page.mouse.move(rect["x"] + rect["width"] * .2, y, steps=4)
+        page.mouse.up()
+        self.assertAlmostEqual(float(page.input_value("#lip-in")), .6, delta=.01)
+        self.assertAlmostEqual(float(page.input_value("#lip-out")), 2.4, delta=.01)
+        for edge, factor in (("start", .1), ("end", -.1)):
+            grip = page.locator("#lip-" + edge)
+            grip.hover()
+            bounds = grip.bounding_box()
+            page.mouse.down()
+            page.mouse.move(bounds["x"] + bounds["width"]/2 + factor * rect["width"], y, steps=4)
+            page.mouse.up()
+        self.assertAlmostEqual(float(page.input_value("#lip-in")), .9, delta=.02)
+        self.assertAlmostEqual(float(page.input_value("#lip-out")), 2.1, delta=.02)
+        page.locator("#lip-start").press("ArrowRight")
+        start = round(float(page.input_value("#lip-in")) * 1000)
+        end = round(float(page.input_value("#lip-out")) * 1000)
+        self.assertAlmostEqual(start, 940, delta=20)
+        page.click("#lip-play")
+        page.wait_for_function("document.querySelector('#lip-video').paused && document.querySelector('#lip-video').currentTime >= 2")
+        hold, entered = Event(), Event()
+        with page.expect_request("**/api/video/lipread") as analysis:
+            page.click("#lip-run")
+        self.assertTrue(entered.wait(5))
+        self.assertEqual(analysis.value.post_data_json["start_ms"], start)
+        self.assertEqual(analysis.value.post_data_json["end_ms"], end)
+        self.assertEqual(worker.call_args.args[0]["start_ms"], start)
+        self.assertEqual(worker.call_args.args[0]["end_ms"], end)
+        self.assertTrue(page.is_disabled("#lip-start"))
+        page.locator("#lip-cancel:enabled").wait_for()
+        page.click("#lip-cancel")
+        hold.set()
+        page.wait_for_function("document.querySelector('#lip-cancel').hidden")
+        self.assertIn("cancelled", page.inner_text("#lip-message").lower())
+        hold = None
+
+        page.click("#lip-reset")
+        page.wait_for_function("document.querySelector('#lip-video').currentTime === 0")
+        page.fill("#lip-out", "0.2")
+        self.assertTrue(page.is_disabled("#lip-run"))
+        page.fill("#lip-out", "1.25")
+        page.click("#lip-select")
+        page.locator("#lip-boxes button").press("Enter")
+        with page.expect_request("**/api/video/lipread") as req:
+            page.click("#lip-run")
+        page.locator("#lip-rows textarea").wait_for()
+        self.assertEqual(req.value.post_data_json["speaker"]["box"], box)
+        self.assertEqual(worker.call_args.args[0]["end_ms"], 1250)
+        self.assertEqual(worker.call_args.args[0]["revision"], str(path.stat().st_mtime_ns))
+        page.fill("#lip-rows textarea", "Corrected")
+        page.click("#lip-next")
+        page.click("#lip-run")
+        page.locator("#lip-rows textarea").nth(1).wait_for()
+        self.assertIsNone(worker.call_args.args[0]["speaker"])
+        self.assertEqual(page.locator("#lip-clips .lr-clip").count(), 2)
+        page.locator("#lip-end").press("ArrowLeft")
+        page.click("#lip-preview")
+        self.assertIn("00:00:03,000", page.inner_text("#lip-subtitles"))
+        page.click("#lip-edit")
+        page.click("#lip-export summary")
+        page.click("#lip-copy")
+        for kind, expected in (("txt", "Corrected\nEstimate\n"), ("srt",
+                "1\n00:00:00,000 --> 00:00:01,250\nCorrected\n\n2\n00:00:01,250 --> 00:00:03,000\nEstimate\n")):
+            page.click("#lip-export summary")
+            with page.expect_download() as download:
+                page.click("#lip-" + kind)
+            self.assertEqual(download.value.path().read_text(encoding="utf8"), expected)
+        for theme in ("light", "dark"):
+            page.evaluate(f"document.documentElement.dataset.theme = '{theme}'")
+            for width in (390, 1366):
+                page.set_viewport_size({"width": width, "height": 800})
+                self.assertTrue(page.locator("#lip-dialog .lr-body").evaluate("d=>d.scrollWidth<=d.clientWidth"))
+        page.click("#lip-close")
+        page.keyboard.press("Escape")
+        card.click(button="right")
+        self.history_action("Lip Reading")
+        page.locator("#lip-rows textarea").nth(1).wait_for()
+        page.click("#lip-close")
+        card.click()
+        if page.locator("#lightbox").is_visible():
+            page.keyboard.press("Escape")
+        page.click("#video-enhance-menu .menu-trigger")
+        trigger_id = "lipread-trigger"
+        page.evaluate(f"document.querySelector('#video-enhance-menu [data-video-action=\"lipread\"]').id = '{trigger_id}'")
+        page.click(f"#{trigger_id}")
+        page.locator("#lip-run:enabled").wait_for()
+        self.assertEqual(page.locator("#lip-rows textarea").first.input_value(), "Corrected")
+        page.click("#lip-close")
+        self.assertTrue(page.evaluate("document.activeElement && document.activeElement.isConnected"))
+        self.assertFalse(self.errors)
+
+    @patch("plugins.studio.lipread_jobs.readiness")
+    @patch("plugins.studio.lipread_jobs.worker")
+    def test_lip_reading_audio_download_confirm_and_alternatives(self, worker, readiness):
+        page = self.page
+        silent = Path(self.service.outputs_dir()) / "silent.mp4"
+        silent.write_bytes(encode_video([Image.new("RGB", (160, 96), "blue") for _ in range(18)],
+                                        6, lambda: False).video)
+        talk = Path(self.service.outputs_dir()) / "talk.mp4"
+        talk.write_bytes(silent.read_bytes())
+
+        audio_ready = False
+        resume_setup = threading.Event()
+        resume_setup.set()
+
+        def get_status():
+            return {
+                "ready": True,
+                "missing": [],
+                "language": "English",
+                "device": "CPU",
+                "min_ms": 520,
+                "max_ms": 16000,
+                "modes": {
+                    "lip": {"label": "Lip motion only", "ready": True, "missing": [], "download_bytes": 0},
+                    "audio": {
+                        "label": "Audio only (Whisper)",
+                        "ready": audio_ready,
+                        "missing": [] if audio_ready else ["Whisper processor"],
+                        "download_bytes": 0 if audio_ready else 3500000,
+                        "reuses_local_weights": True,
+                    },
+                    "audiovisual": {
+                        "label": "Audio with face tracking",
+                        "ready": audio_ready,
+                        "missing": [] if audio_ready else ["Whisper processor"],
+                        "download_bytes": 0 if audio_ready else 3500000,
+                        "reuses_local_weights": True,
+                    },
+                },
+                "languages": [
+                    {"code": "auto", "label": "Auto-detect"},
+                    {"code": "en", "label": "English"},
+                    {"code": "ar", "label": "Arabic"},
+                ],
+            }
+
+        readiness.side_effect = get_status
+
+        def simulate(spec, update, cancel):
+            nonlocal audio_ready
+            if spec.get("setup_target") == "audio":
+                update({"stage": "Downloading Whisper processor"})
+                resume_setup.wait(12)
+                audio_ready = True
+                return {"result": {"setup_target": "audio", "ready": True}}
+            return {
+                "result": {
+                    "start_ms": spec["start_ms"],
+                    "end_ms": spec["end_ms"],
+                    "estimated_transcript": "Primary transcript",
+                    "alternatives": ["Second candidate", "Third candidate"],
+                    "mode": spec.get("mode", "lip"),
+                    "language": spec.get("language", "auto"),
+                    "face_coverage": None,
+                    "elapsed_s": 0.4,
+                }
+            }
+
+        worker.side_effect = simulate
+
+        def fake_inspect(path, revision, size):
+            has_audio = path.name == "talk.mp4"
+            return {
+                "video": {"duration": "3.0"},
+                "audio": [{"codec_type": "audio"}] if has_audio else [],
+                "display_size": [160, 96],
+            }
+
+        with patch("plugins.studio.service.inspect_video", side_effect=fake_inspect):
+            page.goto(page.url + "studio-dev/")
+            # 1) Silent video disables audio modes.
+            page.locator(".media-card", has_text="silent.mp4").press("Enter")
+            page.click("#lb-video-tools-menu .menu-trigger")
+            page.click('#lb-video-tools-menu [data-video-action="lipread"]')
+            page.locator("#lip-run:enabled").wait_for()
+            page.wait_for_function("document.querySelector('#lip-mode-note').textContent.includes('Silent video')")
+            self.assertTrue(page.locator('#lip-mode option[value="audio"]').is_disabled())
+            page.click("#lip-close")
+            page.keyboard.press("Escape")
+
+            # 2) Audio video enables audio modes + language, prompts to download when missing, then runs with Arabic.
+            page.locator(".media-card", has_text="talk.mp4").press("Enter")
+            page.click("#lb-video-tools-menu .menu-trigger")
+            page.click('#lb-video-tools-menu [data-video-action="lipread"]')
+            page.locator("#lip-run:enabled").wait_for()
+            page.wait_for_function("!document.querySelector('#lip-mode option[value=\"audio\"]').disabled")
+            page.click('[data-lr-mode="audio"]')
+            page.select_option("#lip-lang", "ar")
+            self.assertTrue(page.is_disabled("#lip-select"))
+            page.click("#lip-run")
+            page.locator("#lip-download-dialog[open]").wait_for()
+            self.assertIn("Whisper processor", page.inner_text("#lip-dl-body"))
+            with page.expect_request("**/api/video/lipread") as req:
+                page.click("#lip-dl-confirm")
+            page.locator("#lip-rows textarea").wait_for()
+            self.assertEqual(req.value.post_data_json["mode"], "audio")
+            self.assertEqual(req.value.post_data_json["language"], "ar")
+            self.assertEqual(page.locator("#lip-rows textarea").input_value(), "Primary transcript")
+            page.locator("#lip-rows .lr-alt", has_text="Second candidate").click()
+            self.assertEqual(page.locator("#lip-rows textarea").input_value(), "Second candidate")
+            page.click('[data-lr-mode="audiovisual"]')
+            self.assertIn("whole soundtrack", page.inner_text("#lip-mode-note"))
+            self.assertIn("cannot isolate", page.inner_text("#lip-mode-note"))
+            self.assertIn("Whisper", page.inner_text("#lip-device"))
+            # A setup record has no source revision. Reopening must resume setup
+            # polling without passing the record through transcript completion.
+            page.once("dialog", lambda dlg: dlg.accept())
+            page.click("#lip-close")
+            audio_ready = False
+            resume_setup.clear()
+            page.click("#lb-video-tools-menu .menu-trigger")
+            page.click('#lb-video-tools-menu [data-video-action="lipread"]')
+            page.locator("#lip-run:enabled").wait_for()
+            page.click('[data-lr-mode="audio"]')
+            page.once("dialog", lambda dlg: dlg.accept())
+            page.click("#lip-run")
+            page.click("#lip-dl-confirm")
+            page.locator("#lip-cancel:enabled").wait_for()
+            page.once("dialog", lambda dlg: dlg.accept())
+            page.click("#lip-close")
+            page.reload()
+            page.locator(".media-card", has_text="talk.mp4").press("Enter")
+            page.click("#lb-video-tools-menu .menu-trigger")
+            page.click('#lb-video-tools-menu [data-video-action="lipread"]')
+            page.locator("#lip-cancel:enabled").wait_for()
+            resume_setup.set()
+            page.locator("#lip-run:enabled").wait_for()
+            self.assertIn("Model ready", page.inner_text("#lip-message"))
+            self.assertEqual(page.locator("#lip-rows textarea").input_value(), "Second candidate")
+            self.assertFalse(self.errors)
+
+    @patch("plugins.studio.lipread_jobs.readiness", return_value={
+        "ready": True, "missing": [], "language": "English", "device": "CPU",
+        "min_ms": 520, "max_ms": 600000, "chunk_ms": 16000,
+        "modes": {
+            "lip": {"label": "Lip motion only", "ready": True, "missing": [], "download_bytes": 0},
+            "audio": {"label": "Audio only (Whisper)", "ready": True, "missing": [], "download_bytes": 0},
+            "audiovisual": {"label": "Audio with face tracking", "ready": True, "missing": [], "download_bytes": 0},
+        },
+        "languages": [{"code": "auto", "label": "Auto-detect"}, {"code": "en", "label": "English"}],
+    })
+    @patch("plugins.studio.lipread_jobs.worker")
+    def test_lip_reading_long_chunking_speech_and_dub(self, worker, readiness):
+        page = self.page
+        long_path = Path(self.service.outputs_dir()) / "long_clip.mp4"
+        long_path.write_bytes(encode_video([Image.new("RGB", (64, 48), "blue") for _ in range(150)],
+                                           6, lambda: False).video)
+
+        def simulate(spec, update, cancel):
+            return {
+                "result": {
+                    "start_ms": spec["start_ms"],
+                    "end_ms": spec["end_ms"],
+                    "estimated_transcript": "Part one. Part two.",
+                    "cues": [
+                        {"start_ms": 0, "end_ms": 12500, "estimated_transcript": "Part one.", "alternatives": [], "track": [], "face_coverage": 1.0},
+                        {"start_ms": 12500, "end_ms": spec["end_ms"], "estimated_transcript": "Part two.", "alternatives": [], "track": [], "face_coverage": 1.0},
+                    ],
+                    "face_coverage": 1.0,
+                    "elapsed_s": 1.2,
+                }
+            }
+
+        worker.side_effect = simulate
+        page.goto(page.url + "studio-dev/")
+        # Simulate a container with 9 ms of audio after the last video frame.
+        page.route("**/api/video/lipread/probe", lambda route: route.fulfill(
+            json={"duration_ms": 24991, "has_audio": False, "display_size": [64, 48]}))
+        page.locator(".media-card", has_text=long_path.name).press("Enter")
+        page.click("#lb-video-tools-menu .menu-trigger")
+        page.click('#lb-video-tools-menu [data-video-action="lipread"]')
+        page.locator("#lip-run:enabled").wait_for()
+        self.assertEqual(page.input_value("#lip-out"), "24.991")
+        self.assertIn("2 chunks", page.inner_text("#lip-length"))
+        page.click("#lip-run")
+        page.locator("#lip-rows textarea").nth(1).wait_for()
+        self.assertIn("2 subtitles", page.inner_text("#lip-message"))
+        self.assertEqual(worker.call_args.args[0]["end_ms"], 24991)
+
+        # Reanalysis cannot erase the first cue when only the second was readable.
+        partial = simulate(worker.call_args.args[0], None, None)["result"]
+        partial["cues"] = partial["cues"][1:]
+        partial["warnings"] = ["Skipped 0.000–12.500 s"]
+        worker.side_effect = None
+        worker.return_value = {"result": partial}
+        page.once("dialog", lambda dialog: dialog.accept())
+        page.click("#lip-run")
+        page.locator("#lip-message", has_text="Skipped").wait_for()
+        self.assertEqual(page.locator("#lip-rows textarea").count(), 2)
+        self.assertEqual(page.locator("#lip-rows textarea").first.input_value(), "Part one.")
+
+        # Test Dub video... dialog submission.
+        page.click("#lip-dub-open")
+        page.locator("#lip-dub-dialog[open]").wait_for()
+        page.route("**/api/video/lipread/dub", lambda route: route.fulfill(
+            json={"jobs": [{"id": "dub1", "status": "done", "media_type": "video", "task_name": "Dub video", "prompt": "Part one.", "outputs": []}]}
+        ))
+        with page.expect_request("**/api/video/lipread/dub") as dub_req:
+            page.click("#lip-dub-run")
+        page.wait_for_function("!document.querySelector('#lip-dialog').open")
+        payload = dub_req.value.post_data_json
+        self.assertEqual(payload["model_type"], "voice_demo")
+        self.assertEqual(len(payload["cues"]), 2)
+        self.assertTrue(payload["attach_subtitles"])
+
+        # Reopen draft from History card menu and test Send to Speech.
+        if page.locator("#lightbox").is_visible():
+            page.click('[data-close-dialog="lightbox"]')
+        page.locator(".media-card", has_text=long_path.name).click(button="right")
+        self.history_action("Lip Reading")
+        page.locator("#lip-rows textarea").nth(1).wait_for()
+        page.click("#lip-export summary")
+        page.click("#lip-to-speech")
+        page.wait_for_function("!document.querySelector('#lip-dialog').open")
+        self.assertEqual(page.evaluate("state.mode"), "speech")
+        self.assertEqual(page.input_value("#prompt-input"), "Part one.\nPart two.")
+        self.assertFalse(self.errors)
+
+    @patch("plugins.studio.lipread_jobs.readiness", return_value={
+        "ready": True, "missing": [], "language": "English", "device": "CPU",
+        "min_ms": 520, "max_ms": 600000, "chunk_ms": 16000,
+        "modes": {
+            "lip": {"label": "Lip motion only", "ready": True, "missing": [], "download_bytes": 0},
+            "audio": {"label": "Audio only (Whisper)", "ready": True, "missing": [], "download_bytes": 0},
+            "audiovisual": {"label": "Audio + Lips", "ready": True, "missing": [], "download_bytes": 0},
+        },
+        "languages": [{"code": "auto", "label": "Auto-detect"}, {"code": "en", "label": "English"}],
+    })
+    @patch("plugins.studio.lipread_jobs.worker")
+    def test_lip_reading_phase5_timeline_and_editing(self, worker, readiness):
+        page = self.page
+        vid = Path(self.service.outputs_dir()) / "phase5.mp4"
+        vid.write_bytes(encode_video([Image.new("RGB", (128, 72), "blue") for _ in range(36)],
+                                     6, lambda: False).video)  # 6.0 s
+
+        worker.return_value = {
+            "result": {
+                "start_ms": 0,
+                "end_ms": 6000,
+                "estimated_transcript": "First hello world. Second phrase here.",
+                "cues": [
+                    {
+                        "start_ms": 200, "end_ms": 2600,
+                        "estimated_transcript": "First hello world.",
+                        "alternatives": [], "track": [], "face_coverage": 1.0,
+                        "timing_source": "whisper_word",
+                        "words": [
+                            {"text": "First", "start_ms": 200, "end_ms": 900},
+                            {"text": "hello", "start_ms": 950, "end_ms": 1700},
+                            {"text": "world.", "start_ms": 1750, "end_ms": 2550},
+                        ],
+                    },
+                    {
+                        "start_ms": 3000, "end_ms": 5600,
+                        "estimated_transcript": "Second phrase here.",
+                        "alternatives": [], "track": [], "face_coverage": 1.0,
+                        "timing_source": "whisper_word",
+                        "words": [
+                            {"text": "Second", "start_ms": 3000, "end_ms": 3800},
+                            {"text": "phrase", "start_ms": 3850, "end_ms": 4700},
+                            {"text": "here.", "start_ms": 4750, "end_ms": 5550},
+                        ],
+                    },
+                ],
+                "face_coverage": 1.0,
+                "elapsed_s": 0.5,
+            }
+        }
+
+        page.goto(page.url + "studio-dev/")
+        page.locator(".media-card", has_text=vid.name).press("Enter")
+        page.click("#lb-video-tools-menu .menu-trigger")
+        page.click('#lb-video-tools-menu [data-video-action="lipread"]')
+        page.locator("#lip-run:enabled").wait_for()
+        # Narrow analysis selection so we can verify subtitle edits never mutate it.
+        page.fill("#lip-in", "1.000")
+        page.fill("#lip-out", "5.000")
+        page.click("#lip-run")
+        page.locator("#lip-rows textarea").nth(1).wait_for()
+        self.assertEqual(page.locator("#lip-clips .lr-clip").count(), 2)
+        self.assertIn("Timed", page.inner_text("#lip-rows .lr-timing >> nth=0"))
+
+        # 1) Zoom in & horizontal scroll, then Fit.
+        page.click("#lip-zoom-in")
+        self.assertNotEqual(page.inner_text("#lip-zoom-level"), "1×")
+        self.assertGreater(
+            page.locator("#lip-lanes-inner").evaluate("el => el.getBoundingClientRect().width"),
+            page.locator("#lip-lanes-scroll").evaluate("el => el.clientWidth"),
+        )
+        page.click("#lip-zoom-fit")
+        self.assertEqual(page.inner_text("#lip-zoom-level"), "1×")
+
+        # 2) Nudge first subtitle block right; neighbor bound clamps 0.200 + 0.500 -> 0.600 (3.000 - 2.400) without moving analysis range.
+        clip0 = page.locator("#lip-clips .lr-clip").first
+        clip0.click()
+        self.assertEqual(clip0.get_attribute("aria-selected"), "true")
+        clip0.press("Shift+ArrowRight")
+        self.assertEqual(page.input_value("#lip-in"), "1.000")
+        self.assertEqual(page.input_value("#lip-out"), "5.000")
+        self.assertEqual(page.locator("#lip-rows input >> nth=0").input_value(), "0.600")
+
+        # Undo restores 0.200, Redo re-applies 0.600, Undo restores 0.200.
+        page.click("#lip-undo")
+        self.assertEqual(page.locator("#lip-rows input >> nth=0").input_value(), "0.200")
+        page.click("#lip-redo")
+        self.assertEqual(page.locator("#lip-rows input >> nth=0").input_value(), "0.600")
+        page.click("#lip-undo")
+        self.assertEqual(page.locator("#lip-rows input >> nth=0").input_value(), "0.200")
+
+        # Pointer drag on right resize handle groups multiple moves into one undo operation.
+        handle_r = clip0.locator(".lr-clip-r")
+        box = handle_r.bounding_box()
+        page.mouse.move(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
+        page.mouse.down()
+        page.mouse.move(box["x"] - 30, box["y"] + box["height"] / 2, steps=5)
+        page.mouse.up()
+        resized_end = float(page.locator("#lip-rows input >> nth=1").input_value())
+        self.assertLess(resized_end, 2.600)
+        page.click("#lip-undo")
+        self.assertEqual(page.locator("#lip-rows input >> nth=1").input_value(), "2.600")
+
+        # 3) Split selected cue at text cursor (after "First"), then Merge next back.
+        ta0 = page.locator("#lip-rows textarea").first
+        ta0.click()
+        page.evaluate("document.querySelector('#lip-rows textarea').setSelectionRange(5, 5)")
+        ta0.dispatch_event("select")
+        page.click("#lip-split")
+        self.assertEqual(page.locator("#lip-rows textarea").count(), 3)
+        self.assertEqual(page.locator("#lip-rows textarea").nth(0).input_value(), "First")
+        self.assertEqual(page.locator("#lip-rows textarea").nth(1).input_value(), "hello world.")
+
+        page.click("#lip-merge-prev")
+        self.assertEqual(page.locator("#lip-rows textarea").count(), 2)
+        self.assertEqual(page.locator("#lip-rows textarea").first.input_value(), "First hello world.")
+
+        # 4) Delete second cue, Add a cue at playhead (0.000 -> wait: seek to 4.000 first), then Undo/export/dub.
+        page.locator("#lip-clips .lr-clip").nth(1).click()
+        page.click("#lip-delete")
+        self.assertEqual(page.locator("#lip-rows textarea").count(), 1)
+        page.evaluate("document.querySelector('#lip-video').currentTime = 3.5")
+        page.click("#lip-add")
+        self.assertEqual(page.locator("#lip-rows textarea").count(), 2)
+        page.locator("#lip-rows textarea").nth(1).fill("Added phrase")
+
+        # Verify SRT export + dubbing payload reflect edited cues.
+        page.click("#lip-export summary")
+        with page.expect_download() as dl:
+            page.click("#lip-srt")
+        srt_text = dl.value.path().read_text(encoding="utf8")
+        self.assertIn("First hello world.", srt_text)
+        self.assertIn("Added phrase", srt_text)
+
+        page.click("#lip-dub-open")
+        page.locator("#lip-dub-dialog[open]").wait_for()
+        page.route("**/api/video/lipread/dub", lambda route: route.fulfill(
+            json={"jobs": [{"id": "dub5", "status": "done", "media_type": "video", "task_name": "Dub video", "prompt": "First hello world.", "outputs": []}]}
+        ))
+        with page.expect_request("**/api/video/lipread/dub") as dub_req:
+            page.click("#lip-dub-run")
+        page.wait_for_function("!document.querySelector('#lip-dialog').open")
+        dub_cues = dub_req.value.post_data_json["cues"]
+        self.assertEqual(len(dub_cues), 2)
+        self.assertEqual(dub_cues[1]["text"], "Added phrase")
+
+        # Desktop & narrow layout overflow check.
+        page.click('[data-close-dialog="lightbox"]') if page.locator("#lightbox").is_visible() else None
+        page.locator(".media-card", has_text=vid.name).click(button="right")
+        self.history_action("Lip Reading")
+        page.locator("#lip-rows textarea").nth(1).wait_for()
+        for width in (390, 1366):
+            page.set_viewport_size({"width": width, "height": 800})
+            self.assertTrue(page.locator("#lip-dialog .lr-body").evaluate("d=>d.scrollWidth<=d.clientWidth"))
+        self.assertFalse(self.errors)
+
+    @patch("plugins.studio.lipread_jobs.readiness")
+    @patch("plugins.studio.lipread_jobs.worker")
+    def test_lip_reading_refresh_id_collision_stale_words_and_dub_limits(self, worker, readiness):
+        from threading import Event
+        page = self.page
+        vid = Path(self.service.outputs_dir()) / "refresh_bug.mp4"
+        vid.write_bytes(encode_video([Image.new("RGB", (128, 72), "navy") for _ in range(36)],
+                                     6, lambda: False).video)
+
+        max_dub = 600
+
+        def get_status():
+            return {
+                "ready": True, "missing": [], "language": "English", "device": "CPU",
+                "min_ms": 520, "max_ms": 600000, "chunk_ms": 16000, "max_dub_cues": max_dub,
+                "modes": {
+                    "lip": {"label": "Lip motion only", "ready": True, "missing": [], "download_bytes": 0},
+                    "audio": {"label": "Audio only (Whisper)", "ready": True, "missing": [], "download_bytes": 0},
+                    "audiovisual": {"label": "Audio with face tracking", "ready": True, "missing": [], "download_bytes": 0},
+                },
+                "languages": [{"code": "auto", "label": "Auto-detect"}, {"code": "en", "label": "English"}],
+            }
+
+        readiness.side_effect = get_status
+        worker.return_value = {
+            "result": {
+                "start_ms": 0, "end_ms": 6000,
+                "estimated_transcript": "Alpha beta gamma. Second subtitle.",
+                "cues": [
+                    {
+                        "start_ms": 0, "end_ms": 2800,
+                        "estimated_transcript": "Alpha beta gamma.",
+                        "alternatives": [], "track": [], "face_coverage": 1.0,
+                        "timing_source": "whisper_word",
+                        "words": [
+                            {"text": "Alpha", "start_ms": 0, "end_ms": 400},
+                            {"text": "beta", "start_ms": 420, "end_ms": 900},
+                            {"text": "gamma.", "start_ms": 950, "end_ms": 2750},
+                        ],
+                    },
+                    {
+                        "start_ms": 3000, "end_ms": 5800,
+                        "estimated_transcript": "Second subtitle.",
+                        "alternatives": [], "track": [], "face_coverage": 1.0,
+                        "timing_source": "whisper_word",
+                        "words": [
+                            {"text": "Second", "start_ms": 3000, "end_ms": 4300},
+                            {"text": "subtitle.", "start_ms": 4350, "end_ms": 5750},
+                        ],
+                    },
+                ],
+                "face_coverage": 1.0, "elapsed_s": 0.4,
+            }
+        }
+
+        # Finding 1 exact reproducer: generate 2 subtitles -> refresh browser -> reopen -> split 1st -> delete newly selected -> 2 remain.
+        page.goto(page.url + "studio-dev/")
+        page.locator(".media-card", has_text=vid.name).press("Enter")
+        page.click("#lb-video-tools-menu .menu-trigger")
+        page.click('#lb-video-tools-menu [data-video-action="lipread"]')
+        page.locator("#lip-run:enabled").wait_for()
+        page.click("#lip-run")
+        page.locator("#lip-rows textarea").nth(1).wait_for()
+        page.click("#lip-export summary")
+        with page.expect_download():
+            page.click("#lip-txt")  # Clear dirty flag before reload.
+
+        page.reload()
+        page.wait_for_function("window.state?.schemas.has('demo') && document.querySelectorAll('.media-card').length >= 1")
+        page.locator(".media-card", has_text=vid.name).click(button="right")
+        self.history_action("Lip Reading")
+        page.locator("#lip-rows textarea").nth(1).wait_for()
+
+        page.click("#lip-split")
+        self.assertEqual(page.locator("#lip-rows textarea").count(), 3)
+        page.click("#lip-delete")
+        self.assertEqual(page.locator("#lip-rows textarea").count(), 2)
+        self.assertEqual(page.locator("#lip-rows textarea").nth(0).input_value(), "Alpha beta")
+        self.assertEqual(page.locator("#lip-rows textarea").nth(1).input_value(), "Second subtitle.")
+
+        # Undo restores the split second half cleanly; then Undo again restores pre-split 2 cues.
+        page.click("#lip-undo")
+        self.assertEqual(page.locator("#lip-rows textarea").count(), 3)
+        page.click("#lip-undo")
+        self.assertEqual(page.locator("#lip-rows textarea").count(), 2)
+        self.assertEqual(page.locator("#lip-rows textarea").nth(0).input_value(), "Alpha beta gamma.")
+        self.assertEqual(page.inner_text("#lip-rows .lr-timing >> nth=0"), "Timed")
+
+        # Finding 4: changing text to same word count invalidates stale word timestamps & updates badge immediately.
+        ta0 = page.locator("#lip-rows textarea").first
+        ta0.fill("One two three.")
+        self.assertEqual(page.inner_text("#lip-rows .lr-timing >> nth=0"), "Edited")
+        ta0.blur()
+        # Because stale word timestamps (which ended word 2 at 900ms) were cleared, midpoint proportional split (~1400ms) is used!
+        page.evaluate("const t = document.querySelector('#lip-rows textarea'); t.focus(); t.setSelectionRange(7, 7); t.dispatchEvent(new Event('select'));")
+        page.click("#lip-split")
+        self.assertEqual(page.locator("#lip-rows textarea").count(), 3)
+        self.assertGreater(float(page.locator("#lip-rows input >> nth=1").input_value()), 1.0)
+        page.click("#lip-undo")  # back to 2 cues ("One two three." Edited)
+        page.click("#lip-undo")  # back to original "Alpha beta gamma." Timed
+        self.assertEqual(page.locator("#lip-rows textarea").nth(0).input_value(), "Alpha beta gamma.")
+        self.assertEqual(page.inner_text("#lip-rows .lr-timing >> nth=0"), "Timed")
+
+        # Finding 5: Dubbing count display & over-limit validation without truncating.
+        page.click("#lip-dub-open")
+        page.locator("#lip-dub-dialog[open]").wait_for()
+        self.assertEqual(page.inner_text("#lip-dub-count"), "2 / 600 subtitles")
+        self.assertFalse(page.is_disabled("#lip-dub-run"))
+        page.click("#lip-dub-cancel")
+
+        max_dub = 1
+        page.once("dialog", lambda d: d.accept())
+        page.click("#lip-close")
+        page.wait_for_function("!document.querySelector('#lip-dialog').open")
+        page.locator(".media-card", has_text=vid.name).click(button="right")
+        self.history_action("Lip Reading")
+        page.locator("#lip-run:enabled").wait_for()
+        page.click("#lip-dub-open")
+        page.locator("#lip-dub-dialog[open]").wait_for()
+        self.assertEqual(page.inner_text("#lip-dub-count"), "2 / 1 subtitles")
+        self.assertTrue(page.is_disabled("#lip-dub-run"))
+        self.assertIn("at most 1", page.inner_text("#lip-dub-msg"))
+        page.click("#lip-dub-cancel")
+        max_dub = 600
+
+        # Finding 8: Shortcuts ignored while analysis job is running.
+        hold, entered = Event(), Event()
+        def block(spec, update, cancel):
+            update({"stage": "Tracking face"})
+            entered.set()
+            hold.wait(5)
+            return worker.return_value
+        worker.side_effect = block
+        page.once("dialog", lambda d: d.accept())
+        page.click("#lip-run")
+        self.assertTrue(entered.wait(5))
+        page.locator("#lip-dialog").press("s")
+        self.assertEqual(page.locator("#lip-rows textarea").count(), 2)
+        page.click("#lip-cancel")
+        hold.set()
+        page.wait_for_function("document.querySelector('#lip-cancel').hidden")
+        self.assertFalse(self.errors)
+
+    @patch("plugins.studio.lipread_jobs.readiness", return_value={
+        "ready": True, "missing": [], "language": "English", "device": "CPU",
+        "min_ms": 520, "max_ms": 600000, "chunk_ms": 16000, "max_dub_cues": 600,
+        "modes": {
+            "lip": {"label": "Lip motion only", "ready": True, "missing": [], "download_bytes": 0},
+            "audio": {"label": "Audio only (Whisper)", "ready": True, "missing": [], "download_bytes": 0},
+            "audiovisual": {"label": "Audio + Lips", "ready": True, "missing": [], "download_bytes": 0},
+        },
+        "languages": [{"code": "auto", "label": "Auto-detect"}, {"code": "en", "label": "English"}],
+    })
+    @patch("plugins.studio.lipread_jobs.worker")
+    def test_lip_reading_reorder_selection_and_keyboard_focus(self, worker, readiness):
+        page = self.page
+        vid = Path(self.service.outputs_dir()) / "phase5_reorder_focus.mp4"
+        vid.write_bytes(encode_video([Image.new("RGB", (128, 72), "purple") for _ in range(36)],
+                                     6, lambda: False).video)  # 6.000 s
+
+        worker.return_value = {
+            "result": {
+                "start_ms": 0, "end_ms": 6000,
+                "estimated_transcript": "First hello world. Second phrase here.",
+                "cues": [
+                    {
+                        "start_ms": 200, "end_ms": 2600,
+                        "estimated_transcript": "First hello world.",
+                        "alternatives": [], "track": [], "face_coverage": 1.0,
+                        "timing_source": "whisper_word",
+                        "words": [
+                            {"text": "First", "start_ms": 200, "end_ms": 900},
+                            {"text": "hello", "start_ms": 950, "end_ms": 1700},
+                            {"text": "world.", "start_ms": 1750, "end_ms": 2550},
+                        ],
+                    },
+                    {
+                        "start_ms": 3000, "end_ms": 5600,
+                        "estimated_transcript": "Second phrase here.",
+                        "alternatives": [], "track": [], "face_coverage": 1.0,
+                        "timing_source": "whisper_word",
+                        "words": [
+                            {"text": "Second", "start_ms": 3000, "end_ms": 3800},
+                            {"text": "phrase", "start_ms": 3850, "end_ms": 4700},
+                            {"text": "here.", "start_ms": 4750, "end_ms": 5550},
+                        ],
+                    },
+                ],
+                "face_coverage": 1.0, "elapsed_s": 0.4,
+            }
+        }
+
+        page.goto(page.url + "studio-dev/")
+        page.locator(".media-card", has_text=vid.name).press("Enter")
+        page.click("#lb-video-tools-menu .menu-trigger")
+        page.click('#lb-video-tools-menu [data-video-action="lipread"]')
+        page.locator("#lip-run:enabled").wait_for()
+        page.fill("#lip-in", "1.000")
+        page.fill("#lip-out", "5.000")
+        page.click("#lip-run")
+        page.locator("#lip-rows textarea").nth(1).wait_for()
+
+        # BUG 2 reproduction: focus clip once, use page.keyboard.press() repeatedly without refocusing.
+        clip0 = page.locator("#lip-clips .lr-clip").first
+        cue0_id = clip0.get_attribute("data-cue-id")
+        self.assertTrue(cue0_id)
+        clip0.focus()
+        self.assertEqual(page.evaluate("document.activeElement?.dataset?.cueId"), cue0_id)
+
+        page.keyboard.press("ArrowRight")
+        self.assertEqual(page.locator("#lip-rows input >> nth=0").input_value(), "0.240")
+        self.assertEqual(page.evaluate("document.activeElement?.dataset?.cueId"), cue0_id)
+        self.assertEqual(page.inner_text("#lip-rows .lr-timing >> nth=0"), "Edited")
+
+        page.keyboard.press("ArrowRight")
+        self.assertEqual(page.locator("#lip-rows input >> nth=0").input_value(), "0.280")
+        self.assertEqual(page.evaluate("document.activeElement?.dataset?.cueId"), cue0_id)
+
+        # Shift+ArrowRight (+500ms, clamped by 3.000 neighbor -> 0.600) + Alt modifiers for end.
+        page.keyboard.press("Shift+ArrowRight")
+        self.assertEqual(page.locator("#lip-rows input >> nth=0").input_value(), "0.600")
+        self.assertEqual(page.locator("#lip-rows input >> nth=1").input_value(), "3.000")
+        self.assertEqual(page.evaluate("document.activeElement?.dataset?.cueId"), cue0_id)
+
+        page.keyboard.press("Alt+ArrowLeft")
+        self.assertEqual(page.locator("#lip-rows input >> nth=1").input_value(), "2.960")
+        self.assertEqual(page.evaluate("document.activeElement?.dataset?.cueId"), cue0_id)
+
+        page.keyboard.press("Alt+Shift+ArrowLeft")
+        self.assertEqual(page.locator("#lip-rows input >> nth=1").input_value(), "2.460")
+        self.assertEqual(page.evaluate("document.activeElement?.dataset?.cueId"), cue0_id)
+
+        # Zoom in and scroll horizontally, focus clip once, then repeated keyboard presses keep zoom, scroll, and focus.
+        page.click("#lip-zoom-in")
+        page.click("#lip-zoom-in")
+        page.evaluate("document.querySelector('#lip-lanes-scroll').scrollLeft = 40")
+        zoom_before = page.inner_text("#lip-zoom-level")
+        scroll_before = page.evaluate("document.querySelector('#lip-lanes-scroll').scrollLeft")
+        clip0.focus()
+        page.keyboard.press("ArrowLeft")
+        self.assertEqual(page.locator("#lip-rows input >> nth=0").input_value(), "0.560")
+        self.assertEqual(page.evaluate("document.activeElement?.dataset?.cueId"), cue0_id)
+        page.keyboard.press("ArrowLeft")
+        self.assertEqual(page.locator("#lip-rows input >> nth=0").input_value(), "0.520")
+        self.assertEqual(page.inner_text("#lip-zoom-level"), zoom_before)
+        self.assertEqual(page.evaluate("document.querySelector('#lip-lanes-scroll').scrollLeft"), scroll_before)
+        self.assertEqual(page.evaluate("document.activeElement?.dataset?.cueId"), cue0_id)
+
+        # Space toggles/plays the focused subtitle, Undo/Redo restore 0.200–2.600 with focus preserved.
+        page.keyboard.press(" ")
+        self.assertFalse(page.evaluate("document.querySelector('#lip-video').paused"))
+        page.evaluate("document.querySelector('#lip-video').pause()")
+        for _ in range(7):
+            page.keyboard.press("Control+z")
+        self.assertEqual(page.locator("#lip-rows input >> nth=0").input_value(), "0.200")
+        self.assertEqual(page.locator("#lip-rows input >> nth=1").input_value(), "2.600")
+        self.assertEqual(page.evaluate("document.activeElement?.dataset?.cueId"), cue0_id)
+        self.assertEqual(page.inner_text("#lip-rows .lr-timing >> nth=0"), "Timed")
+        page.keyboard.press("Control+y")
+        self.assertEqual(page.locator("#lip-rows input >> nth=0").input_value(), "0.240")
+        self.assertEqual(page.evaluate("document.activeElement?.dataset?.cueId"), cue0_id)
+        page.keyboard.press("Control+z")
+        self.assertEqual(page.locator("#lip-rows input >> nth=0").input_value(), "0.200")
+        self.assertEqual(page.input_value("#lip-in"), "1.000")
+        self.assertEqual(page.input_value("#lip-out"), "5.000")
+        page.click("#lip-zoom-fit")
+
+        # BUG 1 reproduction: edit first cue to 5.650–6.000 (after second cue 3.000–5.600).
+        start0 = page.locator("#lip-rows article").nth(0).locator("input").nth(0)
+        start0.click()
+        start0.fill("5.650")
+        # Incomplete pair (5.650 > 2.600) flags invalid without reordering #lip-rows yet.
+        self.assertEqual(start0.get_attribute("aria-invalid"), "true")
+        self.assertEqual(page.locator("#lip-rows textarea").nth(0).input_value(), "First hello world.")
+
+        # Tab stays inside the same cue's end input; filling 6.000 makes the pair valid.
+        page.keyboard.press("Tab")
+        self.assertEqual(page.evaluate("document.activeElement?.getAttribute('aria-label')"), "Cue end seconds")
+        page.keyboard.type("6.000")
+
+        # Click the first chronological subtitle block on timeline ("Second phrase here.").
+        first_clip = page.locator("#lip-clips .lr-clip").first
+        self.assertIn("Second phrase here.", first_clip.inner_text())
+        first_clip.click()
+
+        # Both timeline AND transcript must highlight "Second phrase here." and be in chronological order.
+        self.assertEqual(page.locator("#lip-rows textarea").nth(0).input_value(), "Second phrase here.")
+        self.assertEqual(page.locator("#lip-rows textarea").nth(1).input_value(), "First hello world.")
+        self.assertEqual(page.locator("#lip-clips .lr-clip[aria-selected='true']").count(), 1)
+        self.assertIn("Second phrase here.", page.locator("#lip-clips .lr-clip[aria-selected='true']").inner_text())
+        self.assertEqual(page.locator("#lip-rows article.lr-selected").count(), 1)
+        self.assertEqual(page.locator("#lip-rows article.lr-selected textarea").input_value(), "Second phrase here.")
+        self.assertEqual(
+            page.locator("#lip-clips .lr-clip[aria-selected='true']").get_attribute("data-cue-id"),
+            page.locator("#lip-rows article.lr-selected").get_attribute("data-cue-id"),
+        )
+
+        # Pressing Delete removes "Second phrase here.", leaving "First hello world." (5.650–6.000).
+        page.click("#lip-delete")
+        self.assertEqual(page.locator("#lip-rows textarea").count(), 1)
+        self.assertEqual(page.locator("#lip-rows textarea").first.input_value(), "First hello world.")
+        self.assertEqual(page.locator("#lip-rows input >> nth=0").input_value(), "5.650")
+        self.assertEqual(page.locator("#lip-rows input >> nth=1").input_value(), "6.000")
+
+        # Undo restores both in chronological order; Redo deletes Second again; Undo restores both.
+        page.click("#lip-undo")
+        self.assertEqual(page.locator("#lip-rows textarea").count(), 2)
+        self.assertEqual(page.locator("#lip-rows textarea").nth(0).input_value(), "Second phrase here.")
+        self.assertEqual(page.locator("#lip-rows textarea").nth(1).input_value(), "First hello world.")
+        page.click("#lip-redo")
+        self.assertEqual(page.locator("#lip-rows textarea").count(), 1)
+        page.click("#lip-undo")
+        self.assertEqual(page.locator("#lip-rows textarea").count(), 2)
+
+        # Invalid overlap recovery: typing overlapping end time on row 0 reverts on blur.
+        end_row0 = page.locator("#lip-rows article").nth(0).locator("input").nth(1)
+        end_row0.click()
+        end_row0.fill("5.800")
+        self.assertEqual(end_row0.get_attribute("aria-invalid"), "true")
+        end_row0.blur()
+        self.assertEqual(end_row0.input_value(), "5.600")
+        self.assertIn("reverted", page.inner_text("#lip-message").lower())
+
+        # Playback highlighting matches exact IDs after reordering.
+        page.evaluate("const v = document.querySelector('#lip-video'); v.currentTime = 3.5; v.dispatchEvent(new Event('timeupdate'));")
+        self.assertEqual(page.locator("#lip-rows article.lr-current textarea").input_value(), "Second phrase here.")
+        page.evaluate("const v = document.querySelector('#lip-video'); v.currentTime = 5.8; v.dispatchEvent(new Event('timeupdate'));")
+        self.assertEqual(page.locator("#lip-rows article.lr-current textarea").input_value(), "First hello world.")
+
+        # Chronological TXT export, SRT export, Send to Speech, and Dubbing payload after reordering.
+        for kind, expected in (
+            ("txt", "Second phrase here.\nFirst hello world.\n"),
+            ("srt", "1\n00:00:03,000 --> 00:00:05,600\nSecond phrase here.\n\n2\n00:00:05,650 --> 00:00:06,000\nFirst hello world.\n"),
+        ):
+            page.click("#lip-export summary")
+            with page.expect_download() as dl:
+                page.click("#lip-" + kind)
+            self.assertEqual(dl.value.path().read_text(encoding="utf8"), expected)
+
+        page.click("#lip-dub-open")
+        page.locator("#lip-dub-dialog[open]").wait_for()
+        page.route("**/api/video/lipread/dub", lambda route: route.fulfill(
+            json={"jobs": [{"id": "dub-reordered", "status": "done", "media_type": "video", "task_name": "Dub video", "prompt": "Second phrase here.", "outputs": []}]}
+        ))
+        with page.expect_request("**/api/video/lipread/dub") as dub_req:
+            page.click("#lip-dub-run")
+        page.wait_for_function("!document.querySelector('#lip-dialog').open")
+        dub_cues = dub_req.value.post_data_json["cues"]
+        self.assertEqual([c["text"] for c in dub_cues], ["Second phrase here.", "First hello world."])
+        self.assertEqual(dub_cues[0]["start_ms"], 3000)
+        self.assertEqual(dub_cues[1]["start_ms"], 5650)
+
+        # Verify Send to Speech and sessionStorage draft restoration + themes/widths.
+        page.reload()
+        page.wait_for_function("window.state?.schemas.has('demo') && document.querySelectorAll('.media-card').length >= 1")
+        page.locator(".media-card", has_text=vid.name).click(button="right")
+        self.history_action("Lip Reading")
+        page.locator("#lip-rows textarea").nth(1).wait_for()
+        self.assertEqual(page.locator("#lip-rows textarea").nth(0).input_value(), "Second phrase here.")
+        self.assertEqual(page.locator("#lip-rows textarea").nth(1).input_value(), "First hello world.")
+        self.assertEqual(page.input_value("#lip-in"), "1.000")
+        self.assertEqual(page.input_value("#lip-out"), "5.000")
+        for theme in ("light", "dark"):
+            page.evaluate(f"document.documentElement.dataset.theme = '{theme}'")
+            for width in (390, 1366):
+                page.set_viewport_size({"width": width, "height": 800})
+                self.assertTrue(page.locator("#lip-dialog .lr-body").evaluate("d=>d.scrollWidth<=d.clientWidth"))
+        # Accurate subtitle selection & delete even when two cues have duplicate transcript text.
+        page.locator("#lip-rows textarea").nth(0).fill("Same text")
+        page.locator("#lip-rows textarea").nth(1).fill("Same text")
+        page.locator("#lip-clips .lr-clip").nth(1).click()
+        clip1_id = page.locator("#lip-clips .lr-clip").nth(1).get_attribute("data-cue-id")
+        self.assertEqual(page.locator("#lip-rows article.lr-selected").get_attribute("data-cue-id"), clip1_id)
+        page.click("#lip-delete")
+        self.assertEqual(page.locator("#lip-rows textarea").count(), 1)
+        self.assertEqual(float(page.locator("#lip-rows input >> nth=0").input_value()), 3.000)
+        page.click("#lip-undo")  # restore deleted 2nd duplicate
+        page.click("#lip-undo")  # restore First hello world.
+        page.click("#lip-undo")  # restore Second phrase here.
+
+        page.click("#lip-export summary")
+        page.click("#lip-to-speech")
+        page.wait_for_function("!document.querySelector('#lip-dialog').open")
+        self.assertEqual(page.input_value("#prompt-input"), "Second phrase here.\nFirst hello world.")
+        self.assertFalse(self.errors)
+
+    @patch("plugins.studio.lipread_jobs.readiness", return_value={
+        "ready": True, "missing": [], "language": "English", "device": "CPU",
+        "min_ms": 520, "max_ms": 600000, "chunk_ms": 16000, "max_dub_cues": 600,
+        "modes": {
+            "lip": {"label": "Lip motion only", "ready": True, "missing": [], "download_bytes": 0},
+            "audio": {"label": "Audio only (Whisper)", "ready": True, "missing": [], "download_bytes": 0},
+            "audiovisual": {"label": "Audio + Lips", "ready": True, "missing": [], "download_bytes": 0},
+        },
+        "languages": [{"code": "auto", "label": "Auto-detect"}, {"code": "en", "label": "English"}],
+    })
+    @patch("plugins.studio.lipread_jobs.worker")
+    def test_lip_reading_transactional_timestamp_and_blur_first_click(self, worker, readiness):
+        page = self.page
+        vid = Path(self.service.outputs_dir()) / "txn_blur_clip.mp4"
+        vid.write_bytes(encode_video([Image.new("RGB", (128, 72), "teal") for _ in range(36)],
+                                     6, lambda: False).video)  # 6.000 s
+
+        worker.return_value = {
+            "result": {
+                "start_ms": 0, "end_ms": 6000,
+                "estimated_transcript": "Alpha beta gamma. Second cue.",
+                "cues": [
+                    {
+                        "start_ms": 200, "end_ms": 2600,
+                        "estimated_transcript": "Alpha beta gamma.",
+                        "alternatives": [], "track": [], "face_coverage": 1.0,
+                        "timing_source": "whisper_word",
+                        "words": [
+                            {"text": "Alpha", "start_ms": 200, "end_ms": 400},
+                            {"text": "beta", "start_ms": 420, "end_ms": 900},
+                            {"text": "gamma.", "start_ms": 950, "end_ms": 2550},
+                        ],
+                    },
+                    {
+                        "start_ms": 3000, "end_ms": 5600,
+                        "estimated_transcript": "Second cue.",
+                        "alternatives": [], "track": [], "face_coverage": 1.0,
+                        "timing_source": "whisper_word",
+                        "words": [
+                            {"text": "Second", "start_ms": 3000, "end_ms": 4100},
+                            {"text": "cue.", "start_ms": 4150, "end_ms": 5550},
+                        ],
+                    },
+                ],
+                "face_coverage": 1.0, "elapsed_s": 0.4,
+            }
+        }
+
+        page.goto(page.url + "studio-dev/")
+        page.locator(".media-card", has_text=vid.name).press("Enter")
+        page.click("#lb-video-tools-menu .menu-trigger")
+        page.click('#lb-video-tools-menu [data-video-action="lipread"]')
+        page.locator("#lip-run:enabled").wait_for()
+        page.click("#lip-run")
+        page.locator("#lip-rows textarea").nth(1).wait_for()
+
+        # Export TXT once so dirty starts false before transactional timestamp checks.
+        page.click("#lip-export summary")
+        with page.expect_download():
+            page.click("#lip-txt")
+
+        # 1A) Transactional rollback on invalid timestamp after intermediate valid keystroke.
+        end0 = page.locator("#lip-rows article").nth(0).locator("input").nth(1)
+        end0.click()
+        page.keyboard.press("Control+a")
+        page.keyboard.type("1.800")  # Intermediate valid value -> badge becomes Edited.
+        self.assertEqual(page.inner_text("#lip-rows .lr-timing >> nth=0"), "Edited")
+        page.keyboard.press("Control+a")
+        page.keyboard.type("5.800")  # Now invalid (overlaps cue 2: 3.000..5.600).
+        self.assertEqual(end0.get_attribute("aria-invalid"), "true")
+        end0.blur()
+
+        # Must restore complete original 2.600, Timed badge, and original word timestamps (not 1.800 / Edited), with no extra undo entry.
+        self.assertEqual(end0.input_value(), "2.600")
+        self.assertEqual(page.inner_text("#lip-rows .lr-timing >> nth=0"), "Timed")
+        page.click("#lip-undo")
+        self.assertEqual(page.locator("#lip-rows textarea").count(), 0)
+        page.click("#lip-redo")
+        page.locator("#lip-rows textarea").nth(1).wait_for()
+        # Verify restored word timestamps drive split boundary (~0.925 <= 1.0s rather than 1.4s midpoint).
+        page.evaluate("const t = document.querySelector('#lip-rows textarea'); t.focus(); t.setSelectionRange(10, 10); t.dispatchEvent(new Event('select'));")
+        page.click("#lip-split")
+        self.assertEqual(page.locator("#lip-rows textarea").count(), 3)
+        self.assertLessEqual(float(page.locator("#lip-rows article").nth(0).locator("input").nth(1).input_value()), 1.0)
+        page.click("#lip-undo")
+        self.assertEqual(page.locator("#lip-rows textarea").count(), 2)
+        self.assertEqual(page.inner_text("#lip-rows .lr-timing >> nth=0"), "Timed")
+
+        # 1B) Escape after intermediate valid keystrokes restores original value, badge, and words.
+        end0 = page.locator("#lip-rows article").nth(0).locator("input").nth(1)
+        end0.click()
+        page.keyboard.press("Control+a")
+        page.keyboard.type("1.900")
+        self.assertEqual(page.inner_text("#lip-rows .lr-timing >> nth=0"), "Edited")
+        page.keyboard.press("Escape")
+        self.assertEqual(end0.input_value(), "2.600")
+        self.assertEqual(page.inner_text("#lip-rows .lr-timing >> nth=0"), "Timed")
+        end0.blur()
+        self.assertEqual(end0.input_value(), "2.600")
+        self.assertEqual(page.inner_text("#lip-rows .lr-timing >> nth=0"), "Timed")
+        page.click("#lip-undo")
+        self.assertEqual(page.locator("#lip-rows textarea").count(), 0)
+        page.click("#lip-redo")
+        page.locator("#lip-rows textarea").nth(1).wait_for()
+        end0 = page.locator("#lip-rows article").nth(0).locator("input").nth(1)
+
+        # 2A) First click on Play cue button of cue 2 during cue 1 timestamp blur preserves DOM & executes Play.
+        page.evaluate("""() => {
+            const rows = document.querySelectorAll('#lip-rows article');
+            window._row0Ref = rows[0];
+            window._row1Ref = rows[1];
+        }""")
+        end0.click()
+        page.keyboard.press("Control+a")
+        page.keyboard.type("2.200")
+        page.locator("#lip-rows article").nth(1).get_by_label("Play cue").click()
+        self.assertFalse(page.evaluate("document.querySelector('#lip-video').paused"))
+        self.assertGreaterEqual(page.evaluate("document.querySelector('#lip-video').currentTime"), 2.9)
+        self.assertEqual(page.locator("#lip-rows article").nth(0).locator("input").nth(1).input_value(), "2.200")
+        self.assertTrue(page.evaluate("document.querySelectorAll('#lip-rows article')[1] === window._row1Ref"))
+        page.evaluate("document.querySelector('#lip-video').pause()")
+
+        # 2B) Sequential reordering edit (5.650-6.000) + immediate first click on cue 2 Remove button!
+        start0 = page.locator("#lip-rows article").nth(0).locator("input").nth(0)
+        start0.click()
+        page.keyboard.press("Control+a")
+        page.keyboard.type("5.650")
+        page.keyboard.press("Tab")
+        page.keyboard.type("6.000")
+        page.once("dialog", lambda d: d.accept())
+        page.locator("#lip-rows article").nth(1).get_by_label("Remove cue").click()
+        self.assertEqual(page.locator("#lip-rows textarea").count(), 1)
+        self.assertEqual(page.locator("#lip-rows textarea").first.input_value(), "Alpha beta gamma.")
+        self.assertEqual(page.locator("#lip-rows input >> nth=0").input_value(), "5.650")
+        self.assertEqual(page.locator("#lip-rows input >> nth=1").input_value(), "6.000")
+
+        # Undo removal -> restores both in chronological order [Second cue. (3.0..5.6), Alpha beta gamma. (5.65..6.0)].
+        page.click("#lip-undo")
+        self.assertEqual(page.locator("#lip-rows textarea").count(), 2)
+        self.assertEqual(page.locator("#lip-rows textarea").nth(0).input_value(), "Second cue.")
+        self.assertEqual(page.locator("#lip-rows textarea").nth(1).input_value(), "Alpha beta gamma.")
+
+        # 2C) Reorder cue 0 back before cue 1, blur via Enter -> moves existing DOM node without recreating row 1!
+        page.evaluate("""() => {
+            const rows = document.querySelectorAll('#lip-rows article');
+            window._alphaRef = rows[1];
+            window._secondRef = rows[0];
+        }""")
+        alpha_start = page.locator("#lip-rows article").nth(1).locator("input").nth(0)
+        alpha_start.click()
+        page.keyboard.press("Control+a")
+        page.keyboard.type("0.400")
+        page.keyboard.press("Tab")
+        page.keyboard.type("2.200")
+        page.keyboard.press("Enter")
+        self.assertEqual(page.locator("#lip-rows textarea").nth(0).input_value(), "Alpha beta gamma.")
+        self.assertTrue(page.evaluate("document.querySelectorAll('#lip-rows article')[0] === window._alphaRef"))
+        self.assertTrue(page.evaluate("document.querySelectorAll('#lip-rows article')[1] === window._secondRef"))
+
+        # 2D) Edit cue 0 start -> immediate click on cue 1 textarea + type works on first click.
+        page.locator("#lip-rows article").nth(0).locator("input").nth(0).click()
+        page.keyboard.press("Control+a")
+        page.keyboard.type("0.350")
+        page.locator("#lip-rows article").nth(1).locator("textarea").click()
+        page.keyboard.press("End")
+        page.keyboard.type(" Edited!")
+        self.assertEqual(page.locator("#lip-rows textarea").nth(0).input_value(), "Alpha beta gamma.")
+        self.assertEqual(page.locator("#lip-rows textarea").nth(1).input_value(), "Second cue. Edited!")
+        self.assertEqual(page.locator("#lip-rows article").nth(0).locator("input").nth(0).input_value(), "0.350")
+        self.assertFalse(self.errors)
+
+    @patch("plugins.studio.lipread_jobs.readiness", return_value={
+        "ready": True, "missing": [], "language": "English", "device": "CPU",
+        "min_ms": 520, "max_ms": 600000, "chunk_ms": 16000, "max_dub_cues": 600,
+        "modes": {
+            "lip": {"label": "Lip motion only", "ready": True, "missing": [], "download_bytes": 0},
+            "audio": {"label": "Audio only (Whisper)", "ready": True, "missing": [], "download_bytes": 0},
+            "audiovisual": {"label": "Audio with face tracking", "ready": True, "missing": [], "download_bytes": 0},
+        },
+        "languages": [{"code": "auto", "label": "Auto-detect"}, {"code": "en", "label": "English"}],
+    })
+    @patch("plugins.studio.lipread_jobs.worker")
+    def test_lip_reading_phase7a_multi_speaker_and_dubbing(self, worker, _readiness):
+        import io
+        import json
+        import threading
+        import wave
+        import numpy as np
+
+        page = self.page
+        vid = Path(self.service.outputs_dir()) / "duo.mp4"
+        vid.write_bytes(encode_video([Image.new("RGB", (160, 96), "navy") for _ in range(48)], 8, lambda: False).video)
+
+        def make_wav_bytes():
+            buf = io.BytesIO()
+            with wave.open(buf, "wb") as wav:
+                wav.setnchannels(1)
+                wav.setsampwidth(2)
+                wav.setframerate(16000)
+                wav.writeframes((np.zeros(8000, dtype=np.int16)).tobytes())
+            return buf.getvalue()
+
+        calls = []
+        alice_gate = threading.Event()
+        alice_started = threading.Event()
+        fail_next_call = {"flag": False}
+
+        def fake_worker(spec, update, cancel):
+            if spec.get("preview"):
+                return {"boxes": [[0.1, 0.2, 0.2, 0.3], [0.65, 0.2, 0.2, 0.3]]}
+            calls.append(dict(spec))
+            mode = spec.get("mode", "lip")
+            if spec.get("pause_for_switch"):
+                alice_started.set()
+                alice_gate.wait(5)
+            # Detect Alice vs Bob via anchor box x position or explicit trigger
+            box_x = ((spec.get("speaker") or {}).get("box") or [0.5])[0]
+            if box_x < 0.4:
+                if len(calls) == 1:
+                    alice_started.set()
+                    alice_gate.wait(5)
+                if fail_next_call["flag"]:
+                    fail_next_call["flag"] = False
+                    raise RuntimeError("Face tracking lost in section")
+                return {
+                    "result": {
+                        "start_ms": spec["start_ms"],
+                        "end_ms": spec["end_ms"],
+                        "mode": mode,
+                        "cues": [
+                            {
+                                "start_ms": spec["start_ms"],
+                                "end_ms": min(spec["end_ms"], spec["start_ms"] + 2200),
+                                "estimated_transcript": "Alice greets first",
+                                "timing_source": "visual_estimated",
+                                "track": [[0.1, 0.2, 0.2, 0.3]] * 30,
+                            },
+                            {
+                                "start_ms": spec["start_ms"] + 2400,
+                                "end_ms": spec["end_ms"],
+                                "estimated_transcript": "Alice continues speaking",
+                                "timing_source": "visual_estimated",
+                                "track": [[0.12, 0.2, 0.2, 0.3]] * 30,
+                            },
+                        ] if spec["end_ms"] - spec["start_ms"] >= 4500 else [{
+                            "start_ms": spec["start_ms"],
+                            "end_ms": spec["end_ms"],
+                            "estimated_transcript": "Alice updated range",
+                            "timing_source": "visual_estimated",
+                        }],
+                        "elapsed_s": 0.1,
+                    }
+                }
+            if fail_next_call["flag"]:
+                fail_next_call["flag"] = False
+                raise RuntimeError("Simulated Bob failure")
+            if mode == "audio":
+                return {
+                    "result": {
+                        "start_ms": spec["start_ms"],
+                        "end_ms": spec["end_ms"],
+                        "mode": "audio",
+                        "cues": [{
+                            "start_ms": 500,
+                            "end_ms": 2000,
+                            "estimated_transcript": "Audio unassigned line",
+                            "timing_source": "whisper_word",
+                        }],
+                        "elapsed_s": 0.1,
+                    }
+                }
+            return {
+                "result": {
+                    "start_ms": spec["start_ms"],
+                    "end_ms": spec["end_ms"],
+                    "mode": mode,
+                    "cues": [{
+                        "start_ms": 1000,
+                        "end_ms": 3400,
+                        "estimated_transcript": "Bob overlaps Alice",
+                        "timing_source": "visual_estimated",
+                        "track": [[0.65, 0.2, 0.2, 0.3]] * 40,
+                    }],
+                    "elapsed_s": 0.1,
+                }
+            }
+
+        worker.side_effect = fake_worker
+
+        with patch("plugins.studio.service.inspect_video", return_value={
+            "video": {"duration": "6.0"},
+            "audio": [{"codec_type": "audio"}],
+            "display_size": [160, 96],
+        }):
+            page.goto(page.url + "studio-dev/")
+            # 1) Legacy draft migration on reload: inject old draft without speakers array.
+            page.evaluate("""(name) => {
+                const key = location.pathname + ':lip-drafts-v1';
+                const card = [...document.querySelectorAll('.media-card')].find(c => c.textContent.includes(name));
+                // Will test real reload migration after opening once to get exact source revision.
+                window._legacyKey = key;
+            }""", vid.name)
+            page.locator(".media-card", has_text=vid.name).press("Enter")
+            page.click("#lb-video-tools-menu .menu-trigger")
+            page.click('#lb-video-tools-menu [data-video-action="lipread"]')
+            page.locator("#lip-run:enabled").wait_for()
+            page.evaluate("""() => {
+                const arr = JSON.parse(sessionStorage.getItem(window._legacyKey) || '[]');
+                arr[0] = {
+                    name: arr[0].name,
+                    source: arr[0].source,
+                    speaker: {at_ms: 400, box: [0.1, 0.2, 0.2, 0.3]},
+                    rows: [{id: 'c1', start_ms: 200, end_ms: 1500, text: 'Legacy line', timing_source: 'visual_estimated'}],
+                };
+                sessionStorage.setItem(window._legacyKey, JSON.stringify(arr));
+            }""")
+            page.reload()
+            page.locator(".media-card", has_text=vid.name).press("Enter")
+            page.click("#lb-video-tools-menu .menu-trigger")
+            page.click('#lb-video-tools-menu [data-video-action="lipread"]')
+            page.locator("#lip-rows textarea").wait_for()
+            self.assertEqual(page.locator("#lip-speaker-pills button").count(), 1)
+            self.assertIn("Speaker 1", page.locator("#lip-speaker-pills button").first.inner_text())
+            self.assertIn("0.400", page.inner_text("#lip-speaker"))
+            # Clear legacy line so we can test fresh analysis cleanly.
+            page.once("dialog", lambda d: d.accept())
+            page.locator("#lip-rows article").first.get_by_label("Remove cue").click()
+
+            # 2) Rename Speaker 1 -> Alice, add Speaker 2 -> Bob, test undo/redo on speaker ops.
+            page.click("#lip-speaker-edit")
+            page.fill("#lip-speaker-name", "Alice")
+            page.locator("#lip-speaker-name").press("Enter")
+            self.assertIn("Alice", page.locator("#lip-speaker-pills button").first.inner_text())
+
+            page.click("#lip-speaker-add")
+            page.fill("#lip-speaker-name", "Bob")
+            page.locator("#lip-speaker-name").press("Enter")
+            self.assertEqual(page.locator("#lip-speaker-pills button").count(), 2)
+            self.assertIn("Bob", page.locator("#lip-speaker-pills button").nth(1).inner_text())
+
+            # Test Remove speaker dialog: Cancel keeps Bob; Undo/Redo works after Delete.
+            page.click("#lip-speaker-remove")
+            page.locator("#lip-speaker-remove-dialog[open]").wait_for()
+            page.click("#lip-rm-cancel")
+            self.assertEqual(page.locator("#lip-speaker-pills button").count(), 2)
+
+            # 3) Select separate face anchors for Alice & Bob; verify job stays bound to Alice even if user switches to Bob!
+            page.locator("#lip-speaker-pills button", has_text="Alice").click()
+            page.evaluate("document.querySelector('#lip-video').currentTime = 0.5")
+            page.click("#lip-select")
+            page.locator("#lip-boxes button", has_text="Face 1").click()
+            self.assertIn("Alice", page.inner_text("#lip-speaker"))
+
+            page.locator("#lip-speaker-pills button", has_text="Bob").click()
+            self.assertIn("Automatic face", page.inner_text("#lip-speaker"))
+            page.click("#lip-select")
+            page.locator("#lip-boxes button", has_text="Face 2").click()
+            self.assertIn("Bob", page.inner_text("#lip-speaker"))
+            # Switch back to Alice, adjust range slightly while keeping 0.5s inside range: Bob's anchor must survive too.
+            page.locator("#lip-speaker-pills button", has_text="Alice").click()
+            self.assertIn("Alice", page.inner_text("#lip-speaker"))
+
+            # Start Alice full-range run; while running, switch pill to Bob!
+            page.click("#lip-run")
+            self.assertTrue(alice_started.wait(5))
+            page.locator("#lip-speaker-pills button", has_text="Bob").click()
+            self.assertEqual(page.locator("#lip-speaker-pills button[aria-pressed='true'] .lr-spk-text").inner_text(), "Bob")
+            alice_gate.set()
+            page.locator("#lip-run:enabled").wait_for()
+            self.assertEqual(page.locator("#lip-rows article").count(), 2)
+            self.assertEqual(page.locator("#lip-rows .lr-cue-speaker").nth(0).evaluate("s => s.selectedOptions[0].textContent"), "Alice")
+
+            # Now analyze Bob (who overlaps Alice at 1.0..3.4s!)
+            page.locator("#lip-speaker-pills button", has_text="Bob").click()
+            page.click("#lip-run")
+            page.locator("#lip-run:enabled").wait_for()
+            self.assertEqual(page.locator("#lip-rows article").count(), 3)
+            # Chronological order: [Alice 0..2.2, Bob 1.0..3.4, Alice 2.4..6.0]
+            self.assertEqual(page.locator("#lip-rows textarea").nth(1).input_value(), "Bob overlaps Alice")
+            # Cross-speaker overlap must be visible on 2 multi-lanes and NO validation error!
+            self.assertTrue(page.locator("#lip-clips.lr-multilane").is_visible())
+            self.assertEqual(page.locator("#lip-clips .lr-lane").count(), 2)
+            self.assertEqual(page.locator("#lip-clips .lr-clip").count(), 3)
+
+            # 4) Safe reanalysis: reanalyze Alice on 2.4..5.5s keeps outside tail [5.5..6.0]; 2.4..6.0s replaces cleanly while keeping Alice 0..2.2s and Bob 1.0..3.4s!
+            page.locator("#lip-speaker-pills button", has_text="Alice").click()
+            page.fill("#lip-in", "2.400")
+            page.fill("#lip-out", "5.500")
+            page.evaluate("document.querySelector('#lip-video').currentTime = 3.0")
+            page.click("#lip-select")
+            page.locator("#lip-boxes button", has_text="Face 1").click()
+            page.once("dialog", lambda d: d.accept())
+            page.click("#lip-run")
+            page.locator("#lip-run:enabled").wait_for()
+            self.assertEqual(page.locator("#lip-rows article").count(), 4)
+            self.assertEqual(page.locator("#lip-rows article").nth(3).locator("input").nth(0).input_value(), "5.500")
+
+            page.fill("#lip-out", "6.000")
+            page.once("dialog", lambda d: d.accept())
+            page.click("#lip-run")
+            page.locator("#lip-run:enabled").wait_for()
+            texts = [page.locator("#lip-rows textarea").nth(i).input_value() for i in range(page.locator("#lip-rows textarea").count())]
+            self.assertIn("Alice greets first", texts)
+            self.assertIn("Bob overlaps Alice", texts)
+            self.assertIn("Alice updated range", texts)
+            self.assertNotIn("Alice continues speaking", texts)
+
+            # 5) Simultaneous captions with speaker names + tracking box in speaker color during overlap at 1.5s!
+            page.evaluate("""() => {
+                const v = document.querySelector('#lip-video');
+                v.currentTime = 1.5;
+                v.dispatchEvent(new Event('timeupdate'));
+            }""")
+            cap_text = page.inner_text("#lip-caption")
+            self.assertIn("Alice:", cap_text)
+            self.assertIn("Bob:", cap_text)
+            self.assertGreaterEqual(page.locator("#lip-caption .lr-cap-line").count(), 2)
+            page.click("#lip-cc-names")
+            cap_plain = page.inner_text("#lip-caption")
+            self.assertNotIn("Alice:", cap_plain)
+            page.click("#lip-cc-names")
+
+            # 6) Transcript filter, same-speaker overlap prevention, split keeps speaker, merge requires same speaker!
+            page.select_option("#lip-filter", "selected")  # Selected = Alice
+            self.assertEqual(page.locator("#lip-rows article").count(), 2)
+            page.select_option("#lip-filter", "all")
+            self.assertEqual(page.locator("#lip-rows article").count(), 3)
+
+            # In unfiltered list, adjacent rows are Alice(0), Bob(1), Alice(2) -> selecting Bob(1) disables merge-prev & merge-next!
+            page.locator("#lip-clips .lr-clip", has_text="Bob overlaps Alice").click()
+            self.assertTrue(page.is_disabled("#lip-merge-prev"))
+            self.assertTrue(page.is_disabled("#lip-merge-next"))
+
+            # Same-speaker overlap check when editing Alice(2)'s start timestamp to 1.000 (overlaps Alice 0..2.2s): rejected cleanly!
+            a2_start = page.locator("#lip-rows article").nth(2).locator("input").nth(0)
+            a2_start.click()
+            page.keyboard.press("Control+a")
+            page.keyboard.type("1.000")
+            a2_start.blur()
+            self.assertIn("same speaker", page.inner_text("#lip-message"))
+            self.assertEqual(a2_start.input_value(), "2.400")
+
+            # Split keeps speaker_id (Alice), +Cue adds to active speaker (Bob)!
+            page.locator("#lip-clips .lr-clip", has_text="Alice greets first").click()
+            page.click("#lip-split")
+            self.assertEqual(page.locator("#lip-rows article").count(), 4)
+            self.assertEqual(page.locator("#lip-rows .lr-cue-speaker").nth(1).evaluate("s => s.selectedOptions[0].textContent"), "Alice")
+            page.click("#lip-undo")  # Undo split back to 3 cues
+            self.assertEqual(page.locator("#lip-rows article").count(), 3)
+
+            # Collapse a lane cleanly
+            page.locator("#lip-clips .lr-lane-toggle").first.click()
+            self.assertTrue(page.locator("#lip-clips .lr-lane").first.evaluate("n => n.classList.contains('collapsed')"))
+            page.locator("#lip-clips .lr-lane-toggle").first.click()
+
+            # 7) Analyze All in lip mode keeps Alice if Bob fails; Analyze All in audio mode runs Whisper ONCE -> Unassigned!
+            page.click("#lip-reset")
+            page.fill("#lip-in", "0.000")
+            page.fill("#lip-out", "6.000")
+            # Put fresh anchors for both
+            page.locator("#lip-speaker-pills button", has_text="Alice").click()
+            page.click("#lip-select")
+            page.locator("#lip-boxes button", has_text="Face 1").click()
+            page.locator("#lip-speaker-pills button", has_text="Bob").click()
+            page.click("#lip-select")
+            page.locator("#lip-boxes button", has_text="Face 2").click()
+            calls_before = len(calls)
+            fail_next_call["flag"] = True  # Second speaker (Bob) fails!
+            page.once("dialog", lambda d: d.accept())
+            page.click("#lip-run-all")
+            page.locator("#lip-run:enabled").wait_for()
+            self.assertEqual(len(calls) - calls_before, 2)
+            self.assertIn("Failed", page.inner_text("#lip-message"))
+            self.assertTrue(any("Alice" in page.locator("#lip-rows .lr-cue-speaker").nth(i).evaluate("s => s.selectedOptions[0].textContent")
+                                for i in range(page.locator("#lip-rows article").count())))
+
+            calls_before = len(calls)
+            page.click('[data-lr-mode="audio"]')
+            page.click("#lip-run-all")
+            page.locator("#lip-run:enabled").wait_for()
+            self.assertEqual(len(calls) - calls_before, 1)  # Whisper runs ONLY ONCE!
+            self.assertIn("Audio unassigned line", [page.locator("#lip-rows textarea").nth(i).input_value()
+                                                    for i in range(page.locator("#lip-rows textarea").count())])
+
+            # 8) Reassign cue to Bob, test mute/vis toggles and Remove speaker modal (Move to Unassigned, Delete, Undo), then Exports!
+            page.locator("#lip-rows .lr-cue-speaker").first.select_option(label="Bob")
+            page.locator("#lip-speaker-pills button", has_text="Bob").click()
+            if page.locator("#lip-speaker-panel").is_hidden():
+                page.click("#lip-speaker-edit")
+            page.click("#lip-speaker-mute")
+            self.assertIn("🔇", page.locator("#lip-speaker-pills button", has_text="Bob").inner_text())
+            page.click("#lip-speaker-mute")
+
+            # Remove Bob -> Move to Unassigned -> Undo restores Bob and Bob's cue assignment!
+            page.click("#lip-speaker-remove")
+            page.locator("#lip-speaker-remove-dialog[open]").wait_for()
+            page.click("#lip-rm-unassign")
+            self.assertEqual(page.locator("#lip-speaker-pills button").count(), 1)
+            page.click("#lip-undo")
+            self.assertEqual(page.locator("#lip-speaker-pills button").count(), 2)
+            # Reassign first cue back to Bob or Alice cleanly: notice Audio+AnalyzeAll put "Audio unassigned line" at idx 0 -> assign 1st cue to Bob for clean dub!
+            page.locator("#lip-rows .lr-cue-speaker").first.select_option(label="Bob")
+
+            # Exports (with/without names, selected scope, JSON never exposes file paths)
+            page.click("#lip-export summary")
+            page.check("#lip-export-names")
+            page.select_option("#lip-export-scope", "all")
+            with page.expect_download() as dl_json:
+                page.click("#lip-json")
+            exported_json = json.loads(dl_json.value.path().read_text(encoding="utf-8"))
+            self.assertTrue(all("voice_reference" not in spk for spk in exported_json["speakers"]))
+            self.assertFalse("studio_uploads" in json.dumps(exported_json))
+            page.click("#lip-export summary")
+            with page.expect_download() as dl_srt:
+                page.click("#lip-srt")
+            srt_content = dl_srt.value.path().read_text(encoding="utf-8")
+            self.assertIn("Alice:", srt_content)
+            self.assertIn("Bob:", srt_content)
+
+            # 9) Multi-voice dubbing dialog: voice gating on no_voice_demo, expired ref warning, per-speaker upload, mute exclusion!
+            page.click("#lip-dub-open")
+            page.locator("#lip-dub-dialog[open]").wait_for()
+            self.assertTrue(page.locator("#lip-dub-speakers").is_visible())
+            page.select_option("#lip-dub-model", "no_voice_demo")
+            self.assertTrue(page.locator("#lip-dub-speakers .lr-dub-spk-voice").first.is_disabled())
+            page.select_option("#lip-dub-model", "voice_demo")
+            self.assertFalse(page.locator("#lip-dub-speakers .lr-dub-spk-voice").first.is_disabled())
+
+            # Upload voice ref for Alice and Bob, then delete Alice's uploaded file to verify expired/missing ref detection!
+            wav_bytes = make_wav_bytes()
+            with page.expect_file_chooser() as fc:
+                page.locator("#lip-dub-speakers .lr-dub-spk", has_text="Alice").locator(".lr-dub-spk-voice").click()
+            fc.value.set_files({"name": "alice_ref.wav", "mimeType": "audio/wav", "buffer": wav_bytes})
+            page.locator("#lip-dub-speakers .lr-dub-spk", has_text="Alice").locator(".lr-dub-spk-name", has_text="alice_ref.wav").wait_for()
+            with page.expect_file_chooser() as fc2:
+                page.locator("#lip-dub-speakers .lr-dub-spk", has_text="Bob").locator(".lr-dub-spk-voice").click()
+            fc2.value.set_files({"name": "bob_ref.wav", "mimeType": "audio/wav", "buffer": wav_bytes})
+            page.locator("#lip-dub-speakers .lr-dub-spk", has_text="Bob").locator(".lr-dub-spk-name", has_text="bob_ref.wav").wait_for()
+
+            # Mute Bob inside dub dialog -> count reflects muted excluded!
+            bob_mute = page.locator("#lip-dub-speakers .lr-dub-spk", has_text="Bob").locator("input[type='checkbox']")
+            bob_mute.check()
+            self.assertIn("muted excluded", page.inner_text("#lip-dub-count"))
+            bob_mute.uncheck()
+
+            page.route("**/api/video/lipread/dub", lambda route: route.fulfill(
+                json={"jobs": [{"id": "dub7a", "status": "done", "media_type": "video", "task_name": "Dub video", "prompt": "Alice", "outputs": []}]}
+            ))
+            with page.expect_request("**/api/video/lipread/dub") as dub_req:
+                page.click("#lip-dub-run")
+            page.wait_for_function("!document.querySelector('#lip-dialog').open")
+            dub_payload = dub_req.value.post_data_json
+            self.assertEqual(len(dub_payload["speakers"]), 2)
+            self.assertTrue(dub_payload["include_speaker_labels"])
+            self.assertIsNone(dub_payload["audio_guide"])
+            self.assertTrue(all("speaker_id" in c for c in dub_payload["cues"]))
+
+            # Reload persists speakers, voice refs & cues cleanly, and deleting uploaded ref triggers clear missing error!
+            page.reload()
+            page.locator(".media-card", has_text=vid.name).press("Enter")
+            page.click("#lb-video-tools-menu .menu-trigger")
+            page.click('#lb-video-tools-menu [data-video-action="lipread"]')
+            page.locator("#lip-rows textarea").first.wait_for()
+            self.assertEqual(page.locator("#lip-speaker-pills button").count(), 2)
+            for p in (Path(self.service.outputs_dir()) / "studio_uploads").glob("*alice_ref*"):
+                p.unlink()
+            page.click("#lip-dub-open")
+            page.locator("#lip-dub-dialog[open]").wait_for()
+            self.assertIn("missing / expired", page.inner_text("#lip-dub-speakers"))
+            self.assertTrue(page.is_disabled("#lip-dub-run"))
+            page.click("#lip-dub-cancel")
+
         self.assertFalse(self.errors)
 
     def test_video_cut(self):
@@ -1926,7 +3493,8 @@ class StudioBrowserTests(TestCase):
             body='{"image":[{"id":"fsrcnn","label":"FSRCNN","description":"Lightweight neural upscaler.","type":"spatial_upsampling","media":["image","video"],"realtime":true,"download_needed":true,"parameters":[{"name":"multiplier","type":"number","enum":[1.5,2],"required":true}]}],"video":[],"error":null}',
         ))
         page.locator(".mode-tab[data-mode='image']").click()
-        page.locator(".media-card", has_text="first.png").click()
+        if page.locator(".media-card.selected", has_text="first.png").count() == 0:
+            page.locator(".media-card", has_text="first.png").click()
         page.locator("#image-enhance-menu .menu-trigger").click()
         page.locator("#image-enhance-menu [data-image-action='upscale']").click()
         page.wait_for_function("$('upscale-dialog').open && $('upscale-process').value === 'fsrcnn'")

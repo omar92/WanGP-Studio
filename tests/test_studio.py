@@ -18,6 +18,1244 @@ from shared.utils.loras_mutipliers import parse_loras_multipliers
 from shared.utils.setting_names import settings_error
 
 
+class LipReadTests(TestCase):
+    def test_lip_reading_selection_and_discontinuities(self):
+        import numpy as np
+        from plugins.studio.lipread_tracking import selected_track, transform_box
+
+        for display in ([960, 416], [416, 960]):
+            box = [.3, .2, .4, .6]
+            np.testing.assert_allclose(transform_box(transform_box(box, display), display, True), box)
+        frames = np.zeros((7, 64, 64, 3), dtype=np.uint8)
+        left = np.array([[64., 64.], [192., 192.]])
+        right = left + [300, 0]
+        spec = dict(display=[640, 640], start_ms=1000, speaker=dict(at_ms=1120, box=[.1, .1, .2, .2]))
+        faces = [[left, right], [right, left], [right, left], [left, right], [left, right], [left], [left]]
+        self.assertTrue(all(face is left for face in selected_track(frames, faces, spec)))
+        frames[0] = 255
+        with self.assertRaisesRegex(ValueError, "Scene change"):
+            selected_track(frames, faces, spec)
+        frames[0] = 0
+        with self.assertRaisesRegex(ValueError, "Speaker lost"):
+            selected_track(frames, faces[:4]+[[right]]*3, spec)
+        with self.assertRaisesRegex(ValueError, "overlap"):
+            selected_track(frames, faces[:4]+[[left, left+1]]*3, spec)
+
+    def test_lip_reading_dedupes_mediapipe_same_face_ghosts(self):
+        import numpy as np
+        from plugins.studio.lipread_tracking import dedupe_faces, selected_track
+
+        tight = np.array([[403.0, 230.0], [464.0, 302.0]])
+        ghost = np.array([[382.0, 210.0], [473.0, 305.0]])  # Larger enclosing ghost around tight (IoU ~0.51, contain=1.0)
+        other = np.array([[130.0, 238.0], [191.0, 306.0]])
+        overlap_a = np.array([[380.0, 230.0], [441.0, 302.0]])  # Equidistant -23px from tight (IoU with overlap_b ~0.14 < 0.35)
+        overlap_b = np.array([[426.0, 230.0], [487.0, 302.0]])  # Equidistant +23px from tight
+
+        deduped = dedupe_faces([ghost, tight, other])
+        self.assertEqual({id(f) for f in deduped}, {id(tight), id(other)})
+
+        kept_overlap = dedupe_faces([overlap_a, overlap_b])
+        self.assertEqual(len(kept_overlap), 2)
+
+        frames = np.zeros((4, 64, 64, 3), dtype=np.uint8)
+        spec = dict(display=[640, 640], start_ms=0, speaker=dict(at_ms=0, box=[403/640, 230/640, 61/640, 72/640]))
+        per_frame = [dedupe_faces([tight, other]), dedupe_faces([ghost, tight, other]), dedupe_faces([tight]), dedupe_faces([tight, other])]
+        track = selected_track(frames, per_frame, spec)
+        self.assertTrue(all(f is tight for f in track))
+
+        # Genuine distinct overlapping speakers still raise Faces overlap.
+        with self.assertRaisesRegex(ValueError, "Faces overlap"):
+            selected_track(frames, [[tight], dedupe_faces([overlap_a, overlap_b]), [tight], [tight]], spec)
+
+    @patch("plugins.studio.lipread_jobs.readiness", return_value={"ready": True})
+    @patch("plugins.studio.lipread_jobs.worker")
+    def test_lip_reading_api(self, worker, status):
+        from threading import Event
+        import time
+        from plugins.studio.service import StudioService
+
+        with TemporaryDirectory() as folder, patch("plugins.studio.service.inspect_video",
+                return_value=dict(video={"duration": "20"}, display_size=[1280, 720])):
+            service = StudioService(session_override=Mock(), outputs_dir_override=folder)
+            clip = Path(folder) / "scene.mp4"
+            clip.write_bytes(b"example")
+            client = TestClient(create_app(service))
+            url = "/api/video/lipread"
+            src = dict(path=clip.name, revision=str(clip.stat().st_mtime_ns))
+            speaker = dict(at_ms=1500, box=[.1, .2, .4, .5])
+            spec = dict(src, start_ms=1000, end_ms=3000, speaker=speaker)
+            for change in [dict(start_ms=-1), dict(end_ms=1100), dict(end_ms=602000),
+                           dict(start_ms=19000,end_ms=20100,speaker=None), dict(revision="0"),
+                           dict(path=str(clip)), dict(path="../scene.mp4"), dict(path="https://example.com"),
+                           dict(speaker=dict(speaker, at_ms=3000)), dict(speaker=dict(speaker, box=[.8,0,.5,1])),
+                           dict(speaker=dict(speaker, box=[0,0,1])), dict(start_ms=1.5)]:
+                self.assertIn(client.post(url,json={**spec, **change}).status_code, (400,403,404,422))
+            status.return_value = {"ready": False}
+            self.assertEqual(client.post(url,json=spec).status_code, 400)
+            worker.assert_not_called()
+            status.return_value = {"ready": True}
+            entered, release = Event(), Event()
+
+            def block(payload, update, cancel):
+                update(dict(stage="Tracking face"))
+                entered.set()
+                release.wait(3)
+                return {"result": {"estimated_transcript": "ignored"}}
+
+            worker.side_effect = block
+            jid = client.post(url, json=spec).json()["id"]
+            self.assertTrue(entered.wait(2))
+            self.assertEqual(worker.call_args.args[0]["speaker"], speaker)
+            self.assertEqual(client.post(url,json=spec).status_code, 400)
+            job = url + "/" + jid
+            self.assertEqual(client.get(job).json()["stage"], "Tracking face")
+            self.assertEqual(client.post(job+"/cancel").json()["status"], "cancelling")
+            release.set()
+            for _ in range(100):
+                if service.lip_jobs.active is None:
+                    break
+                time.sleep(.01)
+            record = client.get(job).json()
+            self.assertEqual(record["status"], "cancelled")
+            self.assertNotIn("result", record)
+            self.assertEqual(client.get(url+"/missing").status_code, 404)
+            self.assertEqual(clip.read_bytes(), b"example")
+
+    def test_transient_duplicate_face_does_not_abort_clip(self):
+        from plugins.studio.lipread import single_faces
+
+        one, two = ["speaker"], ["speaker", "duplicate"]
+        self.assertEqual(list(single_faces([one, two, one, two, two, one])),
+                         ["speaker", None, "speaker", None, None, "speaker"])
+        with self.assertRaisesRegex(ValueError, "Multiple faces detected near 3.92s"):
+            list(single_faces([one] * 98 + [two] * 3))
+
+    def test_ignore_static_mouth_and_one_outlier(self):
+        from plugins.studio.lipread import check_motion
+
+        with self.assertRaisesRegex(ValueError, "mouth movement"):
+            check_motion([0.01] * 49 + [0.35])
+        check_motion([0.01, 0.12, 0.25] * 10)
+
+    def test_visual_only_and_duration_guard(self):
+        from plugins.studio.lipread import video_command
+
+        path = Path("sample with audio.mp4")
+        command = video_command(path)
+        self.assertIn(str(path.resolve()), command)
+        self.assertIn("-an", command)
+        self.assertEqual(command[command.index("-map") + 1], "0:v:0")
+        self.assertIn("fps=25", command[command.index("-vf") + 1])
+        self.assertEqual(command[command.index("-frames:v") + 1], "401")
+
+    def test_reject_invalid_checkpoint(self):
+        from plugins.studio.lipread import verify
+
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / "english.pth"
+            path.write_bytes(b"quota exceeded")
+            with self.assertRaisesRegex(ValueError, "checksum"):
+                verify(path)
+
+    def test_lip_reading_worker_boundary(self):
+        import sys
+        import time
+        from threading import Event
+        from plugins.studio import lipread_jobs
+
+        with TemporaryDirectory() as folder:
+            script = Path(folder) / "fake_worker.py"
+            script.write_text(
+                "import json, sys, time\n"
+                "spec = json.load(sys.stdin)\n"
+                "mode = spec.get('mode')\n"
+                "print('noisy library log line', flush=True)\n"
+                "if mode == 'ok':\n"
+                "    print(json.dumps({'stage': 'Tracking face'}), flush=True)\n"
+                "    print(json.dumps({'stage': 'Loading Auto-AVSR', 'mouth': 'ZmFrZQ=='}), flush=True)\n"
+                "    print(json.dumps({'result': {'estimated_transcript': 'HELLO', 'start_ms': 0, 'end_ms': 1000}}), flush=True)\n"
+                "elif mode == 'err':\n"
+                "    print(json.dumps({'error': 'Boom inside worker'}), flush=True)\n"
+                "elif mode == 'sleep':\n"
+                "    print(json.dumps({'stage': 'Running'}), flush=True)\n"
+                "    time.sleep(30)\n",
+                encoding="utf8",
+            )
+            with patch.object(lipread_jobs, "WORKER", str(script)):
+                updates = []
+                res = lipread_jobs.worker({"mode": "ok"}, updates.append, {})
+                self.assertEqual([u["stage"] for u in updates], ["Tracking face", "Loading Auto-AVSR"])
+                self.assertEqual(updates[1]["mouth"], "ZmFrZQ==")
+                self.assertEqual(res["result"]["estimated_transcript"], "HELLO")
+
+                with self.assertRaisesRegex(ValueError, "Boom inside worker"):
+                    lipread_jobs.worker({"mode": "err"}, lambda _: None, {})
+
+                cancel = {}
+                started = Event()
+                errors = []
+
+                def on_update(evt):
+                    if evt.get("stage") == "Running":
+                        started.set()
+
+                def run_sleep():
+                    try:
+                        lipread_jobs.worker({"mode": "sleep"}, on_update, cancel)
+                    except Exception as exc:
+                        errors.append(exc)
+
+                import threading
+                t = threading.Thread(target=run_sleep, daemon=True)
+                t.start()
+                self.assertTrue(started.wait(5))
+                cancel["stop"] = True
+                proc = cancel.get("process")
+                self.assertIsNotNone(proc)
+                lipread_jobs.stop_process(proc)
+                t.join(timeout=5)
+                self.assertFalse(t.is_alive())
+                self.assertTrue(errors)
+
+    @patch("plugins.studio.lipread_jobs.readiness", return_value={"ready": True})
+    @patch("plugins.studio.lipread_jobs.worker")
+    def test_lip_reading_upload_and_generation_guard(self, worker, status):
+        from plugins.studio.service import StudioService
+
+        with TemporaryDirectory() as folder, patch("plugins.studio.service.inspect_video",
+                return_value=dict(video={"duration": "5"}, display_size=[640, 480])):
+            service = StudioService(session_override=Mock(), outputs_dir_override=folder)
+            upload_dir = service.uploads_dir()
+            vid = upload_dir / "clip.mp4"
+            vid.write_bytes(b"mp4")
+            nested = upload_dir / "sub" / "clip.mp4"
+            nested.parent.mkdir(parents=True, exist_ok=True)
+            nested.write_bytes(b"mp4")
+            img = upload_dir / "pic.png"
+            img.write_bytes(b"png")
+
+            resolved, size, duration = service.lip_source(f"studio_uploads/{vid.name}", str(vid.stat().st_mtime_ns))
+            self.assertEqual(resolved, vid.resolve())
+            self.assertEqual(size, [640, 480])
+            self.assertEqual(duration, 5000)
+
+            with self.assertRaises(PermissionError):
+                service.lip_source("studio_uploads/sub/clip.mp4", str(nested.stat().st_mtime_ns))
+            with self.assertRaises(PermissionError):
+                service.lip_source(f"studio_uploads/{img.name}", str(img.stat().st_mtime_ns))
+
+            client = TestClient(create_app(service))
+            with patch.object(service, "list_jobs", return_value=[{"status": "running"}]):
+                resp = client.post("/api/video/lipread", json={
+                    "path": f"studio_uploads/{vid.name}",
+                    "revision": str(vid.stat().st_mtime_ns),
+                    "start_ms": 0,
+                    "end_ms": 2000,
+                })
+                self.assertEqual(resp.status_code, 400)
+                self.assertIn("generation", resp.json()["detail"].lower())
+                worker.assert_not_called()
+
+    @patch("plugins.studio.lipread_jobs.readiness")
+    @patch("plugins.studio.lipread_jobs.worker")
+    def test_lip_reading_audio_modes_probe_setup_and_alternatives(self, worker, readiness):
+        import time
+        import numpy as np
+        from plugins.studio.lipread import audio_command
+        from plugins.studio.lipread_tracking import run as run_worker
+        from plugins.studio.service import StudioService
+
+        cmd = audio_command(Path("clip.mp4"), {"start_ms": 1000, "end_ms": 3500})
+        self.assertIn("-vn", cmd)
+        self.assertEqual(cmd[cmd.index("-ac") + 1], "1")
+        self.assertEqual(cmd[cmd.index("-ar") + 1], "16000")
+        self.assertEqual(cmd[cmd.index("-f") + 1], "f32le")
+        self.assertEqual(cmd[cmd.index("-ss") + 1], "1.0")
+        self.assertEqual(cmd[cmd.index("-t") + 1], "2.5")
+
+        readiness.return_value = {
+            "ready": True,
+            "modes": {
+                "lip": {"label": "Lip motion only", "ready": True, "missing": [], "download_bytes": 0},
+                "audio": {"label": "Audio only", "ready": False, "missing": ["Whisper processor"], "download_bytes": 3500000},
+                "audiovisual": {"label": "Audio with face tracking", "ready": False, "missing": ["Whisper processor"], "download_bytes": 3500000},
+            },
+        }
+        with TemporaryDirectory() as folder, patch("plugins.studio.service.inspect_video") as inspect_mock:
+            service = StudioService(session_override=Mock(), outputs_dir_override=folder)
+            clip = Path(folder) / "av.mp4"
+            clip.write_bytes(b"av")
+            client = TestClient(create_app(service))
+            src = {"path": clip.name, "revision": str(clip.stat().st_mtime_ns)}
+
+            inspect_mock.return_value = {"video": {"duration": "8"}, "audio": [], "display_size": [640, 480]}
+            probe = client.post("/api/video/lipread/probe", json=src)
+            self.assertEqual(probe.status_code, 200)
+            self.assertFalse(probe.json()["has_audio"])
+            self.assertEqual(client.post("/api/video/lipread", json={**src, "start_ms": 0, "end_ms": 2000, "mode": "audio"}).status_code, 400)
+
+            inspect_mock.return_value = {"video": {"duration": "8"}, "audio": [{"codec_type": "audio"}], "display_size": [640, 480]}
+            probe = client.post("/api/video/lipread/probe", json=src)
+            self.assertTrue(probe.json()["has_audio"])
+            self.assertEqual(client.post("/api/video/lipread", json={**src, "start_ms": 0, "end_ms": 2000, "mode": "audio", "language": "xx"}).status_code, 422)
+            self.assertEqual(client.post("/api/video/lipread", json={**src, "start_ms": 0, "end_ms": 2000, "mode": "audio", "language": "ar"}).status_code, 400)
+            worker.assert_not_called()
+
+            self.assertEqual(client.post("/api/video/lipread/setup", json={"target": "bad"}).status_code, 422)
+            def install(*args):
+                readiness.return_value["modes"]["audio"]["ready"] = True
+                return {"result": {"setup_target": "audio", "ready": True}}
+
+            worker.side_effect = install
+            setup_res = client.post("/api/video/lipread/setup", json={"target": "audio"})
+            self.assertEqual(setup_res.status_code, 200)
+            jid = setup_res.json()["id"]
+            for _ in range(100):
+                if service.lip_jobs.active is None:
+                    break
+                time.sleep(0.01)
+            self.assertEqual(client.get(f"/api/video/lipread/{jid}").json()["status"], "completed")
+            self.assertEqual(client.get(f"/api/video/lipread/{jid}").json()["setup_target"], "audio")
+            self.assertEqual(worker.call_args.args[0], {"setup_target": "audio"})
+
+            events = []
+            with patch("plugins.studio.lipread_tracking.emit", side_effect=lambda **kw: events.append(kw)):
+                fake_crops = np.zeros((30, 88, 88, 3), dtype=np.uint8)
+                run_worker(
+                    clip,
+                    {"mode": "audiovisual", "language": "ar", "start_ms": 0, "end_ms": 1200, "display": [640, 480], "low_motion": True, "track": []},
+                    read_frames=lambda *_: None,
+                    mouth_frames=lambda p, s, require_motion=True: (fake_crops, 1.0),
+                    load_model=lambda *_: None,
+                    decode_candidates=lambda *_: ["X"],
+                    read_audio=lambda *_: np.zeros(16000, dtype=np.float32),
+                    decode_whisper=lambda t, a, d, lang: ("مرحبا", ["أهلا"]),
+                )
+            res = events[-1]["result"]
+            self.assertEqual(res["estimated_transcript"], "مرحبا")
+            self.assertEqual(res["alternatives"], ["أهلا"])
+            self.assertEqual(res["language"], "ar")
+            self.assertIn("Low visible mouth movement", res["warnings"][0])
+
+    def test_whisper_partial_install(self):
+        from plugins.studio import lipread
+        with TemporaryDirectory() as folder, patch.object(lipread, "has_local_whisper_weights", return_value=True), \
+                patch.object(lipread, "WHISPER_PROC_DIR", Path(folder)):
+            for name in lipread.WHISPER_PROC_FILES:
+                (Path(folder)/name).write_text('{"test":1}')
+            vocab = Path(folder)/"vocab.json"
+            vocab.write_text('{"incomplete"')
+            self.assertIn("vocab.json", str(lipread.whisper_ready()[1]))
+            vocab.write_text('{"fixed":1}')
+            (Path(folder)/"merges.txt").unlink()
+            self.assertIn("merges.txt", str(lipread.whisper_ready()[1]))
+
+    def test_lip_pause_and_overlap(self):
+        import numpy as np
+        from plugins.studio.lipread import plan_chunks
+        from plugins.studio.lipread_tracking import speech_ranges, audio_activity, remove_overlap
+        sound = np.ones(20*16000, dtype=np.float32)
+        sound[9*16000:9*16000+6400] = 0
+        spans = speech_ranges(plan_chunks(1000, 21000), audio_activity(sound))
+        self.assertTrue(10100 <= spans[0][1] <= 10300)
+        self.assertEqual(spans[0][3], spans[1][2])
+        for duration in (16001, 30000, 32000, 600000):
+            spans = speech_ranges(plan_chunks(100, duration+100), np.full(15000, 2.))
+            self.assertEqual((spans[0][0], spans[-1][1]), (100, duration+100))
+            self.assertTrue(all(520 <= right-left <= 16000 for _,_,left,right in spans))
+            for first, second in zip(spans, spans[1:]):
+                self.assertEqual(first[1], second[0])
+                self.assertEqual(first[3]-second[2], 480)
+        self.assertEqual(remove_overlap("in the room", "THE ROOM today"), "today")
+        self.assertEqual(remove_overlap("please stop", "stop now"), "stop now")
+
+    def test_whisper_skips_silent_tail(self):
+        import numpy as np
+        from plugins.studio.lipread_tracking import run
+        samples = np.zeros(18 * 16000, dtype=np.float32)
+        samples[:4 * 16000] = .2
+        decoder = Mock(return_value=("Speech", []))
+        with patch("plugins.studio.lipread_tracking.emit") as events:
+            run(None, dict(start_ms=0, end_ms=18000, mode="audio"), None, None, None, None,
+                read_audio=lambda *_: samples, decode_whisper=decoder)
+        decoder.assert_called_once()
+        result = events.call_args.kwargs["result"]
+        self.assertEqual(result["estimated_transcript"], "Speech")
+        self.assertEqual(len(result["cues"]), 1)
+        self.assertIn("silent", result["warnings"][0])
+
+    def test_lip_reading_chunking_and_multi_chunk_tracking(self):
+        import numpy as np
+        from plugins.studio.lipread import plan_chunks
+        from plugins.studio.lipread_tracking import run as run_worker
+
+        self.assertEqual(plan_chunks(0, 16000), [(0, 16000)])
+        self.assertEqual(plan_chunks(0, 18000), [(0, 9000), (9000, 18000)])
+        self.assertEqual(plan_chunks(0, 16300), [(0, 8150), (8150, 16300)])
+        chunks_40 = plan_chunks(1000, 41000)
+        self.assertEqual(len(chunks_40), 3)
+        self.assertEqual(chunks_40[0][0], 1000)
+        self.assertEqual(chunks_40[-1][1], 41000)
+        self.assertTrue(all(520 <= b - a <= 16000 for a, b in chunks_40))
+
+        seen_specs = []
+        load_calls = [0]
+
+        def fake_mouth(path, s, require_motion=True):
+            seen_specs.append((s["start_ms"], s["end_ms"], s.get("speaker")))
+            s["track"] = [[0.1, 0.1, 0.2, 0.2]] * 10
+            return np.zeros((10, 88, 88, 3), dtype=np.uint8), 1.0
+
+        def fake_load(torch, device):
+            load_calls[0] += 1
+            return "model", "tokens"
+
+        words = iter([["First part", "Alt 1"], ["Second part"], ["Third part"]])
+        events = []
+        with patch("plugins.studio.lipread_tracking.emit", side_effect=lambda **kw: events.append(kw)):
+            run_worker(
+                Path("long.mp4"),
+                {
+                    "mode": "lip",
+                    "start_ms": 0,
+                    "end_ms": 36000,
+                    "display": [640, 480],
+                    "speaker": {"at_ms": 15000, "box": [0.3, 0.2, 0.2, 0.4]},
+                },
+                read_frames=lambda *_: None,
+                mouth_frames=fake_mouth,
+                load_model=fake_load,
+                decode_candidates=lambda *_: next(words),
+            )
+        self.assertEqual(load_calls[0], 1)
+        # Anchor chunk 1 (12000..24000) runs first, then chunk 2 forward, then chunk 0 backward.
+        self.assertEqual([s[:2] for s in seen_specs], [(12000, 24000), (24000, 36000), (0, 12000)])
+        self.assertEqual(seen_specs[1][2]["box"], [0.1, 0.1, 0.2, 0.2])
+        self.assertEqual(seen_specs[2][2]["box"], [0.1, 0.1, 0.2, 0.2])
+        res = events[-1]["result"]
+        self.assertEqual(res["estimated_transcript"], "First part Second part Third part")
+        self.assertEqual(len(res["cues"]), 3)
+
+    def test_lip_reading_partial_face_coverage(self):
+        import numpy as np
+        from plugins.studio.lipread_tracking import InsufficientFaceCoverage, run
+
+        def mouth(path, spec, require_motion):
+            if spec["start_ms"] == 0:
+                raise InsufficientFaceCoverage("No consistent face")
+            spec["track"] = [[.1, .2, .3, .4]] * 216
+            return np.zeros((216, 88, 88, 3), dtype=np.uint8), 1.
+
+        spec = dict(mode="lip", start_ms=0, end_ms=17263, display=[924, 720])
+        def analyze(**changes):
+            run(Path("clip.mp4"), {**spec, **changes}, None, mouth,
+                lambda *_: (), lambda *_: ["Second section"])
+
+        with patch("plugins.studio.lipread_tracking.emit") as events:
+            analyze()
+            result = events.call_args.kwargs["result"]
+            self.assertIn("Skipped 0.000–8.640", result["warnings"][0])
+            self.assertEqual([(c["start_ms"], c["end_ms"]) for c in result["cues"]], [(8640, 17263)])
+            self.assertEqual(len(result["cues"][0]["track"]), 216)
+            self.assertIsNone(result["face_coverage"])
+            with self.assertRaises(InsufficientFaceCoverage):
+                analyze(speaker={"at_ms": 0, "box": [.1, .2, .3, .4]})
+            with self.assertRaises(InsufficientFaceCoverage):
+                analyze(end_ms=8000)
+
+    def test_lip_reading_auto_splits_and_pauses_on_multi_face_shots(self):
+        import types
+        import numpy as np
+        from plugins.studio import lipread
+        from plugins.studio.lipread_tracking import (
+            MultipleFacesDetected,
+            run as run_worker,
+            usable_single_face_spans,
+        )
+
+        fake_lm = np.tile([230.0, 210.0], (478, 1))
+        fake_lm[61] = [200.0, 220.0]
+        fake_lm[291] = [260.0, 220.0]
+        fake_lm[13] = [230.0, 215.0]
+        fake_lm[14] = [230.0, 230.0]
+        fake_lm[33] = [210.0, 190.0]
+        fake_lm[133] = [220.0, 190.0]
+        fake_lm[362] = [245.0, 190.0]
+        fake_lm[263] = [255.0, 190.0]
+        fake_lm[98] = [225.0, 205.0]
+        fake_lm[2] = [230.0, 205.0]
+        fake_lm[327] = [235.0, 205.0]
+        f1 = fake_lm
+        f2 = fake_lm + 200.0
+        # Timeline (100 frames = 4.000s starting at 1000ms):
+        # 0..29 (30f): 1 face
+        # 30..32 (3f = 0.12s): 2 faces -> must split!
+        # 33..69 (37f): 1 face (with 1-frame glitch at 50)
+        # 70..75 (6f): 0 faces -> must split!
+        # 76..99 (24f): 1 face
+        detections = (
+            [[f1]] * 30
+            + [[f1, f2]] * 3
+            + [[f1]] * 17 + [[]] + [[f1]] * 19
+            + [[]] * 6
+            + [[f1]] * 24
+        )
+        spans, skipped = usable_single_face_spans(detections, 1000)
+        self.assertEqual(spans, [(0, 30), (33, 70), (76, 100)])
+        self.assertEqual(skipped, [
+            (1000 + 30 * 40, 1000 + 33 * 40, "multiple faces"),
+            (1000 + 70 * 40, 1000 + 76 * 40, "no clear face"),
+        ])
+
+        # Case 1: Audio + tracking (audiovisual) handles multi-face cut without failing; pauses tracking over bad frames.
+        with patch("plugins.studio.lipread.read_frames", return_value=np.zeros((100, 640, 640, 3), dtype=np.uint8)), \
+             patch("plugins.studio.lipread_tracking.detect", return_value=detections), \
+             patch("plugins.studio.lipread.check_motion"), \
+             patch("plugins.studio.lipread_tracking.emit") as events:
+            run_worker(
+                Path("podcast.mp4"),
+                {"mode": "audiovisual", "start_ms": 1000, "end_ms": 5000, "display": [640, 640], "language": "en"},
+                lipread.read_frames,
+                lipread.mouth_frames,
+                lambda *_: (),
+                lambda *_: ["unused"],
+                read_audio=lambda *_: np.ones(16000 * 4, dtype=np.float32) * 0.2,
+                decode_whisper=lambda *args, **kw: ("Speaker one then two.", ["Alt"], None),
+                load_whisper=lambda *_: "wh",
+            )
+            av_res = events.call_args.kwargs["result"]
+            self.assertIn("Speaker one then two.", av_res["estimated_transcript"])
+            self.assertTrue(any("Face tracking paused during 2.200–2.320 s (multiple faces)" in w for w in av_res["warnings"]))
+            self.assertEqual(len(av_res["cues"][0]["track"]), 100)
+            self.assertIsNotNone(av_res["cues"][0]["track"][10])
+            self.assertIsNone(av_res["cues"][0]["track"][31])
+
+        # Case 2: Lip motion (lip) splits around the multi-face and no-face gaps and decodes all clean segments!
+        seen_crop_lens = []
+
+        def fake_decode(_torch, _model, _tokens, crops, _dev):
+            seen_crop_lens.append(len(crops))
+            return [f"Seg {len(seen_crop_lens)}"]
+
+        vp_mod = types.ModuleType("preparation.detectors.mediapipe.video_process")
+        vp_mod.VideoProcess = lambda: (lambda fr, _pts: np.zeros((len(fr), 96, 96, 3), dtype=np.uint8))
+        prep_mod = types.ModuleType("preparation")
+        det_mod = types.ModuleType("preparation.detectors")
+        mp_mod = types.ModuleType("preparation.detectors.mediapipe")
+        fake_pkgs = {
+            "preparation": prep_mod,
+            "preparation.detectors": det_mod,
+            "preparation.detectors.mediapipe": mp_mod,
+            "preparation.detectors.mediapipe.video_process": vp_mod,
+        }
+
+        with patch.dict("sys.modules", fake_pkgs), \
+             patch("plugins.studio.lipread.read_frames", return_value=np.zeros((100, 640, 640, 3), dtype=np.uint8)), \
+             patch("plugins.studio.lipread_tracking.detect", return_value=detections), \
+             patch("plugins.studio.lipread.check_motion"), \
+             patch("plugins.studio.lipread_tracking.emit") as events:
+            run_worker(
+                Path("podcast.mp4"),
+                {"mode": "lip", "start_ms": 1000, "end_ms": 5000, "display": [640, 640]},
+                lipread.read_frames,
+                lipread.mouth_frames,
+                lambda *_: ("m", "t"),
+                fake_decode,
+            )
+            lip_res = events.call_args.kwargs["result"]
+            self.assertEqual(seen_crop_lens, [30, 37, 24])
+            self.assertEqual([(c["start_ms"], c["end_ms"]) for c in lip_res["cues"]], [
+                (1000, 2200),
+                (2320, 3800),
+                (4040, 5000),
+            ])
+            self.assertTrue(any("Skipped 2.200–2.320 s (multiple faces)" in w for w in lip_res["warnings"]))
+
+        # Case 3: Pure multi-face range with no usable >=520ms single-face span still raises MultipleFacesDetected.
+        all_multi = [[f1, f2]] * 40
+        with patch.dict("sys.modules", fake_pkgs), \
+             patch("plugins.studio.lipread.read_frames", return_value=np.zeros((40, 640, 640, 3), dtype=np.uint8)), \
+             patch("plugins.studio.lipread_tracking.detect", return_value=all_multi):
+            with self.assertRaises(MultipleFacesDetected):
+                run_worker(
+                    Path("two.mp4"),
+                    {"mode": "lip", "start_ms": 0, "end_ms": 1600, "display": [640, 640]},
+                    lipread.read_frames,
+                    lipread.mouth_frames,
+                    lambda *_: ("m", "t"),
+                    fake_decode,
+                )
+
+    def test_lip_reading_selected_speaker_graceful_face_loss(self):
+        import types
+        import numpy as np
+        from plugins.studio import lipread
+        from plugins.studio.lipread_tracking import run as run_worker, selected_track
+
+        fake_lm = np.tile([230.0, 210.0], (478, 1))
+        fake_lm[61] = [200.0, 220.0]
+        fake_lm[291] = [260.0, 220.0]
+        fake_lm[13] = [230.0, 215.0]
+        fake_lm[14] = [230.0, 230.0]
+        fake_lm[33] = [210.0, 190.0]
+        fake_lm[133] = [220.0, 190.0]
+        fake_lm[362] = [245.0, 190.0]
+        fake_lm[263] = [255.0, 190.0]
+        fake_lm[98] = [225.0, 205.0]
+        fake_lm[2] = [230.0, 205.0]
+        fake_lm[327] = [235.0, 205.0]
+        other_lm = fake_lm + 200.0
+
+        # Direct selected_track(..., stop_on_loss=False): recovers missing anchor frame +1 and stops on speaker loss.
+        frames_loss = np.zeros((60, 640, 640, 3), dtype=np.uint8)
+        dets_loss = [[]] + [[fake_lm]] * 34 + [[other_lm]] * 25
+        spec_loss = {"display": [640, 640], "start_ms": 0, "speaker": {"at_ms": 0, "box": [190/640, 180/640, 80/640, 80/640]}}
+        partial_track = selected_track(frames_loss, dets_loss, spec_loss, stop_on_loss=False)
+        self.assertEqual(spec_loss["track_stops"]["forward"][1], "speaker left view")
+        self.assertEqual(sum(p is not None for p in partial_track), 34)
+
+        # Direct scene change stop without crashing when stop_on_loss=False
+        frames_cut = np.zeros((30, 64, 64, 3), dtype=np.uint8)
+        frames_cut[15:] = 255
+        spec_cut = {"display": [640, 640], "start_ms": 0, "speaker": {"at_ms": 200, "box": [190/640, 180/640, 80/640, 80/640]}}
+        cut_track = selected_track(frames_cut, [[fake_lm]] * 30, spec_cut, stop_on_loss=False)
+        self.assertEqual(spec_cut["track_stops"]["forward"][1], "scene change")
+        self.assertEqual(sum(p is not None for p in cut_track), 15)
+
+        vp_mod = types.ModuleType("preparation.detectors.mediapipe.video_process")
+        vp_mod.VideoProcess = lambda: (lambda fr, _pts: np.zeros((len(fr), 96, 96, 3), dtype=np.uint8))
+        fake_pkgs = {
+            "preparation": types.ModuleType("preparation"),
+            "preparation.detectors": types.ModuleType("preparation.detectors"),
+            "preparation.detectors.mediapipe": types.ModuleType("preparation.detectors.mediapipe"),
+            "preparation.detectors.mediapipe.video_process": vp_mod,
+        }
+
+        # Worker in lip mode across 3 chunks (0..36s), where speaker is visible 0..6s then leaves view for 6..36s:
+        # Must decode 0..6s and merge adjacent skipped chunks cleanly without switching to other_lm!
+        seen_slices = []
+
+        def fake_decode(_torch, _model, _tokens, crops, _dev):
+            seen_slices.append(len(crops))
+            return ["First words while visible"]
+
+        def fake_detect(frs, s):
+            if s["start_ms"] == 0:
+                return [[fake_lm]] * 150 + [[other_lm]] * (len(frs) - 150)
+            return [[other_lm]] * len(frs)
+
+        speaker_box = [190 / 640, 180 / 640, 80 / 640, 80 / 640]
+        with patch.dict("sys.modules", fake_pkgs), \
+             patch("plugins.studio.lipread.read_frames", side_effect=lambda p, s: np.zeros((round((s["end_ms"] - s["start_ms"]) / 40), 640, 640, 3), dtype=np.uint8)), \
+             patch("plugins.studio.lipread_tracking.detect", side_effect=fake_detect), \
+             patch("plugins.studio.lipread.check_motion"), \
+             patch("plugins.studio.lipread_tracking.emit") as events:
+            run_worker(
+                Path("panel.mp4"),
+                {"mode": "lip", "start_ms": 0, "end_ms": 36000, "display": [640, 640], "speaker": {"at_ms": 1000, "box": speaker_box}},
+                lipread.read_frames,
+                lipread.mouth_frames,
+                lambda *_: ("m", "t"),
+                fake_decode,
+            )
+            res = events.call_args.kwargs["result"]
+            self.assertEqual(seen_slices, [150])
+            self.assertEqual(res["estimated_transcript"], "First words while visible")
+            self.assertEqual((res["cues"][0]["start_ms"], res["cues"][0]["end_ms"]), (0, 6000))
+            self.assertTrue(any("12.000–36.000 s" in w for w in res["warnings"]))
+            self.assertTrue(any("6.000–12.000 s" in w for w in res["warnings"]))
+
+        # Worker in audiovisual mode over 0..36s when selected speaker disappears at 6s:
+        # Whisper still decodes full soundtrack while tracking pauses for 6..36s.
+        with patch("plugins.studio.lipread.read_frames", side_effect=lambda p, s: np.zeros((round((s["end_ms"] - s["start_ms"]) / 40), 640, 640, 3), dtype=np.uint8)), \
+             patch("plugins.studio.lipread_tracking.detect", side_effect=fake_detect), \
+             patch("plugins.studio.lipread.check_motion"), \
+             patch("plugins.studio.lipread_tracking.emit") as events:
+            run_worker(
+                Path("panel.mp4"),
+                {"mode": "audiovisual", "start_ms": 0, "end_ms": 36000, "display": [640, 640], "language": "en", "speaker": {"at_ms": 1000, "box": speaker_box}},
+                lipread.read_frames,
+                lipread.mouth_frames,
+                lambda *_: (),
+                lambda *_: ["unused"],
+                read_audio=lambda *_: np.ones(16000 * 36, dtype=np.float32) * 0.2,
+                decode_whisper=lambda *args, **kw: ("Audio transcript continues.", ["Alt"], None),
+                load_whisper=lambda *_: "wh",
+            )
+            av = events.call_args.kwargs["result"]
+            self.assertEqual(len(av["cues"]), 3)
+            self.assertTrue(any("Face tracking paused during" in w for w in av["warnings"]))
+
+    def test_lip_reading_dubbing_timeline_and_api(self):
+        import shutil
+        import wave
+        import numpy as np
+        from threading import Event
+        from types import SimpleNamespace
+        from PIL import Image
+        from plugins.studio.lipread_dub import atempo_chain, build_dub_timeline, format_srt, mux_dubbed_video
+        from plugins.studio.tests.test_studio_ui import encode_video
+
+        self.assertEqual(atempo_chain(0.5), "atempo=0.8500")
+        self.assertEqual(atempo_chain(2.0), "atempo=1.2500")
+        srt = format_srt([{"start_ms": 0, "end_ms": 1250, "text": "Hello"}])
+        self.assertIn("00:00:00,000 --> 00:00:01,250", srt)
+
+        ffmpeg = shutil.which("ffmpeg")
+        self.assertIsNotNone(ffmpeg)
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            src = root / "clip.mp4"
+            src.write_bytes(encode_video([Image.new("RGB", (128, 96), "navy") for _ in range(18)], 6, lambda: False).video)
+
+            def write_wav(path, sec):
+                with wave.open(str(path), "wb") as wav:
+                    wav.setnchannels(1)
+                    wav.setsampwidth(2)
+                    wav.setframerate(16000)
+                    samples = (np.sin(np.linspace(0, 200, int(16000 * sec))) * 8000).astype(np.int16)
+                    wav.writeframes(samples.tobytes())
+
+            w1 = root / "c1.wav"
+            write_wav(w1, 1.5)
+            dub_wav = root / "dub.wav"
+            warnings = build_dub_timeline(ffmpeg, [({"start_ms": 200, "end_ms": 1000, "text": "Hi"}, w1)], 3000, dub_wav, Event())
+            self.assertTrue(dub_wav.is_file())
+            self.assertTrue(warnings)
+            with wave.open(str(dub_wav), "rb") as wav:
+                wav.setpos(int(1.1 * wav.getframerate()))
+                self.assertFalse(np.frombuffer(wav.readframes(2400), dtype=np.int16).any())
+
+            srt_file = root / "sub.srt"
+            srt_file.write_text(srt, encoding="utf-8")
+            out_mp4 = root / "dubbed.mp4"
+            info = mux_dubbed_video(ffmpeg, src, dub_wav, srt_file, out_mp4, 3.0, "replace", 20, False, "h264", Event())
+            self.assertTrue(out_mp4.is_file())
+            self.assertEqual(len(info["audio"]), 1)
+
+            # Full API / service test with mocked Speech TTS session.
+            session = Mock()
+            speech_meta = dict(model_type="tts_demo", name="Speech Demo", main_output=["audio"],
+                               availability={"status": "available"})
+            session.list_model_metadata.return_value = [speech_meta]
+            session.get_model_def.return_value = dict(
+                metadata=speech_meta, no_lora=True,
+                audio_prompt_type_sources={"selection": ["", "A"]},
+            )
+            session.get_default_settings.return_value = {"audio_prompt_type": "", "seed": 7}
+            session.get_model_settings.return_value = {"settings": []}
+            session.merge_settings_with_defaults.side_effect = lambda s: dict(s)
+
+            def fake_submit(settings):
+                out_w = root / (settings["output_filename"].rstrip("_") + ".wav")
+                write_wav(out_w, 1.9)
+                h = Mock()
+                h.result.return_value = SimpleNamespace(success=True, generated_files=[str(out_w)], errors=[])
+                return h
+
+            session.submit_task.side_effect = fake_submit
+            service = StudioService(session_override=session, outputs_dir_override=folder)
+            client = TestClient(create_app(service))
+            rev = str(src.stat().st_mtime_ns)
+
+            bad = client.post("/api/video/lipread/dub", json={
+                "path": src.name, "revision": rev,
+                "cues": [{"start_ms": 0, "end_ms": 1000, "text": "Hi"}],
+                "model_type": "tts_demo", "mix_mode": "mix",
+            })
+            self.assertEqual(bad.status_code, 400)
+
+            upload = service.upload_attachment("clip.mp4", src.read_bytes())
+            ok = client.post("/api/video/lipread/dub", json={
+                "path": upload["path"], "revision": upload["revision"],
+                "cues": [
+                    {"start_ms": 0, "end_ms": 1200, "text": "Hello world"},
+                    {"start_ms": 1200, "end_ms": 2800, "text": "Second line"},
+                ],
+                "model_type": "tts_demo", "mix_mode": "replace", "attach_subtitles": True,
+            })
+            self.assertEqual(ok.status_code, 200, ok.text)
+            job_id = ok.json()["jobs"][0]["id"]
+            import time
+            for _ in range(100):
+                j = next(item for item in service.list_jobs() if item["id"] == job_id)
+                if j["status"] not in ("queued", "running", "cancelling"):
+                    break
+                time.sleep(0.05)
+            self.assertEqual(j["status"], "done", j)
+            self.assertTrue(any(f.endswith(".mp4") and "Dubbed-" in f for f in j["outputs"]))
+            self.assertFalse(list(root.glob("studioDub_*")))
+            self.assertIn("trimmed", j["status_text"])
+            result = Path(j["outputs"][0])
+            self.assertEqual(result.parent, root)
+            self.assertIn(result.name, [item["path"] for item in service.list_gallery()])
+            self.assertEqual(service._read_sources(result)["video_source"], upload["path"])
+
+    def test_lip_reading_multi_speaker_dubbing_and_validation(self):
+        import shutil
+        import time
+        import wave
+        import numpy as np
+        from threading import Event
+        from types import SimpleNamespace
+        from PIL import Image
+        from plugins.studio.lipread_dub import build_dub_timeline, format_srt
+        from plugins.studio.tests.test_studio_ui import encode_video
+
+        ffmpeg = shutil.which("ffmpeg")
+        self.assertIsNotNone(ffmpeg)
+        srt_labeled = format_srt(
+            [
+                {"start_ms": 0, "end_ms": 1000, "text": "Hello", "speaker_id": "spk-1"},
+                {"start_ms": 500, "end_ms": 1500, "text": "Hi there", "speaker_id": None},
+            ],
+            speaker_names={"spk-1": "Alice"},
+        )
+        self.assertIn("Alice: Hello", srt_labeled)
+        self.assertIn("\nHi there\n", srt_labeled)
+        self.assertNotIn("Unassigned:", srt_labeled)
+
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            src = root / "scene.mp4"
+            src.write_bytes(encode_video([Image.new("RGB", (128, 96), "teal") for _ in range(24)], 6, lambda: False).video)
+
+            def write_wav(path, sec, freq=220):
+                with wave.open(str(path), "wb") as wav:
+                    wav.setnchannels(1)
+                    wav.setsampwidth(2)
+                    wav.setframerate(16000)
+                    t = np.linspace(0, sec, int(16000 * sec), endpoint=False)
+                    samples = (np.sin(2 * np.pi * freq * t) * 14000).astype(np.int16)
+                    wav.writeframes(samples.tobytes())
+
+            # Test overlapping multi-speaker mix limits peak cleanly (no hard int16 overflow clipping).
+            w1 = root / "s1.wav"
+            w2 = root / "s2.wav"
+            write_wav(w1, 1.0, 220)
+            write_wav(w2, 1.0, 330)
+            mixed_wav = root / "mixed.wav"
+            build_dub_timeline(
+                ffmpeg,
+                [
+                    ({"start_ms": 0, "end_ms": 1000, "text": "A"}, w1),
+                    ({"start_ms": 100, "end_ms": 1100, "text": "B"}, w2),
+                ],
+                2000,
+                mixed_wav,
+                Event(),
+            )
+            self.assertTrue(mixed_wav.is_file())
+            with wave.open(str(mixed_wav), "rb") as wav:
+                pcm = np.frombuffer(wav.readframes(wav.getnframes()), dtype=np.int16)
+                self.assertTrue(np.abs(pcm).max() > 1000)
+
+            upload_vid = service_vid = None
+            session = Mock()
+            speech_meta = dict(
+                model_type="tts_multi",
+                name="Multi Speech",
+                main_output=["audio"],
+                availability={"status": "available"},
+                capabilities={"audio_drive": True},
+            )
+            session.list_model_metadata.return_value = [speech_meta]
+            session.get_model_def.return_value = dict(
+                metadata=speech_meta,
+                no_lora=True,
+                audio_prompt_type_sources={"selection": ["", "A"]},
+            )
+            session.get_default_settings.return_value = {"audio_prompt_type": "", "seed": 5}
+            session.get_model_settings.return_value = {"settings": []}
+            session.merge_settings_with_defaults.side_effect = lambda s: dict(s)
+
+            submitted = []
+
+            def fake_submit(settings):
+                submitted.append(dict(settings))
+                out_w = root / f"{settings['output_filename'].rstrip('_')}.wav"
+                write_wav(out_w, 0.8, 260)
+                h = Mock()
+                h.result.return_value = SimpleNamespace(success=True, generated_files=[str(out_w)], errors=[])
+                return h
+
+            session.submit_task.side_effect = fake_submit
+            service = StudioService(session_override=session, outputs_dir_override=folder)
+            client = TestClient(create_app(service))
+
+            upload_vid = service.upload_attachment("scene.mp4", src.read_bytes())
+            v_alice = root / "alice.wav"
+            v_bob = root / "bob.wav"
+            write_wav(v_alice, 0.5, 180)
+            write_wav(v_bob, 0.5, 440)
+            up_alice = service.upload_attachment("alice.wav", v_alice.read_bytes())
+            up_bob = service.upload_attachment("bob.wav", v_bob.read_bytes())
+
+            # Duplicate speaker IDs -> 400
+            dup = client.post("/api/video/lipread/dub", json={
+                "path": upload_vid["path"], "revision": upload_vid["revision"],
+                "cues": [{"start_ms": 0, "end_ms": 800, "text": "Hi", "speaker_id": "spk-1"}],
+                "speakers": [{"id": "spk-1", "name": "A"}, {"id": "spk-1", "name": "B"}],
+                "model_type": "tts_multi",
+            })
+            self.assertEqual(dup.status_code, 400)
+
+            # Unknown speaker_id -> 400
+            unk = client.post("/api/video/lipread/dub", json={
+                "path": upload_vid["path"], "revision": upload_vid["revision"],
+                "cues": [{"start_ms": 0, "end_ms": 800, "text": "Hi", "speaker_id": "spk-99"}],
+                "speakers": [{"id": "spk-1", "name": "Alice"}],
+                "model_type": "tts_multi",
+            })
+            self.assertEqual(unk.status_code, 400)
+
+            # Same-speaker overlap -> 400
+            same_ov = client.post("/api/video/lipread/dub", json={
+                "path": upload_vid["path"], "revision": upload_vid["revision"],
+                "cues": [
+                    {"start_ms": 0, "end_ms": 1200, "text": "One", "speaker_id": "spk-1"},
+                    {"start_ms": 900, "end_ms": 1800, "text": "Two", "speaker_id": "spk-1"},
+                ],
+                "speakers": [{"id": "spk-1", "name": "Alice"}],
+                "model_type": "tts_multi",
+            })
+            self.assertEqual(same_ov.status_code, 400)
+
+            # Missing/expired speaker voice reference -> 400
+            missing_ref = client.post("/api/video/lipread/dub", json={
+                "path": upload_vid["path"], "revision": upload_vid["revision"],
+                "cues": [{"start_ms": 0, "end_ms": 800, "text": "Hi", "speaker_id": "spk-1"}],
+                "speakers": [{"id": "spk-1", "name": "Alice", "audio_guide": "studio_uploads/deleted.wav"}],
+                "model_type": "tts_multi",
+            })
+            self.assertEqual(missing_ref.status_code, 400)
+            self.assertIn("Alice", missing_ref.text)
+
+            # All speakers muted -> 400
+            all_muted = client.post("/api/video/lipread/dub", json={
+                "path": upload_vid["path"], "revision": upload_vid["revision"],
+                "cues": [{"start_ms": 0, "end_ms": 800, "text": "Hi", "speaker_id": "spk-1"}],
+                "speakers": [{"id": "spk-1", "name": "Alice", "muted": True}],
+                "model_type": "tts_multi",
+            })
+            self.assertEqual(all_muted.status_code, 400)
+
+            # Valid multi-speaker request: Alice + Bob overlapping, Charlie default voice, Dave muted excluded!
+            res = client.post("/api/video/lipread/dub", json={
+                "path": upload_vid["path"], "revision": upload_vid["revision"],
+                "cues": [
+                    {"start_ms": 0, "end_ms": 1200, "text": "Hello from Alice", "speaker_id": "spk-1"},
+                    {"start_ms": 400, "end_ms": 1600, "text": "Bob replies", "speaker_id": "spk-2"},
+                    {"start_ms": 1800, "end_ms": 2600, "text": "Default voice cue", "speaker_id": "spk-3"},
+                    {"start_ms": 2700, "end_ms": 3400, "text": "Muted skipped", "speaker_id": "spk-4"},
+                ],
+                "speakers": [
+                    {"id": "spk-1", "name": "Alice", "audio_guide": up_alice["path"], "muted": False},
+                    {"id": "spk-2", "name": "Bob", "audio_guide": up_bob["path"], "muted": False},
+                    {"id": "spk-3", "name": "Charlie", "audio_guide": None, "muted": False},
+                    {"id": "spk-4", "name": "Dave", "audio_guide": up_bob["path"], "muted": True},
+                ],
+                "model_type": "tts_multi",
+                "mix_mode": "replace",
+                "attach_subtitles": True,
+                "include_speaker_labels": True,
+            })
+            self.assertEqual(res.status_code, 200, res.text)
+            job_id = res.json()["jobs"][0]["id"]
+            for _ in range(100):
+                j = next(item for item in service.list_jobs() if item["id"] == job_id)
+                if j["status"] not in ("queued", "running", "cancelling"):
+                    break
+                time.sleep(0.05)
+            self.assertEqual(j["status"], "done", j)
+            self.assertEqual(len(submitted), 3)
+            self.assertEqual([s["prompt"] for s in submitted], ["Hello from Alice", "Bob replies", "Default voice cue"])
+            self.assertEqual(submitted[0].get("audio_guide"), str((root / up_alice["path"]).resolve()))
+            self.assertEqual(submitted[1].get("audio_guide"), str((root / up_bob["path"]).resolve()))
+            self.assertFalse(submitted[2].get("audio_guide"))  # No leakage from Alice/Bob!
+            self.assertTrue(any(f.endswith(".mp4") and "Dubbed-" in f for f in j["outputs"]))
+            self.assertFalse(list(root.glob("studioDub_*")))
+
+            # 600-cue limit still rejects 601 combined cues
+            too_many = client.post("/api/video/lipread/dub", json={
+                "path": upload_vid["path"], "revision": upload_vid["revision"],
+                "cues": [{"start_ms": i * 5, "end_ms": i * 5 + 4, "text": "x", "speaker_id": f"spk-{(i % 2) + 1}"} for i in range(601)],
+                "speakers": [{"id": "spk-1", "name": "Alice"}, {"id": "spk-2", "name": "Bob"}],
+                "model_type": "tts_multi",
+            })
+            self.assertEqual(too_many.status_code, 422)
+
+
+class SubtitleSegmentationTests(TestCase):
+    def test_audio_word_timestamp_segmentation_english_and_arabic(self):
+        from plugins.studio.lipread_segment import segment_timed_words
+
+        # English: two sentences separated by a 600 ms pause.
+        words = [
+            {"text": "Hello", "start_ms": 100, "end_ms": 450},
+            {"text": "everyone,", "start_ms": 470, "end_ms": 950},
+            {"text": "welcome.", "start_ms": 980, "end_ms": 1450},
+            {"text": "Today", "start_ms": 2050, "end_ms": 2400},
+            {"text": "we", "start_ms": 2420, "end_ms": 2600},
+            {"text": "test", "start_ms": 2620, "end_ms": 2950},
+            {"text": "subtitles.", "start_ms": 2980, "end_ms": 3600},
+        ]
+        segs = segment_timed_words(words, 0, 4000)
+        self.assertEqual(len(segs), 2)
+        self.assertEqual(segs[0]["text"], "Hello everyone, welcome.")
+        self.assertEqual(segs[1]["text"], "Today we test subtitles.")
+        self.assertGreaterEqual(segs[1]["start_ms"] - segs[0]["end_ms"], 300)
+        self.assertTrue(all(s["timing_source"] == "whisper_word" for s in segs))
+        self.assertEqual(" ".join(s["text"] for s in segs).split(), [w["text"] for w in words])
+
+        # Arabic RTL preservation and clause/pause segmentation.
+        ar_words = [
+            {"text": "مرحبا", "start_ms": 0, "end_ms": 500},
+            {"text": "بكم", "start_ms": 520, "end_ms": 900},
+            {"text": "في", "start_ms": 920, "end_ms": 1150},
+            {"text": "الاستوديو،", "start_ms": 1170, "end_ms": 1800},
+            {"text": "كيف", "start_ms": 2400, "end_ms": 2800},
+            {"text": "حالكم", "start_ms": 2820, "end_ms": 3300},
+            {"text": "اليوم؟", "start_ms": 3320, "end_ms": 3900},
+        ]
+        ar_segs = segment_timed_words(ar_words, 0, 4200)
+        self.assertEqual(len(ar_segs), 2)
+        self.assertEqual(ar_segs[0]["text"], "مرحبا بكم في الاستوديو،")
+        self.assertEqual(ar_segs[1]["text"], "كيف حالكم اليوم؟")
+
+    def test_visual_pause_missing_faces_and_fallback_segmentation(self):
+        import numpy as np
+        from plugins.studio.lipread_segment import segment_from_activity, validate_segments
+
+        # 8.6s visual utterance with a genuine 600ms pause at frames 85..100 (3400..4000 ms)
+        # and leading missing-face frames 0..19 (0..800 ms).
+        activity = np.full(215, 2.5, dtype=float)
+        activity[85:100] = 0.2
+        # Brief 2-frame closure should NOT trigger a split.
+        activity[40:42] = 0.1
+        valid_mask = [False] * 20 + [True] * 195
+        text = "I AM GOING TO START A NEW TEST AND THEN WE WILL SEE IT WORK"
+        segs = segment_from_activity(text, 0, 8600, activity=activity, step_ms=40, valid_mask=valid_mask, source="visual_estimated")
+        self.assertGreaterEqual(len(segs), 2)
+        self.assertGreaterEqual(segs[0]["start_ms"], 800)
+        self.assertEqual(" ".join(s["text"] for s in segs).split(), text.split())
+        self.assertTrue(all(segs[i]["end_ms"] <= segs[i + 1]["start_ms"] for i in range(len(segs) - 1)))
+
+        # Missing timing fallback: long text without pauses still preserves words proportionally.
+        prop = segment_from_activity(
+            "THIS IS A VERY LONG SINGLE UTTERANCE WITHOUT ANY PAUSES OR PUNCTUATION MARKS AT ALL SO IT NEEDS SPLITTING",
+            0, 9000, activity=None, source="visual_estimated",
+        )
+        self.assertGreaterEqual(len(prop), 2)
+        self.assertEqual(" ".join(s["text"] for s in prop).split(),
+                         "THIS IS A VERY LONG SINGLE UTTERANCE WITHOUT ANY PAUSES OR PUNCTUATION MARKS AT ALL SO IT NEEDS SPLITTING".split())
+        self.assertTrue(any(s["timing_source"] == "proportional_estimated" for s in prop))
+
+        # Short intact utterance stays 1 cue; validate_segments rejects word loss.
+        short = segment_from_activity("HELLO WORLD", 0, 1800, activity=None)
+        self.assertEqual(len(short), 1)
+        guarded = validate_segments([{"start_ms": 0, "end_ms": 900, "text": "HELLO"}], "HELLO WORLD", 0, 1800)
+        self.assertEqual(len(guarded), 1)
+        self.assertEqual(guarded[0]["text"], "HELLO WORLD")
+
+    def test_worker_segments_cues_and_clears_split_alternatives(self):
+        import numpy as np
+        from plugins.studio.lipread_tracking import run as run_worker
+
+        events = []
+        with patch("plugins.studio.lipread_tracking.emit", side_effect=lambda **kw: events.append(kw)):
+            # Mocked Whisper returning word timestamps across two sentences -> 2 cues, alternatives cleared on split.
+            run_worker(
+                Path("av.mp4"),
+                {"mode": "audio", "language": "en", "start_ms": 0, "end_ms": 5000},
+                read_frames=lambda *_: None,
+                mouth_frames=lambda *_, **__: None,
+                load_model=lambda *_: None,
+                decode_candidates=lambda *_: ["X"],
+                read_audio=lambda *_: np.ones(16000 * 5, dtype=np.float32) * 0.1,
+                load_whisper=lambda *_: ("m", "p", None, None),
+                decode_whisper=lambda *_, **__: (
+                    "First sentence here. Second sentence now.",
+                    ["Alt whole chunk"],
+                    [
+                        {"text": "First", "start_ms": 100, "end_ms": 500},
+                        {"text": "sentence", "start_ms": 520, "end_ms": 1000},
+                        {"text": "here.", "start_ms": 1020, "end_ms": 1500},
+                        {"text": "Second", "start_ms": 2300, "end_ms": 2800},
+                        {"text": "sentence", "start_ms": 2820, "end_ms": 3400},
+                        {"text": "now.", "start_ms": 3420, "end_ms": 4200},
+                    ],
+                ),
+            )
+        res = events[-1]["result"]
+        self.assertEqual(len(res["cues"]), 2)
+        self.assertEqual(res["cues"][0]["estimated_transcript"], "First sentence here.")
+        self.assertEqual(res["cues"][1]["estimated_transcript"], "Second sentence now.")
+        self.assertEqual(res["cues"][0]["alternatives"], [])
+        self.assertEqual(res["cues"][0]["timing_source"], "whisper_word")
+        self.assertEqual(res["estimated_transcript"], "First sentence here. Second sentence now.")
+
+    def test_multi_subtitle_chunk_overlap_and_skipped_visual_activity(self):
+        import numpy as np
+        from plugins.studio.lipread_tracking import InsufficientFaceCoverage, run as run_worker
+
+        # Finding 2: Chunk 1 has 2 sentences; Chunk 2 overlaps across both sentences ("left. Go home.").
+        # Also verify a third non-overlapping chunk keeps legitimate repeated dialogue.
+        chunk_outputs = iter([
+            (
+                "We left. Go home.",
+                [],
+                [
+                    {"text": "We", "start_ms": 200, "end_ms": 800},
+                    {"text": "left.", "start_ms": 850, "end_ms": 1400},
+                    {"text": "Go", "start_ms": 2400, "end_ms": 2900},
+                    {"text": "home.", "start_ms": 2950, "end_ms": 3600},
+                ],
+            ),
+            (
+                "left. Go home. Next we sing.",
+                [],
+                [
+                    {"text": "left.", "start_ms": 0, "end_ms": 100},
+                    {"text": "Go", "start_ms": 120, "end_ms": 200},
+                    {"text": "home.", "start_ms": 220, "end_ms": 320},
+                    {"text": "Next", "start_ms": 500, "end_ms": 900},
+                    {"text": "we", "start_ms": 920, "end_ms": 1200},
+                    {"text": "sing.", "start_ms": 1220, "end_ms": 1800},
+                ],
+            ),
+            (
+                "Next we sing.",
+                [],
+                [
+                    {"text": "Next", "start_ms": 100, "end_ms": 500},
+                    {"text": "we", "start_ms": 520, "end_ms": 800},
+                    {"text": "sing.", "start_ms": 820, "end_ms": 1400},
+                ],
+            ),
+        ])
+        events = []
+        # Create continuous audio with zero pauses at chunk 1/2 cut (15s) so pad=240 triggers,
+        # and a genuine pause at chunk 2/3 cut (30s) so pad=0 preserves non-overlapping repeat.
+        audio = np.ones(16000 * 40, dtype=np.float32) * 0.2
+        audio[16000 * 26 : 16000 * 28] = 0.0  # pause near 27s (chunk 2/3 ideal ~26.6s)
+        with patch("plugins.studio.lipread_tracking.emit", side_effect=lambda **kw: events.append(kw)):
+            run_worker(
+                Path("long_av.mp4"),
+                {"mode": "audio", "language": "en", "start_ms": 0, "end_ms": 40000},
+                read_frames=lambda *_: None,
+                mouth_frames=lambda *_, **__: None,
+                load_model=lambda *_: None,
+                decode_candidates=lambda *_: ["X"],
+                read_audio=lambda *_: audio,
+                load_whisper=lambda *_: ("m", "p", None, None),
+                decode_whisper=lambda *_, **__: next(chunk_outputs),
+            )
+        res = events[-1]["result"]
+        self.assertEqual(res["estimated_transcript"], "We left. Go home. Next we sing. Next we sing.")
+        self.assertEqual([c["estimated_transcript"] for c in res["cues"]],
+                         ["We left.", "Go home.", "Next we sing.", "Next we sing."])
+
+        # Finding 3: skipped first section -> surviving second section still uses visual_activity & visual pauses.
+        surv_crops = np.full((250, 88, 88, 3), 120, dtype=np.uint8)
+        # Active motion everywhere except frames 100..120 (800 ms visual pause at 4.0..4.8 s into surviving chunk).
+        for f in range(250):
+            if not 100 <= f < 120:
+                surv_crops[f, 30:58, 20:68] = (f * 37) % 255
+        call_idx = [0]
+
+        def fake_mouth(path, s, require_motion=True):
+            call_idx[0] += 1
+            if call_idx[0] == 1:
+                raise InsufficientFaceCoverage("No consistent face.")
+            s["track"] = [[0.1, 0.1, 0.2, 0.2]] * 250
+            s["openings"] = [0.1 if 100 <= i < 120 else (0.1 + 0.1 * (i % 3)) for i in range(250)]
+            return surv_crops, 1.0
+
+        events2 = []
+        with patch("plugins.studio.lipread_tracking.emit", side_effect=lambda **kw: events2.append(kw)):
+            run_worker(
+                Path("skip.mp4"),
+                {"mode": "lip", "start_ms": 0, "end_ms": 20000, "display": [640, 480]},
+                read_frames=lambda *_: None,
+                mouth_frames=fake_mouth,
+                load_model=lambda *_: ("m", "t"),
+                decode_candidates=lambda *_: ["HELLO THERE FRIEND WE ARE TESTING THIS NOW"],
+            )
+        res2 = events2[-1]["result"]
+        self.assertGreaterEqual(len(res2["cues"]), 2)
+        self.assertEqual(res2["cues"][0]["timing_source"], "visual_estimated")
+        self.assertTrue(any(res2["cues"][i + 1]["start_ms"] - res2["cues"][i]["end_ms"] >= 400
+                            for i in range(len(res2["cues"]) - 1)))
+        self.assertEqual(res2["estimated_transcript"], "HELLO THERE FRIEND WE ARE TESTING THIS NOW")
+
+    def test_natural_sentence_boundaries_and_dub_limit_boundaries(self):
+        import shutil
+        import wave
+        import numpy as np
+        from threading import Event
+        from pydantic import ValidationError
+        from plugins.studio.api import LipDubRequest
+        from plugins.studio.lipread_dub import MAX_DUB_CUES, build_dub_timeline
+        from plugins.studio.lipread_segment import segment_from_activity
+
+        text = "AND THEN ONE BOY DIED YOU FEEL LIKE THAT DON'T YOU"
+        segs = segment_from_activity(text, 8640, 17263, activity=None, source="visual_estimated")
+        self.assertEqual([s["text"] for s in segs], [
+            "AND THEN ONE BOY DIED",
+            "YOU FEEL LIKE THAT",
+            "DON'T YOU",
+        ])
+        self.assertEqual(" ".join(s["text"] for s in segs).split(), text.split())
+
+        ar_text = "مرحبا بكم في الاستوديو الآن نحن نختبر تقسيم الجمل بشكل طبيعي ومرتب جدا"
+        ar_segs = segment_from_activity(ar_text, 0, 9000, activity=None, source="visual_estimated")
+        self.assertEqual(" ".join(s["text"] for s in ar_segs).split(), ar_text.split())
+        self.assertFalse(any(s["text"].endswith(("في", "من", "على")) for s in ar_segs))
+
+        # Finding 5: boundary tests at 199, 200, 201 and MAX_DUB_CUES + 1.
+        for count in (199, 200, 201, MAX_DUB_CUES):
+            req = LipDubRequest(
+                path="clip.mp4",
+                revision="123",
+                model_type="tts_demo",
+                cues=[{"start_ms": i * 500, "end_ms": i * 500 + 400, "text": f"Line {i}"} for i in range(count)],
+            )
+            self.assertEqual(len(req.cues), count)
+        with self.assertRaises(ValidationError):
+            LipDubRequest(
+                path="clip.mp4",
+                revision="123",
+                model_type="tts_demo",
+                cues=[{"start_ms": i * 500, "end_ms": i * 500 + 400, "text": f"Line {i}"} for i in range(MAX_DUB_CUES + 1)],
+            )
+
+        # Verify batched build_dub_timeline works cleanly across >24 (e.g. 36) cues using inline -filter_complex.
+        ffmpeg = shutil.which("ffmpeg")
+        self.assertIsNotNone(ffmpeg)
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            wav_path = root / "tone.wav"
+            with wave.open(str(wav_path), "wb") as wav:
+                wav.setnchannels(1)
+                wav.setsampwidth(2)
+                wav.setframerate(16000)
+                wav.writeframes((np.ones(4000, dtype=np.int16) * 500).tobytes())
+            cue_files = [({"start_ms": i * 300, "end_ms": i * 300 + 250, "text": "Hi"}, wav_path) for i in range(36)]
+            out_wav = root / "batched_dub.wav"
+            from plugins.studio import lipread_dub
+            seen_args = []
+            orig_render = lipread_dub.render_copy
+            def spy_render(cmd_ffmpeg, args, *a, **kw):
+                seen_args.append(list(args))
+                return orig_render(cmd_ffmpeg, args, *a, **kw)
+            with patch("plugins.studio.lipread_dub.render_copy", side_effect=spy_render):
+                build_dub_timeline(ffmpeg, cue_files, 12000, out_wav, Event())
+            self.assertTrue(out_wav.is_file())
+            self.assertEqual(len(seen_args), 3)  # 24 + 12 cues + final 2-batch merge
+            self.assertTrue(all("-filter_complex" in a and "-filter_complex_script" not in a for a in seen_args))
+
+
 class DownloadSizeTests(TestCase):
     def test_remaining_download(self):
         from plugins.studio import download_size as sizes
@@ -50,6 +1288,223 @@ class DownloadSizeTests(TestCase):
             self.assertEqual(client.get(url).json()["download_size_bytes"], 200)
             self.assertEqual(head.call_count, 3)
             self.assertTrue(head.call_args.kwargs["allow_redirects"])
+
+    def test_persistent_cache_and_fingerprint_invalidation(self):
+        from unittest.mock import MagicMock
+        from plugins.studio import download_size as sizes
+
+        with TemporaryDirectory() as tmp:
+            host = Mock()
+            host.get_model_def.return_value = {
+                "metadata": {"main_output": ["video"], "availability": {"status": "partial"}},
+            }
+            deps = host._get_dropdown_deps.return_value
+            deps.get_model_recursive_prop.return_value = []
+            deps.get_local_model_filename.return_value = "installed"
+            host.get_base_model_type.return_value = "demo"
+            handler = Mock()
+            handler.query_model_files.return_value = []
+            host.model_types_handlers = {"demo": handler}
+            session = Mock()
+            session._ensure_runtime.return_value.module = host
+            session.list_model_metadata.return_value = [
+                {"model_type": "demo", "name": "Demo", "main_output": ["video"], "availability": {"status": "partial"}}
+            ]
+            session.get_model_def.return_value = host.get_model_def.return_value
+
+            sizes.clear_caches()
+            self.addCleanup(sizes.clear_caches)
+
+            def make_head_resp(length):
+                resp = MagicMock()
+                resp.__enter__.return_value = SimpleNamespace(status_code=200, headers={"Content-Length": str(length)})
+                return resp
+
+            missing = [{"filename": "https://example.org/a"}, {"filename": "https://example.org/b"}]
+            with patch.object(sizes.constants, "HF_HUB_OFFLINE", False), patch.object(
+                    sizes.model_dropdowns, "get_missing_core_file_entries_for_status", side_effect=lambda *_: list(missing)
+            ), patch.object(sizes.requests, "head", side_effect=[make_head_resp(100), make_head_resp(250)]) as head:
+                svc1 = StudioService(session_override=session, outputs_dir_override=tmp)
+                client1 = TestClient(create_app(svc1))
+                self.assertEqual(client1.get("/api/models/demo/download-size").json()["download_size_bytes"], 350)
+                self.assertEqual(head.call_count, 2)
+                self.assertTrue((Path(tmp) / ".studio-download-sizes.json").is_file())
+
+            # Fresh StudioService instance after restart, offline: returns cached size with 0 HEAD calls.
+            with patch.object(sizes.constants, "HF_HUB_OFFLINE", True), patch.object(
+                    sizes.model_dropdowns, "get_missing_core_file_entries_for_status", side_effect=lambda *_: list(missing)
+            ), patch.object(sizes.requests, "head", side_effect=AssertionError("unexpected HEAD")):
+                svc2 = StudioService(session_override=session, outputs_dir_override=tmp)
+                client2 = TestClient(create_app(svc2))
+                self.assertEqual(client2.get("/api/models/demo/download-size").json()["download_size_bytes"], 350)
+                catalog = client2.get("/api/catalog").json()["models"]
+                self.assertEqual(catalog[0]["download_size_bytes"], 350)
+
+            # File 'a' installed -> fingerprint shrinks to ['b']. Still 0 network calls because 'b' URL size is cached!
+            missing = [{"filename": "https://example.org/b"}]
+            with patch.object(sizes.constants, "HF_HUB_OFFLINE", True), patch.object(
+                    sizes.model_dropdowns, "get_missing_core_file_entries_for_status", side_effect=lambda *_: list(missing)
+            ), patch.object(sizes.requests, "head", side_effect=AssertionError("unexpected HEAD")):
+                self.assertEqual(client2.get("/api/models/demo/download-size").json()["download_size_bytes"], 250)
+                self.assertEqual(client2.get("/api/catalog").json()["models"][0]["download_size_bytes"], 250)
+
+            # New file 'c' added -> only 'c' is fetched; 'b' comes from disk URL cache.
+            missing = [{"filename": "https://example.org/b"}, {"filename": "https://example.org/c"}]
+            with patch.object(sizes.constants, "HF_HUB_OFFLINE", False), patch.object(
+                    sizes.model_dropdowns, "get_missing_core_file_entries_for_status", side_effect=lambda *_: list(missing)
+            ), patch.object(sizes.requests, "head", side_effect=[make_head_resp(400)]) as head:
+                self.assertEqual(client2.get("/api/models/demo/download-size").json()["download_size_bytes"], 650)
+                self.assertEqual(head.call_count, 1)
+
+            # All files installed -> clears stale target and returns None.
+            missing = []
+            with patch.object(sizes.constants, "HF_HUB_OFFLINE", True), patch.object(
+                    sizes.model_dropdowns, "get_missing_core_file_entries_for_status", side_effect=lambda *_: list(missing)
+            ):
+                self.assertIsNone(client2.get("/api/models/demo/download-size").json()["download_size_bytes"])
+                self.assertIsNone(client2.get("/api/catalog").json()["models"][0]["download_size_bytes"])
+
+    def test_huggingface_x_linked_size_and_unlisted_folder(self):
+        from unittest.mock import MagicMock
+        from plugins.studio import download_size as sizes
+
+        with TemporaryDirectory() as tmp:
+            cache = sizes.DownloadSizeCache(Path(tmp) / ".studio-download-sizes.json")
+            host = Mock()
+            host.get_model_def.return_value = {"VAE_URLs": []}
+            deps = host._get_dropdown_deps.return_value
+            deps.get_model_recursive_prop.return_value = []
+            host.get_base_model_type.return_value = "demo"
+            handler = Mock()
+            handler.query_model_files.return_value = [
+                {
+                    "repoId": "DeepBeepMeep/Demo",
+                    "sourceFolderList": ["weights", "unlisted_dir"],
+                    "targetFolderList": [None, None],
+                    "fileList": [["main.safetensors"], []],
+                }
+            ]
+            host.model_types_handlers = {"demo": handler}
+            host.fl.locate_file.return_value = None
+            host.fl.locate_folder.return_value = None
+
+            sizes.clear_caches()
+            self.addCleanup(sizes.clear_caches)
+
+            head_resp = MagicMock()
+            head_resp.__enter__.return_value = SimpleNamespace(
+                status_code=302,
+                headers={"X-Linked-Size": "500"},
+            )
+            tree_resp = SimpleNamespace(
+                status_code=200,
+                json=lambda: [
+                    {"type": "file", "path": "unlisted_dir/a.bin", "size": 120},
+                    {"type": "file", "path": "unlisted_dir/b.bin", "size": 80},
+                ],
+            )
+            with patch.object(sizes.constants, "HF_HUB_OFFLINE", False), patch.object(
+                    sizes.model_dropdowns, "get_missing_core_file_entries_for_status", return_value=[]
+            ), patch.object(sizes.requests, "head", return_value=head_resp) as head, patch.object(
+                    sizes.requests, "get", return_value=tree_resp
+            ) as get:
+                total = sizes.remaining_bytes(host, "demo", cache=cache)
+                self.assertEqual(total, 700)
+                self.assertFalse(head.call_args.kwargs["allow_redirects"])
+                self.assertEqual(get.call_count, 1)
+
+            # Cached tree and sizes survive offline cache-only lookup.
+            with patch.object(sizes.constants, "HF_HUB_OFFLINE", True), patch.object(
+                    sizes.model_dropdowns, "get_missing_core_file_entries_for_status", return_value=[]
+            ), patch.object(sizes.requests, "head", side_effect=AssertionError("unexpected HEAD")), patch.object(
+                    sizes.requests, "get", side_effect=AssertionError("unexpected GET")
+            ):
+                self.assertEqual(sizes.remaining_bytes(host, "demo", cache=cache, cache_only=True), 700)
+
+    def test_soundtrack_postprocess_and_preset_download_sizes(self):
+        from unittest.mock import MagicMock
+        from plugins.studio import download_size as sizes
+
+        with TemporaryDirectory() as tmp:
+            session = Mock()
+            session.list_model_metadata.return_value = []
+            session.get_model_def.return_value = {
+                "metadata": {"main_output": ["video"]},
+                "no_lora": False,
+            }
+            session.get_default_settings.return_value = {"num_inference_steps": 8}
+            session.list_loras.return_value = {"loras": []}
+            session.get_model_settings.side_effect = lambda model, profile_id=None, **kw: (
+                {"content": {"activated_loras": ["https://example.org/fast_lora.safetensors"], "loras_multipliers": "1.0"}}
+                if profile_id else {"settings": [{"id": "preset:folder/fast.json"}]}
+            )
+            svc = StudioService(session_override=session, outputs_dir_override=tmp)
+            client = TestClient(create_app(svc))
+
+            sizes.clear_caches()
+            self.addCleanup(sizes.clear_caches)
+
+            def make_head_resp(length):
+                resp = MagicMock()
+                resp.__enter__.return_value = SimpleNamespace(status_code=200, headers={"Content-Length": str(length)})
+                return resp
+
+            # 1) Preset download size + model_schema cache hydration.
+            with patch.object(sizes.constants, "HF_HUB_OFFLINE", False), patch.object(
+                    sizes.requests, "head", return_value=make_head_resp(123456)
+            ) as head:
+                res = client.get("/api/models/demo/presets/preset:folder/fast.json/download-size")
+                self.assertEqual(res.status_code, 200, res.text)
+                self.assertEqual(res.json()["download_size_bytes"], 123456)
+                self.assertEqual(head.call_count, 1)
+
+            with patch.object(sizes.constants, "HF_HUB_OFFLINE", True), patch.object(
+                    sizes.requests, "head", side_effect=AssertionError("unexpected HEAD")
+            ):
+                schema = client.get("/api/models/demo").json()
+                self.assertEqual(schema["presets"][0]["download_size_bytes"], 123456)
+
+            # 2) Soundtrack download size.
+            fake_handler = Mock()
+            fake_handler.enabled.return_value = True
+            fake_handler.query_download_defs.return_value = [
+                {"repoId": "DeepBeepMeep/Wan2.1", "sourceFolderList": ["mmaudio"], "fileList": [["v1.pth"]]}
+            ]
+            with patch("postprocessing.audio_processors.find_processor", return_value=fake_handler), patch(
+                    "shared.utils.files_locator.locate_file", return_value=None
+            ), patch("shared.utils.files_locator.locate_folder", return_value=None), patch.object(
+                    sizes.constants, "HF_HUB_OFFLINE", False
+            ), patch.object(sizes.requests, "head", return_value=make_head_resp(777)):
+                res = client.get("/api/models/studio_mmaudio/download-size")
+                self.assertEqual(res.status_code, 200)
+                self.assertEqual(res.json()["download_size_bytes"], 777)
+
+            # 3) Postprocess download size + /api/postprocess/catalog cache hydration.
+            fake_proc = {"id": "realesrgan", "label": "RealESRGAN x4", "type": "spatial_upsampling", "status": "enabled"}
+            fake_upscaler = Mock()
+            fake_upscaler.query_checkpoint_inventory.return_value = [
+                {
+                    "name": "RealESRGAN x4",
+                    "variant": "",
+                    "download_defs": [{"repoId": "DeepBeepMeep/Upscalers", "sourceFolderList": ["sr"], "fileList": [["realesrgan.pth"]]}],
+                }
+            ]
+            with patch("postprocessing.catalog.query_processes", side_effect=lambda *_, **__: [dict(fake_proc)]), patch(
+                    "postprocessing.catalog.find_processes", side_effect=lambda *_, **__: [dict(fake_proc)]
+            ), patch("postprocessing.catalog.call_processes", side_effect=lambda ps: ps), patch(
+                    "postprocessing.spatial_upsamplers.upsampler_handlers", return_value=[fake_upscaler]
+            ), patch("shared.utils.files_locator.locate_file", return_value=None), patch(
+                    "shared.utils.files_locator.locate_folder", return_value=None
+            ), patch.object(sizes.constants, "HF_HUB_OFFLINE", False), patch.object(
+                    sizes.requests, "head", return_value=make_head_resp(999000)
+            ):
+                res = client.get("/api/postprocess/image/realesrgan/download-size")
+                self.assertEqual(res.status_code, 200, res.text)
+                self.assertEqual(res.json()["download_size_bytes"], 999000)
+
+                with patch.object(sizes.requests, "head", side_effect=AssertionError("unexpected HEAD")):
+                    cat = client.get("/api/postprocess/catalog").json()
+                    self.assertEqual(cat["image"][0]["download_size_bytes"], 999000)
 
 
 def _png_bytes(size=(8, 8)):

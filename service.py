@@ -22,6 +22,7 @@ from typing import Any, Callable
 from zipfile import BadZipFile
 
 from .soundtrack import SoundtrackJob
+from .lipread_dub import MAX_DUB_CUES, build_dub_timeline, format_srt, mux_dubbed_video
 from .video import LocalRender, crop_args, frame_times, inspect_video, publish_file, render_copy, supports_encoder
 from .outpaint import EditorOutpaintJob, placement
 from .upscale import TileJob, positions
@@ -842,7 +843,10 @@ def _preset_catalog(session, model, defaults, loras):
                 local = _lora_name(file)
                 status = "installed" if local in installed else (
                     "download" if file.startswith(("http:", "https:")) else "missing")
-                files.append(dict(file=local, multiplier=weight, status=status))
+                entry_file = dict(file=local, multiplier=weight, status=status)
+                if status == "download":
+                    entry_file["url"] = file
+                files.append(entry_file)
             prompts = {key: content[key] for key in ("prompt", "negative_prompt", "alt_prompt")
                        if isinstance(content.get(key), str) and (content[key].strip() or key != "prompt")}
             values = {k: v for k, v in content.items()
@@ -876,6 +880,8 @@ class StudioService:
         self._standalone_session = None
         self._lock = threading.RLock()
         self._enhance_lock = threading.Lock()
+        from .lipread_jobs import LipJobs
+        self.lip_jobs = LipJobs(self)
         self._jobs: dict[str, dict[str, Any]] = {}
         self._soundtracks = {}
         self._job_handles: dict[str, Any] = {}
@@ -885,7 +891,24 @@ class StudioService:
         self._gallery_meta_cache: dict[tuple[Path, tuple], dict[str, Any]] = {}
         self._media_meta_cache: dict[tuple[str, int, int], dict[str, Any]] = {}
         self._mesh_view_cache: dict[tuple[str, str, str, str, int], bytes] = {}
+        self._size_cache: Any = None
+        self._size_cache_path: Path | None = None
         self._storage_initialized = False
+
+    def _download_size_cache(self):
+        from collections.abc import Mapping
+        from .download_size import DownloadSizeCache
+
+        cfg = getattr(self.plugin, "server_config", None)
+        can_disk = self._outputs_dir_override is not None or (
+            self.plugin is not None and (cfg is None or isinstance(cfg, Mapping))
+        )
+        target_path = (self.outputs_dir() / ".studio-download-sizes.json") if can_disk else None
+        with self._lock:
+            if self._size_cache is None or self._size_cache_path != target_path:
+                self._size_cache_path = target_path
+                self._size_cache = DownloadSizeCache(target_path)
+            return self._size_cache
 
     def _can_persist_storage(self) -> bool:
         return self.plugin is not None or self._outputs_dir_override is not None
@@ -1046,7 +1069,12 @@ class StudioService:
 
     # Catalog & Schema -------------------------------------------------------------------------------------------------------
     def list_catalog(self) -> dict[str, Any]:
+        from .download_size import remaining_bytes, remaining_soundtrack_bytes
+
         session = self._session()
+        cache = self._download_size_cache()
+        host = None
+        host_loaded = False
         records = session.list_model_metadata(include_availability=True, include_selection=True)
         models: list[dict[str, Any]] = []
         for meta in records:
@@ -1064,6 +1092,20 @@ class StudioService:
                 model_def, image_input, str(model_def.get("architecture") or model_type),
                 editor.get("kind") or "general", editor.get("route") or "",
             )
+            availability = meta.get("availability") or {}
+            dl_bytes = None
+            if availability.get("status") in ("missing", "partial") and cache.has_target(f"model:{model_type}"):
+                if not host_loaded:
+                    host_loaded = True
+                    try:
+                        host = session._ensure_runtime().module
+                    except Exception:
+                        host = None
+                if host is not None:
+                    try:
+                        dl_bytes = remaining_bytes(host, model_type, cache=cache, cache_only=True)
+                    except Exception:
+                        dl_bytes = None
             models.append(
                 {
                     "model_type": model_type,
@@ -1077,8 +1119,8 @@ class StudioService:
                     "description": str(model_def.get("description") or "").strip(),
                     "accelerated": meta.get("accelerated") or "none",
                     "specialities": meta.get("specialities") or [],
-                    "availability": meta.get("availability") or {},
-                    "download_size_bytes": None,
+                    "availability": availability,
+                    "download_size_bytes": dl_bytes,
                     "capabilities": caps,
                     "video_edit_modes": _video_edit_choices(model_def),
                     "image_edit_modes": _image_edit_choices(model_def),
@@ -1099,35 +1141,96 @@ class StudioService:
                     "resolutions": model_def.get("resolutions") or [],
                 }
             )
-        models.extend(_soundtrack_models())
+        soundtrack_methods = _soundtrack_methods()
+        for sm in _soundtrack_models():
+            key = sm["model_type"]
+            method = soundtrack_methods.get(key)
+            dl_bytes = None
+            if (sm.get("availability") or {}).get("status") in ("missing", "partial") and method and cache.has_target(f"model:{key}"):
+                try:
+                    dl_bytes = remaining_soundtrack_bytes(method, key, cache=cache, cache_only=True)
+                except Exception:
+                    dl_bytes = None
+            sm["download_size_bytes"] = dl_bytes
+            models.append(sm)
         return {"models": models}
 
     def download_size(self, model_type: str) -> dict[str, Any]:
-        from .download_size import remaining_bytes
+        from .download_size import remaining_bytes, remaining_soundtrack_bytes
 
+        cache = self._download_size_cache()
         size = None
         try:
-            size = remaining_bytes(self._session()._ensure_runtime().module, model_type)
+            soundtrack_methods = _soundtrack_methods()
+            if model_type in soundtrack_methods:
+                size = remaining_soundtrack_bytes(soundtrack_methods[model_type], model_type, cache=cache)
+            else:
+                size = remaining_bytes(self._session()._ensure_runtime().module, model_type, cache=cache)
         except Exception:
             logging.getLogger(__name__).debug("Download estimate unavailable for %s", model_type, exc_info=True)
         return {"model_type": model_type, "download_size_bytes": size}
 
-    def model_schema(self, model_type: str) -> dict[str, Any]:
+    def preset_download_size(self, model_type: str, preset_id: str) -> dict[str, Any]:
+        from .download_size import remaining_preset_bytes
+
         session = self._session()
+        model_def = session.get_model_def(model_type)
+        if model_def is None or _transcription_only(model_def):
+            raise KeyError(f"Unknown model_type: {model_type}")
+        loras = [] if model_def.get("no_lora") else list(session.list_loras(model_type).get("loras") or [])
+        installed = {_lora_name(file) for file in loras}
+        try:
+            content = _profile(session, model_type, preset_id)
+        except Exception as error:
+            raise KeyError(f"Unknown preset: {preset_id}") from error
+        urls = [
+            file for file, _ in _profile_weights(content)
+            if _lora_name(file) not in installed and file.startswith(("http:", "https:"))
+        ]
+        size = None
+        try:
+            size = remaining_preset_bytes(model_type, preset_id, urls, cache=self._download_size_cache())
+        except Exception:
+            logging.getLogger(__name__).debug("Preset download estimate unavailable for %s/%s", model_type, preset_id, exc_info=True)
+        return {"model_type": model_type, "preset_id": preset_id, "download_size_bytes": size}
+
+    def model_schema(self, model_type: str) -> dict[str, Any]:
+        from .download_size import remaining_preset_bytes, remaining_soundtrack_bytes
+
+        session = self._session()
+        cache = self._download_size_cache()
         if model_type in _soundtrack_methods():
-            return dict(_soundtrack_model(model_type), defaults={}, fields=[], loras=[], presets=[])
+            sm = _soundtrack_model(model_type)
+            method = _soundtrack_methods().get(model_type)
+            if (sm.get("availability") or {}).get("status") in ("missing", "partial") and method and cache.has_target(f"model:{model_type}"):
+                try:
+                    sm["download_size_bytes"] = remaining_soundtrack_bytes(method, model_type, cache=cache, cache_only=True)
+                except Exception:
+                    sm["download_size_bytes"] = None
+            return dict(sm, defaults={}, fields=[], loras=[], presets=[])
         model_def = session.get_model_def(model_type)
         if model_def is None or _transcription_only(model_def):
             raise KeyError(f"Unknown model_type: {model_type}")
         defaults = session.get_default_settings(model_type)
         loras = [] if model_def.get("no_lora") else list(session.list_loras(model_type).get("loras") or [])
+        presets = _preset_catalog(session, model_type, defaults, loras)
+        for preset in presets:
+            dl_urls = [f["url"] for f in preset.get("files") or () if f.get("status") == "download" and f.get("url")]
+            pid = str(preset.get("id") or "")
+            if dl_urls and pid and cache.has_target(f"preset:{model_type}:{pid}"):
+                try:
+                    preset["download_size_bytes"] = remaining_preset_bytes(model_type, pid, dl_urls, cache=cache, cache_only=True)
+                except Exception:
+                    preset["download_size_bytes"] = None
+            else:
+                preset["download_size_bytes"] = None
         min_f, max_f, step_f, locked_f = _video_frame_bounds(model_def)
 
         return {
             "model_type": model_type,
             "name": model_def.get("name") or model_type,
             "defaults": defaults,
-            "presets": _preset_catalog(session, model_type, defaults, loras),
+            "presets": presets,
             "loras": loras,
             "fields": self._model_fields(model_def, defaults),
             "locked_audio_steps": (defaults.get("num_inference_steps") if model_def.get("lock_inference_steps")
@@ -1425,6 +1528,285 @@ class StudioService:
             self._media_meta_cache[cache_key] = dict(meta)
         return meta
 
+    def lip_probe(self, name, revision):
+        if name.startswith("studio_uploads/"):
+            path = self.resolve_safe_file(name)
+            if (path.parent != self.uploads_dir().resolve() or name != f"studio_uploads/{path.name}"
+                    or _kind_from_suffix(path) != "video"):
+                raise PermissionError("Choose a Studio video upload.")
+            if str(path.stat().st_mtime_ns) != revision:
+                raise ValueError("Upload changed. Select it again.")
+        else:
+            path, _ = self._gallery_media(name, revision, ("video",))
+        details = inspect_video(path, revision, path.stat().st_size)
+        duration = details["video"].get("duration")
+        if not duration or duration == "N/A":
+            import av
+            with av.open(str(path), options={"protocol_whitelist": "file"}) as clip:
+                duration = (clip.duration or 0) / 1_000_000
+        if not duration:
+            raise ValueError("Could not determine video duration.")
+        return {
+            "path": path,
+            "display_size": details["display_size"],
+            "duration_ms": round(float(duration) * 1000),
+            "has_audio": bool(details.get("audio")),
+        }
+
+    def lip_source(self, name, revision):
+        info = self.lip_probe(name, revision)
+        return info["path"], info["display_size"], info["duration_ms"]
+
+    def dub_video(self, spec: dict[str, Any]) -> dict[str, Any]:
+        session = self._session()
+        info = self.lip_probe(spec["path"], spec["revision"])
+        source = info["path"]
+        duration_ms = info["duration_ms"]
+        has_audio = info["has_audio"]
+        details = inspect_video(source, spec["revision"], source.stat().st_size)
+        codec = details["video"].get("codec_name")
+
+        cues = sorted(spec.get("cues") or [], key=lambda c: (int(c["start_ms"]), int(c["end_ms"])))
+        if not cues:
+            raise ValueError("Provide at least one subtitle cue to dub.")
+        if len(cues) > MAX_DUB_CUES:
+            raise ValueError(f"Dubbing supports at most {MAX_DUB_CUES} subtitles (received {len(cues)}).")
+
+        raw_speakers = spec.get("speakers") or []
+        speaker_map: dict[str, dict[str, Any]] = {}
+        for spk in raw_speakers:
+            sid = str(spk.get("id") or "").strip()
+            sname = str(spk.get("name") or "").strip()
+            if not sid or not sname:
+                raise ValueError("Each speaker needs a valid ID and name.")
+            if sid in speaker_map:
+                raise ValueError(f"Duplicate speaker ID '{sid}'.")
+            spk_guide = spk.get("audio_guide")
+            if spk_guide:
+                try:
+                    guide_path = self.resolve_safe_file(spk_guide)
+                except Exception:
+                    raise ValueError(f"Voice reference for {sname} is missing or invalid. Re-upload or clear it.") from None
+                if _kind_from_suffix(guide_path) != "audio":
+                    raise ValueError(f"Voice reference for {sname} must be an audio file.")
+            speaker_map[sid] = {
+                "id": sid,
+                "name": sname,
+                "audio_guide": spk_guide or None,
+                "muted": bool(spk.get("muted", False)),
+            }
+
+        prev_end_by_speaker: dict[str | None, int] = {}
+        for cue in cues:
+            start_ms, end_ms = int(cue["start_ms"]), int(cue["end_ms"])
+            text = str(cue.get("text") or "").strip()
+            sid = cue.get("speaker_id")
+            if sid is not None and sid not in speaker_map:
+                raise ValueError(f"Unknown speaker ID '{sid}'.")
+            prev_end = prev_end_by_speaker.get(sid, 0)
+            if start_ms < prev_end or end_ms <= start_ms or end_ms > duration_ms or not text:
+                raise ValueError("Check cue timestamps, same-speaker overlaps, and empty text before dubbing.")
+            prev_end_by_speaker[sid] = end_ms
+
+        mix_mode = spec.get("mix_mode", "replace")
+        if mix_mode == "mix" and not has_audio:
+            raise ValueError("Mixing requires an original audio track.")
+        original_volume = int(spec.get("original_volume", 20))
+        attach_subtitles = bool(spec.get("attach_subtitles", True))
+        include_speaker_labels = bool(spec.get("include_speaker_labels", False))
+        model_type = str(spec["model_type"])
+        model_def = session.get_model_def(model_type)
+        if model_def is None or _classify_media_type(model_def, model_def.get("metadata") or {}) != "speech":
+            raise ValueError("Choose an installed Speech model.")
+
+        audio_guide = spec.get("audio_guide")
+        if audio_guide:
+            try:
+                guide_path = self.resolve_safe_file(audio_guide)
+            except Exception:
+                raise ValueError("Voice reference is missing or invalid. Re-upload or clear it.") from None
+            if _kind_from_suffix(guide_path) != "audio":
+                raise ValueError("Voice reference must be an audio file.")
+
+        active_cues = [
+            cue for cue in cues
+            if not (cue.get("speaker_id") and speaker_map[cue["speaker_id"]]["muted"])
+        ]
+        if not active_cues:
+            raise ValueError("All subtitles are muted. Unmute at least one speaker to dub.")
+
+        def cue_voice_for(cue: dict[str, Any]) -> str | None:
+            sid = cue.get("speaker_id")
+            if sid and sid in speaker_map:
+                return speaker_map[sid]["audio_guide"]
+            return audio_guide or None
+
+        seed_val = spec.get("seed")
+        seed = int(seed_val if seed_val is not None else -1)
+
+        # Validate Speech settings upfront for every distinct voice configuration before queueing.
+        checked_guides: set[str | None] = set()
+        for cue in active_cues:
+            cue_guide = cue_voice_for(cue)
+            if cue_guide in checked_guides:
+                continue
+            checked_guides.add(cue_guide)
+            probe_payload = {
+                "model_type": model_type,
+                "task_name": "Voice reference" if cue_guide else "Text to speech",
+                "prompt": cue["text"].strip(),
+                "seed": seed,
+                "attachments": {"audio_guide": cue_guide} if cue_guide else {},
+            }
+            self._prepare_settings(session, probe_payload, write_temp_media=False)
+
+        speaker_names = {sid: info_s["name"] for sid, info_s in speaker_map.items()}
+        ffmpeg = self._ffmpeg_bin()
+        job_holder: list[str] = []
+
+        def set_status(pct: int, text: str):
+            if not job_holder:
+                return
+            jid = job_holder[0]
+            with self._lock:
+                cur = self._jobs.get(jid)
+                if cur is None:
+                    return
+                cur["progress"] = pct
+                cur["status_text"] = text
+                snap = copy.deepcopy(cur)
+            self.publish({"type": "job", "job": snap})
+
+        def render(stop):
+            work_root = self.outputs_dir() / ".studio-work"
+            work_root.mkdir(parents=True, exist_ok=True)
+            with TemporaryDirectory(dir=work_root, prefix="dub-") as tmp_dir:
+                tmp_path = Path(tmp_dir)
+                cue_files: list[tuple[dict, Path]] = []
+                for idx, cue in enumerate(active_cues):
+                    if stop.is_set():
+                        raise InterruptedError("Cancelled")
+                    set_status(int((idx / max(1, len(active_cues))) * 75), f"Synthesizing cue {idx + 1}/{len(active_cues)}")
+                    prefix = f"studioDub_{job_id}_{idx:03d}"
+                    cue_artifacts: list[Path] = []
+                    cue_guide = cue_voice_for(cue)
+                    cue_payload = {
+                        "model_type": model_type,
+                        "task_name": "Voice reference" if cue_guide else "Text to speech",
+                        "prompt": cue["text"].strip(),
+                        "seed": seed + idx if seed >= 0 else seed,
+                        "attachments": {"audio_guide": cue_guide} if cue_guide else {},
+                    }
+                    try:
+                        settings, _, _ = self._prepare_settings(
+                            session, cue_payload, write_temp_media=True, temp_artifacts=cue_artifacts,
+                        )
+                        settings["output_filename"] = prefix
+                        tts_handle = session.submit_task(settings)
+                        done_evt = threading.Event()
+                        def watch_cancel():
+                            while not done_evt.wait(0.15):
+                                if stop.is_set():
+                                    try:
+                                        tts_handle.cancel()
+                                    except Exception:
+                                        pass
+                                    return
+                        watcher = threading.Thread(target=watch_cancel, daemon=True)
+                        watcher.start()
+                        try:
+                            tts_result = tts_handle.result()
+                        finally:
+                            done_evt.set()
+                            watcher.join(timeout=1.0)
+                        if stop.is_set():
+                            raise InterruptedError("Cancelled")
+                        if not getattr(tts_result, "success", False):
+                            errs = getattr(tts_result, "errors", None) or ["Speech synthesis failed."]
+                            raise ValueError(str(errs[0]))
+                        gen_files = [Path(str(p)) for p in (getattr(tts_result, "generated_files", None) or [])]
+                        audio_out = next((p for p in gen_files if _kind_from_suffix(p) == "audio"), None)
+                        if audio_out is None:
+                            raise ValueError("Speech model did not produce an audio file.")
+                        resolved_audio = self.resolve_safe_file(str(audio_out))
+                        local_audio = tmp_path / f"cue_{idx}{resolved_audio.suffix}"
+                        shutil.copy2(resolved_audio, local_audio)
+                        cue_files.append((cue, local_audio))
+                    finally:
+                        for artifact in cue_artifacts:
+                            artifact.unlink(missing_ok=True)
+                        # The private cue prefix also covers sidecars and cancelled renders.
+                        for artifact in self.outputs_dir().glob(prefix + "*"):
+                            if artifact.is_file():
+                                artifact.unlink(missing_ok=True)
+
+                if stop.is_set():
+                    raise InterruptedError("Cancelled")
+                set_status(80, "Aligning speech timeline")
+                dub_wav = tmp_path / "dub.wav"
+                warnings = build_dub_timeline(ffmpeg, cue_files, duration_ms, dub_wav, stop)
+                if warnings:
+                    with self._lock:
+                        self._jobs[job_id]["warnings"] = warnings
+
+                srt_path = None
+                if attach_subtitles:
+                    srt_path = tmp_path / "subtitles.srt"
+                    srt_path.write_text(
+                        format_srt(active_cues, speaker_names if include_speaker_labels else None),
+                        encoding="utf-8",
+                    )
+
+                set_status(90, "Muxing dubbed video")
+                staged_mp4 = tmp_path / f"Dubbed-{source.stem[:60]}-{uuid.uuid4().hex[:8]}.mp4"
+                mux_dubbed_video(
+                    ffmpeg, source, dub_wav, srt_path, staged_mp4,
+                    duration_ms / 1000.0, mix_mode, original_volume, has_audio, codec, stop,
+                )
+                if stop.is_set():
+                    raise InterruptedError("Cancelled")
+                self.lip_source(spec["path"], spec["revision"])
+                destination = self.outputs_dir() / staged_mp4.name
+                publish_file(staged_mp4, destination)
+                return destination
+
+        first_guide = cue_voice_for(active_cues[0]) or audio_guide
+        links = {
+            "video_source": spec["path"],
+            "task": "Lip dubbing",
+            "dub_model": model_type,
+            **({"audio_guide": first_guide} if first_guide else {}),
+        }
+        job_id = uuid.uuid4().hex
+        job_holder.append(job_id)
+        record = dict(
+            id=job_id,
+            media_type="video",
+            model_type=model_type,
+            model_name=str(model_def.get("name") or model_type),
+            task_name="Dub video",
+            prompt=active_cues[0]["text"].strip()[:200],
+            edit_source=spec["path"],
+            status="running",
+            phase="render",
+            status_text="Synthesizing speech",
+            progress=0,
+            outputs=[],
+            error=None,
+            created_at=time.time(),
+        )
+        handle = LocalRender(render)
+        with self._lock:
+            self._ensure_storage_initialized_locked()
+            self._jobs[job_id] = record
+            self._job_handles[job_id] = handle
+            snapshot = dict(record)
+            self._save_jobs_locked()
+        self.publish({"type": "job", "job": snapshot})
+        threading.Thread(target=self._watch_job, args=(job_id, handle, links),
+                         name=f"StudioDub-{job_id}", daemon=True).start()
+        return {"jobs": [snapshot]}
+
     def video_details(self, name: str, revision: str) -> dict:
         path, _ = self._gallery_media(name, revision, ("video",))
         details = inspect_video(path, revision, path.stat().st_size)
@@ -1496,6 +1878,7 @@ class StudioService:
         return {
             "path": rel,
             "abs_path": str(dest),
+            "revision": str(dest.stat().st_mtime_ns),
             "name": safe_name,
             "kind": _kind_from_suffix(dest) or "file",
             **{k: meta[k] for k in ("dimensions", "duration_s", "fps", "frames", "has_audio") if k in meta},
@@ -2889,6 +3272,8 @@ class StudioService:
                         cur["status"] = "cancelled" if cancelled and not success else "done" if success else "error"
                         cur["progress"] = 100 if success else cur.get("progress", 0)
                         cur["status_text"] = (size_warning or "Completed") if success else ("Cancelled" if cancelled else (errors[0] if errors else "Failed"))
+                        if success and cur.get("task_name") == "Dub video" and cur.get("warnings"):
+                            cur["status_text"] = "Completed · " + " ".join(cur["warnings"]) + " Shorten the text or extend the cue."
                         cur["outputs"] = files
                         cur["error"] = None if success else ("; ".join(errors) or cur["status_text"])
                         snap = copy.deepcopy(cur)
@@ -3841,18 +4226,57 @@ class StudioService:
                         param.get("name") == "audio_media_id" for param in (p.get("parameters") or ())
                     ):
                         continue
-                    processes.append(p)
+                    processes.append(dict(p))
                 processes = pp_catalog.call_processes(processes)
+                from .download_size import remaining_postprocess_bytes
+                cache = self._download_size_cache()
                 for process in processes:
-                    process["download_needed"] = self._download_needed(
-                        str(process.get("label") or process.get("id") or ""),
-                        process_id=str(process.get("id") or ""),
-                        process_type=str(process.get("type") or ""),
-                    )
+                    pid = str(process.get("id") or "")
+                    ptype = str(process.get("type") or "")
+                    label = str(process.get("label") or pid or "")
+                    needed = self._download_needed(label, process_id=pid, process_type=ptype)
+                    process["download_needed"] = needed
+                    dl_bytes = None
+                    if needed is True and pid and cache.has_target(f"postprocess:{kind}:{pid}"):
+                        try:
+                            dl_bytes = remaining_postprocess_bytes(
+                                kind, pid, label, process_type=ptype, cache=cache, cache_only=True,
+                            )
+                        except Exception:
+                            dl_bytes = None
+                    process["download_size_bytes"] = dl_bytes
                 result[kind] = processes
             return result
         except Exception as error:
             return {"image": [], "video": [], "audio": [], "error": f"Could not load post-processing catalog: {error}"}
+
+    def postprocess_download_size(self, kind: str, process_id: str) -> dict[str, Any]:
+        from postprocessing import catalog as pp_catalog
+        from .download_size import remaining_postprocess_bytes
+
+        if kind not in ("image", "video", "audio"):
+            raise KeyError(f"Unknown post-process kind: {kind}")
+        matches = pp_catalog.find_processes(kind, process_id, enabled_only=True)
+        if not matches or matches[0].get("status") == "disabled":
+            raise KeyError(f"Unknown or disabled post-process for {kind}: {process_id}")
+        process = matches[0]
+        try:
+            called = pp_catalog.call_processes([process])
+            if called:
+                process = called[0]
+        except Exception:
+            pass
+        label = str(process.get("label") or process.get("id") or process_id)
+        ptype = str(process.get("type") or "")
+        size = None
+        if self._download_needed(label, process_id=process_id, process_type=ptype) is not False:
+            try:
+                size = remaining_postprocess_bytes(
+                    kind, process_id, label, process_type=ptype, cache=self._download_size_cache(),
+                )
+            except Exception:
+                logging.getLogger(__name__).debug("Postprocess download estimate unavailable for %s/%s", kind, process_id, exc_info=True)
+        return {"kind": kind, "process_id": process_id, "download_size_bytes": size}
 
     def _processor_settings(self, path, kind, payload):
         from postprocessing import catalog as pp_catalog
@@ -4038,7 +4462,7 @@ class StudioService:
         out_root = self.outputs_dir()
         entries: list[tuple[float, int, int, Path, str]] = []
         for entry in out_root.iterdir():
-            if entry.name in EXCLUDED_DIRS or entry.name.startswith(".") or re.match(r"studio(?:Tile|Outpaint|Sound)_[0-9a-f]{32}", entry.name):
+            if entry.name in EXCLUDED_DIRS or entry.name.startswith(".") or re.match(r"studio(?:Tile|Outpaint|Sound|Dub)_[0-9a-f]{32}", entry.name):
                 continue
             if entry.is_file():
                 entry_kind = _kind_from_suffix(entry)

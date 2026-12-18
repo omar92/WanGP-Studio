@@ -4,6 +4,149 @@ Version history for the **WanGP_QOL** Studio & Showrunner enhancements, tracked 
 
 ---
 
+## v0.62.0 (2026-12-18)
+
+### Phase 7A — Multi-Speaker Lip Reading and Dubbing
+
+- **Multi-speaker strip, data model & migration (`web/js/lipSpeakers.js`, `web/js/lipread.js`, `web/index.html`, `web/css/studio.css`)**: Added a compact speaker strip (`+ Speaker`, **Manage ▾** panel for renaming, recoloring, timeline visibility, dub mute, cue counts, and **Remove speaker** modal offering Reassign / Move to Unassigned / Delete subtitles without silently losing dialogue). Legacy single-speaker drafts migrate automatically on restore, and undo/redo snapshots track `{rows, speakers, activeSpeakerId}` together.
+- **Per-speaker anchors, safe reanalysis & honest mode controls (`web/js/lipread.js`, `web/index.html`)**: Each speaker stores its own face anchor (`speaker.anchors`) with speaker-colored selection and playback overlays. Moving the speaker selector during an active job keeps the running job bound to its target speaker, and reanalysis replaces only overlapping cues of that speaker (preserving other speakers, outside cues, boundary tails, and skipped gaps). Added **Analyze all** (sequential cancellable per-speaker batch in **Lip motion** mode; single Whisper pass in **Audio** modes assigning **Audio only** cues to `Unassigned` and documenting that Whisper does not isolate voices).
+- **Multi-lane timeline, simultaneous captions & speaker-aware exports (`web/js/lipTimeline.js`, `web/js/lipSpeakers.js`, `web/js/lipread.js`)**: Automatically expands into sticky-labeled collapsible color lanes when multiple speakers or unassigned cues exist while keeping single-speaker view compact. Allows cross-speaker overlaps and simultaneous stacked captions (with optional **Names** toggle) while blocking same-speaker overlaps across drag, keyboard nudge, manual timestamps, and cue speaker reassignment; **Split** keeps speaker ownership, **Merge ↑/↓** is restricted to adjacent same-speaker cues, **+ Cue** inserts inside the active speaker's lane, Export adds **Include names**, scope filtering (`all`, `selected`, `unassigned`), **Export JSON** (without exposing local paths), and clicking inside the Export menu no longer collapses it prematurely.
+- **Multi-voice dubbing pipeline (`api.py`, `service.py`, `lipread_dub.py`, `web/js/lipread.js`, `web/index.html`)**: Extended `LipDubRequest` / `dub_video()` with `speakers`, per-cue `speaker_id`, and `include_speaker_labels` while keeping legacy single-speaker payloads compatible. Validates unique speaker IDs, same-speaker non-overlap, all-muted rejection, and safe per-speaker `audio_guide` lookup; skips muted speakers; synthesizes each cue with only its speaker's voice reference (zero cross-speaker leakage) or the model default; applies `alimiter` on overlapping mixes; enforces `capabilities.audio_drive` and missing/expired reference checks in the Dubbing modal; and outputs one combined History MP4 with optional `Speaker: ` SRT prefixes.
+- **Automatic multi-face & selected-speaker face-loss recovery (`lipread.py`, `lipread_tracking.py`)**: Added `MultipleFacesDetected`, `usable_single_face_spans()`, nearby-frame (`±2`) anchor fallback, and partial tracking recovery (`stop_on_loss=False`, `allow_partial_track`). In **Audio + tracking**, multi-face shots, scene cuts, or a selected speaker leaving view pause only the visual tracking overlay while Whisper continues transcribing the entire soundtrack cleanly. In **Lip motion only**, Automatic mode splits around multi-face or missing-face gaps and decodes usable `>= 520 ms` spans, while a manually selected speaker decodes all frames where that speaker remains continuously visible without switching to another person or aborting the job, merging adjacent skipped intervals into concise warnings.
+- **Verification & Regressions (`tests/test_studio.py`, `tests/test_studio_ui.py`)**: Added backend tests `test_lip_reading_multi_speaker_dubbing_and_validation`, `test_lip_reading_auto_splits_and_pauses_on_multi_face_shots`, and `test_lip_reading_selected_speaker_graceful_face_loss`, plus Playwright browser test `test_lip_reading_phase7a_multi_speaker_and_dubbing`; verified real CUDA GPU runs on `.lipread/conversation.mp4`, `outputs/tvdl-x-media-720p.mp4`, `outputs/mcp_workspaces/2026-11-08-16h33m50s_seed735285245_generate a video.mp4`, `outputs/tvdl-x-clashreport-720p.mp4` (`0.489–33.625 s`, both Automatic and selected-speaker `audiovisual`/`lip` modes), and `9xF35z.mp4` (`0–71.147 s`), plus real two-voice overlapping `zonos3_mini` GPU dubbing to a verified MP4 in an isolated temp output directory.
+
+---
+
+## v0.61.4 (2026-12-18)
+
+### Subtitle Editor — Transactional Timestamp Recovery & Non-Destructive Blur Reordering
+
+- **Transactional timestamp editing (`web/js/lipread.js`)**: Captures the complete pre-edit snapshot (`pairTxn` with `start_ms`, `end_ms`, `timing_source`, `words`, `dirty`, and `beforeRows`) once on focus into a row's start/end pair. Intermediate valid keystrokes update the live timeline and `"Edited"` badge without overwriting `pairTxn` or pushing undo history; invalid/overlapping blur, `Escape`, or unchanged commit restores the full original timestamp pair, `"Timed"` / prior badge, `words` metadata, and timeline state cleanly.
+- **Preserve transcript DOM elements across blur & reordering (`web/js/lipread.js`)**: Added `moveRowNode(movedId)` (reordering existing `<article>` elements in place with `moveBefore` / `insertBefore` rather than rebuilding `#lip-rows`), deferred chronological row moves across active pointer gestures in `#lip-rows` until `pointerup` + `click` complete so the first click on **Remove**, **Play**, or another cue's `<textarea>` executes reliably during timestamp blur, and switched `remove.onclick` to ID-based filtering (`r.id !== row.id`).
+- **Playwright regressions (`tests/test_studio_ui.py`)**: Added `test_lip_reading_transactional_timestamp_and_blur_first_click` testing sequential typing + invalid blur rollback (verifying restored `words` via word-timed Split), sequential typing + `Escape` rollback, immediate first-click **Play cue**, immediate first-click **Remove cue** after reordering, `Enter` commit preserving DOM node references (`moveRowNode`), and immediate click + typing into another `<textarea>`.
+
+---
+
+## v0.61.3 (2026-12-18)
+
+### Face Tracking Deduplication for Selected-Speaker Lip Reading
+
+- **Suppress MediaPipe same-face duplicate detections (`lipread_tracking.py`)**: Added `dedupe_faces(faces)` inside `detect()` (sorting by face-box area ascending and suppressing inflated ghost boxes with `IoU >= 0.35` or `containment >= 0.75` against a tighter tracked face). Prevents MediaPipe's spurious video-tracking double detections from falsely triggering `"Faces overlap"` when a single speaker is selected on multi-face clips, while keeping genuine overlapping-person guards intact.
+- **Verification & Regressions (`tests/test_studio.py`)**: Added `test_lip_reading_dedupes_mediapipe_same_face_ghosts`, and verified selected-speaker lip reading (`0–10 s`) end-to-end both in the CLI worker (`9.82 s`, `99.2%` face coverage, `1475 MiB`) and in the Studio Dev Playwright UI (`9.399 s`, 4 segmented cues) on `outputs/_____________-________________________________________________________________________9xF35z.mp4`.
+
+---
+
+## v0.61.2 (2026-12-18)
+
+### Phase 5 — UI Selection & Keyboard Focus Fixes
+
+- **ID-authoritative subtitle mapping & chronological timestamp commits (`web/js/lipread.js`, `web/js/lipTimeline.js`)**: Attached `data-cue-id` attributes to every timeline block (`.lr-clip`) and transcript row (`article`), and replaced all array-index `children[idx]` lookups across `syncSelectedRow()`, `timeline.position()`, `timeline.setSelected()`, `onEditCue()`, `addCueAtPlayhead()`, and pointer/keyboard clip handlers. Manual timestamp inputs now validate as a start/end pair (`validateCueRange()`), defer transcript DOM reordering until `Enter` or blur outside the pair (preserving Tab navigation and safely reverting invalid/overlapping timestamps), keep transcript, timeline, playback highlighting, exports, Send to Speech, and dubbing payloads synchronized in chronological order, and delete only the intended subtitle.
+- **In-place keyboard adjustments & focus preservation (`web/js/lipTimeline.js`, `web/js/lipread.js`)**: Added `timeline.updateCueBounds()` and `timeline.focusCue()` plus `describeFocus()` / `restoreFocus()` across `renderRows()`. Non-reordering keyboard adjustments (`ArrowLeft`/`ArrowRight`, `Shift` 500 ms, `Alt` end trim) update the existing block, transcript inputs, and `"Edited"` timing badge in place without rebuilding DOM or losing zoom/scroll position, and timeline/transcript rebuilds (such as `Ctrl+Z` / `Ctrl+Y` or reordered timestamps) restore focus to the same logical subtitle via `data-cue-id`.
+- **Browser regression tests (`tests/test_studio_ui.py`)**: Added `test_lip_reading_reorder_selection_and_keyboard_focus` reproducing both reported bugs directly (post-reorder timeline click + `Delete` + `Undo`/`Redo` + chronological TXT/SRT/Speech/Dubbing + invalid overlap revert + playback highlighting + duplicate-text selection, plus consecutive unrefocused `page.keyboard.press` checks for arrows, `Shift`, `Alt`, zoom/scroll, and undo/redo).
+
+---
+
+## v0.61.1 (2026-12-18)
+
+### Phase 5 Review Fixes — Subtitle Intelligence, Dubbing Scale & Test Stability
+
+- **Unique draft-restored cue IDs (`web/js/lipread.js`)**: Seed `cueSeq` from all restored drafts on load and inside `ensureRowIds(rows)`, enforce collision-free generation in `nextId(extraUsed)`, and repair duplicate row IDs when reopening drafts so `splitSelected()`, `mergeSelected()`, deletion, and undo/redo target only the intended subtitle after browser refresh.
+- **Chunk-level overlap deduplication & skipped-section visual activity (`lipread_tracking.py`)**: Track raw recognition-level overlap (`prev_chunk_text`, `prev_chunk_end`) prior to phrase segmentation, trim `words` timestamps in lockstep after `remove_overlap`, and reset overlap context across silent or skipped gaps. Extracted shared `visual_activity(crops, track, openings_seq)` helper and wired it for surviving chunks in `if skipped:` aligned to `first_ms = a`.
+- **Word-timestamp invalidation & timing badges (`lipread.js`, `lipTimeline.js`)**: Clear stale `row.words`, reset `timing_source` to `"manual"`, and update the `.lr-timing` badge immediately on inline text edits, time edits, alternative chip picks, and merges; clamp split `row.words` within `[start_ms, end_ms]`; keep `words` and `timing_source` snapshots intact across undo/redo; update timeline cue labels in place via `lipTimeline.updateCueText()`.
+- **Natural clause & phrase segmentation (`lipread_segment.py`)**: Tightened `_TIGHT_PRE`, `_CLAUSE_STARTERS`, `_TAG_AUXILIARIES`, `_SUBJECT_PRONOUNS`, and `_boundary_bonus` / `has_clause_break` scoring so unpunctuated transcripts split along clauses and tag questions (`AND THEN ONE BOY DIED` / `YOU FEEL LIKE THAT` / `DON'T YOU`) while preserving word order and Arabic/RTL preposition attachments.
+- **Dubbing 600-cue support & live FFmpeg fix (`lipread_dub.py`, `api.py`, `service.py`, `lipread_jobs.py`, `web/index.html`, `web/js/lipread.js`)**: Raised `MAX_DUB_CUES = 600` (`api.LipDubRequest`, `service.dub_video`, `lipread_jobs.readiness().max_dub_cues`), added `#lip-dub-count` readout and over-limit validation in `#lip-dub-dialog`, and switched `build_dub_timeline` to hierarchical 24-cue batches (`DUB_BATCH_SIZE = 24`) using inline `-filter_complex` after live `zonos3_mini` dubbing revealed that WanGP's bundled runtime/FFmpeg 8.1.1 rejected `-filter_complex_script`.
+- **Interaction guards & storage fallback (`web/js/lipread.js`, `web/js/lipTimeline.js`)**: Guard `dialog.onkeydown` shortcuts while jobs are active, guard `box.onkeydown` when `#lip-timeline` is disabled, and retry `sessionStorage` draft persistence without `track` curves on `QuotaExceededError`.
+- **Failing browser test fix (`tests/test_studio_ui.py`)**: Fixed `test_upstream_vidu_s3_wearact_and_fsrcnn` clicking an already-selected `first.png` `.media-card` (which intentionally opened `#lightbox` per `app.js` and intercepted `#image-enhance-menu .menu-trigger`).
+- **Verification & Real GPU Checks**: Added regressions in `tests/test_studio.py` (`test_multi_subtitle_chunk_overlap_and_skipped_visual_activity`, `test_natural_sentence_boundaries_and_dub_limit_boundaries`) and `tests/test_studio_ui.py` (`test_lip_reading_refresh_id_collision_stale_words_and_dub_limits`), verified real GPU recognition (`tvdl-x-media-720p.mp4` and `2026-11-08-16h33m50s_seed735285245_generate a video.mp4`, full + ranged, lip + audio-only, zero words lost/invented) and real GPU dubbing with `zonos3_mini` (`Dubbed-clip-0803d75d.mp4`, 6.08s), and passed full `test_studio` and `test_studio_ui` suites on the final tree.
+
+---
+
+## v0.61.0 (2026-12-18)
+
+- **Lip Reading Phase 5 — Subtitle Intelligence & Interactive Timeline Editing** (`lipread_segment.py`, `lipread.py`, `lipread_tracking.py`, `web/js/lipTimeline.js`, `web/js/lipread.js`, `web/index.html`, `web/css/studio.css`, `tests/test_studio.py`, `tests/test_studio_ui.py`):
+  - **Post-recognition subtitle segmentation (`lipread_segment.py`)**: Preserves long-chunk recognition context while splitting chunks into readable sentences/phrases (0.7 s min, 1.5–4 s preferred, 6 s max, ≤42 chars/line × 2 lines, ~350 ms pause sensitivity) with strict word preservation, chronological non-overlapping bounds, and whole-chunk alternative suppression on split cues.
+  - **Whisper word timestamps & visual/fallback timing**: Extracted word-level timestamps in `decode_whisper(..., return_words=True)` (`return_token_timestamps=True`, `ts_beams = min(limit, 2)`, and `torch.cuda.empty_cache()` between chunks to prevent multi-chunk VRAM spikes); combined mouth pixel motion with normalized mouth-opening velocity and missing-face masks (`valid_mask`) for `Lip motion` cues (`visual_estimated`) with explicit proportional fallback (`proportional_estimated`) and `Timed` / `Est.` badges.
+  - **Interactive subtitle lane, zoom & editing (`lipTimeline.js`, `lipread.js`)**: Added `1×–20×` timeline zoom (`−`/`+`/`Fit`, `Ctrl+Wheel`, horizontal scroll), independent upper analysis selection vs lower draggable/resizable subtitle blocks (clamped to neighboring cues), selected vs playing highlights with auto-scroll, `+ Cue`, `Split` (playhead or text cursor, shortcut `S`), `Merge ↑`/`Merge ↓`, `Delete`, `▶ Cue`, and grouped `Undo`/`Redo` (`Ctrl+Z`/`Ctrl+Y`) synchronized across Transcript, SRT Preview, captions, TXT/SRT exports, Send to Speech, Dubbing, and `sessionStorage` drafts.
+  - **Automated tests**: Added `SubtitleSegmentationTests` (3 tests) in `tests/test_studio.py` and `test_lip_reading_phase5_timeline_and_editing` in `tests/test_studio_ui.py`.
+  - **Real GPU inference checks (RTX 4080 SUPER)**:
+    - `tvdl-x-media-720p.mp4` full (`0..17.263 s`, `audio`): `20.252 s`, `10,294 MiB` peak CUDA, `9` `whisper_word` cues (`word_match=True`).
+    - `tvdl-x-media-720p.mp4` range (`1.000..7.000 s`, `audio`): `23.101 s`, `9,824 MiB` peak CUDA, `3` `whisper_word` cues (`word_match=True`).
+    - `2026-11-08-16h33m50s_seed735285245_generate a video.mp4` full (`0..8.667 s`, `lip`): `12.969 s`, `1,642 MiB` peak CUDA, `0.995` coverage, `3` `proportional_estimated` cues (`word_match=True`).
+
+## v0.60.1 (2026-12-18)
+
+- Cap timeline selections at the video track duration when audio extends beyond the final frame.
+- Keep readable sections in automatic multi-section lip reading. Report skipped times, isolate decoding across gaps and preserve cues outside returned intervals.
+- Added worker and browser regressions for partial coverage, selected speakers, duration mismatch and retained subtitles.
+
+## v0.60.0 (2026-12-18)
+
+- Added a Lip Reading timeline with a waveform when available, two draggable range handles, keyboard adjustments, exact time inputs, playhead marking, selection playback and reset. Range changes keep subtitle boundaries independent.
+- Placed video and recognition controls beside the transcript, with a stacked layout on small screens. Added caption playback, cue navigation, an SRT preview and grouped export actions.
+- Expanded Playwright coverage for reverse selection, dragging each handle, keyboard adjustments, playback, worker timestamps, busy controls, reset, preview and export.
+
+## v0.59.1 (2026-12-18) [34f6770](https://github.com/omar92/WanGP_QOL/commit/34f67706acba3b20c84e49eb1f55a4992d2be3c4)
+
+- Dubs of uploaded videos now appear in History with source links. Recheck the source before publishing and clean only job-owned cue files. Bound each voice to its cue with a short fade and report overlong lines in the queue.
+- Renamed the Whisper tracking option to **Audio with face tracking**. Show the active decoder and explain that selecting a face does not isolate its voice.
+- On long selections, prefer pauses in audio or aligned mouth motion near cue boundaries. Use overlapping decoder windows at hard cuts, remove matching multi-word overlaps and skip silent audio chunks.
+- Check Whisper model and processor components, repair incomplete downloads and resume setup separately from transcription after reopening or reloading the tab.
+- Added backend and browser regressions for timing, publishing, installation, setup recovery, labels, silence and segmentation. Native ZONOS3 testing confirmed a two-cue uploaded MP4 in History with subtitles, a warning for the trimmed second cue and silence after it. Two side-by-side LRS2 clips gave distinct lip-only estimates. The repeated 20.64-second fixture still produced inaccurate words.
+
+## v0.59.0 (2026-12-18)
+
+- **Automatic multi-chunk long-range analysis & Milestone 4 Speech Reconstruction / Dubbing** (`lipread.py`, `lipread_tracking.py`, `lipread_jobs.py`, `lipread_dub.py`, `service.py`, `api.py`, `web/index.html`, `web/js/app.js`, `web/js/lipread.js`, `web/css/studio.css`):
+  - **Multi-chunk long-range lip reading (up to 600 s)**: Added `plan_chunks()` to split ranges >16 s evenly into ≤16 s chunks without tiny trailing slivers, reused a single loaded Auto-AVSR or Whisper model across all chunks in one job, propagated manual speaker boxes across adjacent chunks around the anchor chunk, and returned per-chunk `cues` plus a merged `estimated_transcript` in `#lip-dialog`.
+  - **Send to Speech & Timed Video Dubbing (`lipread_dub.py`, `POST /api/video/lipread/dub`)**: Added **Send to Speech** (switches Studio to `Speech → Text to speech` with the merged transcript) and **Dub video…** (`#lip-dub-dialog` with Speech TTS model picker, optional voice reference upload, `replace`/`mix` audio + volume slider, and optional embedded `mov_text` SRT subtitles). Synthesizes each cue through Studio's Speech generation pipeline, aligns timing via bounded FFmpeg `atempo` (`0.85x–1.25x`) + `adelay` + `amix`, cleans intermediate cue files, and publishes a new `Dubbed-*.mp4` in History with `.studio-sources` lineage.
+  - **Simulated tests**: Added `test_lip_reading_chunking_and_multi_chunk_tracking` and `test_lip_reading_dubbing_timeline_and_api` in `tests/test_studio.py`, and `test_lip_reading_long_chunking_speech_and_dub` in `tests/test_studio_ui.py`.
+  - **Real GPU check (RTX 4080 SUPER, `long.mp4`, 0–20.640 s)**: Single request automatically balanced into 2 chunks (`0–10.320 s` and `10.320–20.640 s`), loaded Auto-AVSR once (`Chunk 1/2 · Loading Auto-AVSR`), and merged `"THANK YOU THANK YOU"` (`1.0` coverage, `10.79 s`, `1,401 MiB` peak CUDA).
+
+## v0.58.0 (2026-12-18)
+
+- **Lip Reading Milestone 3A — On-demand downloads, audio-assisted & Arabic Whisper modes, and alternative predictions** (`lipread.py`, `lipread_tracking.py`, `lipread_jobs.py`, `service.py`, `api.py`, `web/index.html`, `web/js/lipread.js`, `web/css/studio.css`):
+  - **On-demand model setup with confirmation popup**: Replaced manual CLI setup notices with `#lip-download-dialog` confirmation before downloading missing Auto-AVSR or Whisper files (`POST /api/video/lipread/setup` + `GET /api/video/lipread/{id}` polling and cancellation). Automatically detects and reuses local `ckpts/whisper-large-v3/model.safetensors` (`~3.5 MB` processor download into `.lipread/whisper-processor/`) or downloads `openai/whisper-large-v3-turbo` when local weights are absent.
+  - **Audio-assisted (`Audio + Lips`) & `Audio only (Whisper)` modes + Multilingual / Arabic**: Added `StudioService.lip_probe()`, `POST /api/video/lipread/probe`, `audio_command()` (`-vn -ac 1 -ar 16000 -f f32le`), and `decode_whisper()` supporting `Auto-detect`, `English`, `Arabic` (`ar`), `French`, `Spanish`, `German`, `Chinese`, and `Japanese`. Silent videos disable audio modes; `Audio + Lips` runs face/mouth tracking alongside Whisper and warns without failing on low visible mouth movement.
+  - **Alternative sentence predictions**: Added `decode_candidates()` in `lipread.py` (Auto-AVSR beam hypotheses) and multi-beam Whisper candidate deduplication, surfaced as clickable `.lr-alt` chips below each cue textarea.
+  - **Simulated tests**: Added `test_lip_reading_audio_modes_probe_setup_and_alternatives` in `tests/test_studio.py` and `test_lip_reading_audio_download_confirm_and_alternatives` in `tests/test_studio_ui.py`.
+  - **Real GPU inference checks (RTX 4080 SUPER, `00003.mp4`, 0–1.72 s)**:
+    - On-demand setup downloaded the Whisper processor into `.lipread/whisper-processor/` while reusing local `ckpts/whisper-large-v3`.
+    - `lip` mode: `"THROUGH WHAT THEY CALL A KNIFE BLOCK"` + 2 alternatives (`"TO WHAT THEY CALL A KNIFE BLOCK"`, `"SO WHAT THEY CALL A KNIFE BLOCK"`), `1.0` coverage, `7.419 s`, `1,150 MiB` peak CUDA.
+    - `audio` mode: `"Through what they call a knife block."`, `16.185 s`, `5,157 MiB` peak CUDA.
+    - `audiovisual` mode: `"Through what they call a knife block."`, `1.0` coverage, `13.582 s`, `5,157 MiB` peak CUDA.
+
+## v0.57.0 (2026-12-18)
+
+- **Lip Reading Phase 2 in Studio** (`lipread.py`, `lipread_tracking.py`, `lipread_jobs.py`, `service.py`, `api.py`, `web/index.html`, `web/js/app.js`, `web/js/lipread.js`, `web/css/studio.css`):
+  - **Isolated subprocess worker & speaker tracking**: Added `--worker` mode to `lipread.py` (preserving Phase 1 CLI output and adding standalone import fallback), `lipread_tracking.py` for normalized face detection (`preview`), bidirectional spatial + landmark tracking with overlap/scene-cut/loss rejection (`selected_track`), CUDA synchronization before timing/memory readouts, and `lipread_jobs.py` for bounded in-memory text-only jobs (`LipJobs`), cached checkpoint readiness (`readiness()`), non-JSON stdout filtering, generation-queue serialization, and child-process cancellation/cleanup.
+  - **Text-only Lip Reading API & source validation**: Added `StudioService.lip_source()` (validating gallery videos and `studio_uploads/` videos by path/revision, with PyAV duration fallback) and `GET /api/video/lipread/status`, `POST /api/video/lipread/faces`, `POST /api/video/lipread`, `GET /api/video/lipread/{job_id}`, and `POST /api/video/lipread/{job_id}/cancel`.
+  - **Lip Reading Studio dialog & exports**: Added **Tools ▾ → Lip Reading…** in Preview and Lightbox, and **Enhance → Lip Reading…** in the video History card context menu; added `#lip-dialog` with 0.52–16 s range controls, **+ Add range**, frame-level **Select face** click/drag bounding box, live tracked face overlay during cue playback, midpoint mouth crop preview, inline cue editing, Copy, and chronological UTF-8 `.txt` / `.srt` export with session-scoped draft/job recovery and focus restoration on close.
+  - **Simulated tests**: Added backend (`LipReadTests` covering selection/discontinuities, API validation/cancel/upload/generation-guard, and real subprocess worker boundary) and Playwright UI (`test_lip_reading` covering all 3 entry points, cancel/retry, manual speaker selection, editing, copy, TXT/SRT downloads, focus return, and 390px/1366px light/dark layouts) regressions.
+  - **Real GPU inference checks (RTX 4080 SUPER, visual-only)**:
+    - Muted clip `00003.mkv` (0–1.72 s): `"THROUGH WHAT THEY CALL A KNIFE BLOCK"` (exact match to reference), 100.0% face coverage, 5.116 s, 1,150 MiB peak CUDA.
+    - Same clip with audio `00003.mp4` (0–1.72 s): identical `"THROUGH WHAT THEY CALL A KNIFE BLOCK"`, 100.0% coverage, 5.016 s, 1,150 MiB peak CUDA.
+    - Two-person clip `pair.mp4` (0.08–1.40 s, manual speaker box at 0.60 s): `"THROUGH WHAT THEY CALL A KNIFE"`, 100.0% coverage, 4.848 s, 1,075 MiB peak CUDA.
+    - Long >16 s clip `long.mp4` in Playwright: preselected `16.000` s, cancelled cleanly, analyzed `17.200`–`18.920` s across page reload/reconnect (`"THROUGH WHAT THEY CALL A KNIFE BLOCK"`, 100.0% coverage, 5.19 s, 0 JS errors).
+    - Local regression clip (0–8.667 s): completed with 99.5% face coverage (matching v0.56.1 single-duplicate tolerance), 8.228 s, 1,642 MiB peak CUDA.
+  - **Restart note**: Restart WanGP (and reload Studio) after pulling these changes so FastAPI mounts the new `/api/video/lipread*` endpoints and serves updated `web/` assets.
+
+## v0.56.1 (2026-12-18)
+
+- Lip reading now tolerates one or two consecutive ambiguous frames and reports the time of sustained multiple detections. Added regression coverage for both cases after reproducing a single duplicate detection at 3.92 seconds.
+
+## v0.56.0 (2026-12-17)
+
+- Added an optional [English lip reading CLI](README.md#lip-reading-experiment-command-line) with isolated downloads, face mesh tracking, mouth motion checks, Auto-AVSR decoding and per-clip timing and memory reports. Added tests for visual-only extraction, duration bounds, motion filtering and checkpoint rejection.
+- Tested on an RTX 4080 SUPER using seven video-only clips. The four [LRS2 samples](https://huggingface.co/datasets/zhangbo2008/LRS2_partly) (00001–00004) had 8 word edits over 30 reference words (26.7% WER). The three [GRID commands](https://huggingface.co/datasets/wissemkarous/lipreading) (s1 bbaf2n, bbaf3s, bbaf4p) had 17 over 18 (94.4% WER). Scoring used uppercase whitespace tokens without number expansion. Only one sentence matched exactly. These small development samples cannot establish general accuracy.
+- 17.24 seconds of video took 15.84 seconds after 5.00 seconds of startup. Peak PyTorch CUDA allocation was 1,167 MiB. A repeated still frame was rejected.
+
+## v0.55.0 (2026-12-17)
+
+- Universal download size estimates & persistent fingerprint caching (`download_size.py`, `service.py`, `api.py`, `web/js/app.js`, `tests/test_studio.py`, `tests/test_studio_ui.py`):
+  - **Persistent fingerprint cache (`outputs/.studio-download-sizes.json`)**: Added `DownloadSizeCache` storing per-URL byte sizes, HuggingFace repo tree listings, and target entries keyed by the SHA-256 fingerprint of the sorted missing URLs. Cached totals survive restarts and return immediately (even offline) as long as what will be downloaded has not changed; adding or installing files updates only the changed URLs. `list_catalog()`, `model_schema()`, and `list_postprocesses()` hydrate cached `download_size_bytes` without network calls.
+  - **Faster & broader backend resolution**: Read HuggingFace `X-Linked-Size` without redirects, resolved unlisted repository folders via the HuggingFace repo tree API, parallelized multi-file lookups with `ThreadPoolExecutor` (`BoundedSemaphore(4)` with brief wait), and added download-size resolution for soundtrack models (`studio_mmaudio`, `studio_prismaudio`, etc.), post-processors (`GET /api/postprocess/{kind}/{process_id}/download-size`), and preset LoRAs (`GET /api/models/{model_type}/presets/{preset_id:path}/download-size`).
+  - **Universal Studio UI display**: Automatically fetch and show download sizes on the Active Model Bar (`#active-model-meta`), Image Editor header (`#editor-model`), collapsed Model Picker groups on `toggle`, Upscale & Post-Process / Audio & Voice tools (`#upscale-dialog` badges and `#upscale-run-btn`), Preset Bar/Browser/quick-preset buttons (`#profile-state`, `#profile-list`, `#editor-fast`), and `Download needed` confirmation dialogs.
+  - Added backend (`DownloadSizeTests`) and Playwright (`test_download_sizes_everywhere`) regressions.
+
 ## v0.54.1 (2026-12-17)
 
 - Header now shows the Studio version next to the WanGP Studio name, read live from `plugin_info.json`, and the version badge links to the GitHub repo (https://github.com/omar92/WanGP-Studio) in a new tab.

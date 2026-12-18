@@ -7,17 +7,81 @@ import json
 import re
 from contextlib import suppress
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import FastAPI, File, HTTPException, Request, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 from starlette.concurrency import run_in_threadpool
 
+from .lipread_dub import MAX_DUB_CUES
 from .service import SessionUnavailable
 
 WEB = Path(__file__).with_name("web")
 ASSET = re.compile(r"(?:js|css)/[\w.-]+\.(?:js|css)|[\w.-]+\.(?:svg|png|webp|ico)")
+
+
+class LipSource(BaseModel, extra="forbid", strict=True, allow_inf_nan=False):
+    path: str = Field(min_length=1, max_length=512)
+    revision: str = Field(pattern=r"^[0-9]{1,32}$")
+
+
+class LipFrame(LipSource):
+    at_ms: int = Field(ge=0)
+
+
+class LipSpeaker(BaseModel, extra="forbid", strict=True, allow_inf_nan=False):
+    at_ms: int = Field(ge=0)
+    box: list[float] = Field(min_length=4, max_length=4)
+
+
+class LipSetup(BaseModel, extra="forbid", strict=True, allow_inf_nan=False):
+    target: Literal["lip", "audio", "audiovisual"]
+
+
+class LipDubCue(BaseModel, extra="forbid", strict=True, allow_inf_nan=False):
+    start_ms: int = Field(ge=0)
+    end_ms: int = Field(gt=0)
+    text: str = Field(min_length=1, max_length=20000)
+    speaker_id: str | None = Field(default=None, max_length=64)
+
+
+class LipDubSpeaker(BaseModel, extra="forbid", strict=True, allow_inf_nan=False):
+    id: str = Field(min_length=1, max_length=64)
+    name: str = Field(min_length=1, max_length=80)
+    audio_guide: str | None = Field(default=None, max_length=512)
+    muted: bool = False
+
+
+class LipDubRequest(LipSource):
+    cues: list[LipDubCue] = Field(min_length=1, max_length=MAX_DUB_CUES)
+    speakers: list[LipDubSpeaker] = Field(default_factory=list, max_length=32)
+    model_type: str = Field(min_length=1, max_length=200)
+    audio_guide: str | None = Field(default=None, max_length=512)
+    mix_mode: Literal["replace", "mix"] = "replace"
+    original_volume: int = Field(default=20, ge=0, le=100)
+    attach_subtitles: bool = True
+    include_speaker_labels: bool = False
+    seed: int | None = None
+
+
+class LipRange(LipSource):
+    start_ms: int = Field(ge=0)
+    end_ms: int = Field(gt=0)
+    speaker: LipSpeaker | None = None
+    mode: Literal["lip", "audio", "audiovisual"] = "lip"
+    language: str | None = None
+
+    @field_validator("language")
+    @classmethod
+    def check_language(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        from .lipread import WHISPER_LANGUAGES
+        allowed = {code for code, _ in WHISPER_LANGUAGES}
+        if value not in allowed:
+            raise ValueError("Unsupported speech language.")
+        return value
 
 
 class GenerateRequest(BaseModel):
@@ -189,6 +253,20 @@ def create_app(service, *, title: str = "WanGP Studio") -> FastAPI:
     async def download_size(model_type: str):
         return await run_in_threadpool(service.download_size, model_type)
 
+    @app.get("/api/postprocess/{kind}/{process_id}/download-size")
+    async def postprocess_download_size(kind: str, process_id: str):
+        try:
+            return await run_in_threadpool(service.postprocess_download_size, kind, process_id)
+        except KeyError as error:
+            raise HTTPException(404, error.args[0]) from None
+
+    @app.get("/api/models/{model_type}/presets/{preset_id:path}/download-size")
+    async def preset_download_size(model_type: str, preset_id: str):
+        try:
+            return await run_in_threadpool(service.preset_download_size, model_type, preset_id)
+        except KeyError as error:
+            raise HTTPException(404, error.args[0]) from None
+
     @app.get("/api/models/{model_type}")
     async def model_schema(model_type: str):
         try:
@@ -359,6 +437,52 @@ def create_app(service, *, title: str = "WanGP Studio") -> FastAPI:
         except FileNotFoundError as error:
             raise HTTPException(404, str(error)) from None
         return FileResponse(file, filename=file.name if download else None, headers={"Cache-Control": "no-cache"})
+
+    @app.get("/api/video/lipread/status")
+    def lip_status():
+        from .lipread_jobs import readiness
+        return readiness()
+
+    @app.post("/api/video/lipread/probe")
+    async def lip_probe(request: LipSource):
+        def check(spec):
+            info = service.lip_probe(spec["path"], spec["revision"])
+            return {
+                "display_size": info["display_size"],
+                "duration_ms": info["duration_ms"],
+                "has_audio": info["has_audio"],
+            }
+        return await submit(check, request)
+
+    @app.post("/api/video/lipread/setup")
+    async def lip_setup(request: LipSetup):
+        return await submit(lambda spec: service.lip_jobs.submit_setup(spec["target"]), request)
+
+    @app.post("/api/video/lipread/dub")
+    async def lip_dub(request: LipDubRequest):
+        return await submit(service.dub_video, request)
+
+    @app.post("/api/video/lipread/faces")
+    async def lip_faces(request: LipFrame):
+        return await submit(lambda spec: service.lip_jobs.submit(spec, True), request)
+
+    @app.post("/api/video/lipread")
+    async def lip_start(request: LipRange):
+        return await submit(service.lip_jobs.submit, request)
+
+    def lip_record(job_id, cancel):
+        try:
+            return service.lip_jobs.get(job_id, cancel)
+        except KeyError:
+            raise HTTPException(404, "Analysis expired. Analyze this range again.") from None
+
+    @app.get("/api/video/lipread/{job_id}")
+    def lip_result(job_id: str):
+        return lip_record(job_id, False)
+
+    @app.post("/api/video/lipread/{job_id}/cancel")
+    def lip_cancel(job_id: str):
+        return lip_record(job_id, True)
 
     @app.post("/api/video/export-options")
     async def export_options(request: VideoExport):

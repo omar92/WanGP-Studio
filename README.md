@@ -55,7 +55,7 @@ Studio is organized as a focused 3-column workspace (with collapsible sidebars a
   - **Task selector** (grouped by **Create**, **AI Edit**, **Canvas & Upscale**, **Edit & Extend**, and **Audio**) & dynamic **Attachment slots** (drag-and-drop from gallery cards, drag from disk onto the composer or preview stage, paste from clipboard, or click to upload; dropping media on a text-only task auto-switches to the best matching task with quick-switch toast buttons; tasks with missing required inputs display a dashed drop/paste zone).
   - **Contextual task subpanels** (appear only when relevant: *Overlap frames* for Extend, *Edit mode & Strength* for Video Edit / Image-to-Image, *Outpaint framing* for Image / Video Outpaint).
   - **Prompt** & collapsible **Negative prompt**, **✦ Enhance prompt** (with **Undo**), **History ▾** (last 20 submitted prompts, with reference restoration available after selecting the matching task), **Model picker** (with top **Recommended for this task** picks), **Generation preset** bar, universal **Size / Quality / Batch / Seed** controls (with one-click **🎲 Random seed**), and live **Computed resolution / frame readout**.
-    - Visible missing and partially installed models show estimated remaining bytes through `GET /api/models/{model_type}/download-size`. Studio checks up to two models at once using remote file headers. Installed files are excluded. Offline, unlisted missing folders or unavailable metadata leave the status alone. Reopen the picker after 30 seconds to retry. Estimates follow current WanGP defaults and exclude optional task downloads.
+    - Missing and partially installed items show estimated remaining bytes across the Active Model Bar, Model Picker (including newly expanded collapsed families and soundtrack models), Image Editor header, Upscale & Post-Process / Audio & Voice tools dialog, Preset bar/browser, and Download confirmation dialogs through `GET /api/models/{model_type}/download-size`, `GET /api/postprocess/{kind}/{process_id}/download-size`, and `GET /api/models/{model_type}/presets/{preset_id:path}/download-size`. Estimates resolve HuggingFace `X-Linked-Size` headers, repo trees for unlisted missing folders, and remote HEAD sizes in parallel, and persist in `outputs/.studio-download-sizes.json` keyed by a SHA-256 fingerprint of the exact missing URLs so cached sizes survive restarts and invalidate automatically whenever what needs to be downloaded changes. Installed files are excluded. Offline lookups without a matching cached fingerprint or unavailable metadata leave the status alone and retry after 30 seconds.
 - **Center — Preview Stage & History Strip**:
   - Live preview during generation for every media type WanGP provides frames for — image, video (frame strip or looping TinyVAE MP4 clip), and SVG post-processor previews (`Follow generation` toggle + clickable mini preview if browsing history while generating).
   - Interactive image **zoom / pan**, `100%` / `Fit`, **Focus mode** (`Space` / `Esc`), and **Details** lightbox (`Enter` on a focused History card).
@@ -288,6 +288,41 @@ Open **Generation preset** to inspect a preset before applying it. Use **Refresh
 
 ---
 
+### Lip Reading (Studio dialog & command line)
+
+Estimate speech from **lip motion only** (English via Auto-AVSR), **Audio with face tracking** (Whisper transcription with speaker face/mouth tracking), or **Audio only** (multilingual Whisper including Arabic and Auto-detect) on any Studio video or local video upload:
+
+- **Open in Studio**: Open a gallery video → **Tools ▾ → Lip Reading…** in Preview or Lightbox, or choose **Enhance → Lip Reading…** in the video History card context menu (you can also switch to an uploaded local clip inside the dialog).
+- **Recognition mode**. Choose **Lip motion** for English visual estimates. **Audio only** and **Audio + tracking** use Whisper and both transcribe the whole soundtrack, including other speakers. Face tracking adds a visual overlay and movement warnings. It cannot separate voices or change the recognized words. Audio languages include Auto-detect, English, Arabic, French, Spanish, German, Chinese and Japanese.
+- **Timeline**. Drag in either direction across the upper lane to select 0.52–600 seconds. Drag either handle or type exact **Start** and **End** times in seconds. A focused handle moves by 40 ms with the arrow keys or one second with Shift + arrow. Home and End move it to its limits. Click to seek and use **Set in** or **Set out** to mark the playhead. Use **− / + / Fit** (or `Ctrl + Wheel`) to zoom `1×–20×` and scroll horizontally across long timelines while keeping waveform, ruler, playhead, selection, and subtitle blocks aligned.
+- **Speakers & safe reanalysis**. Manage one or multiple named speakers (`+ Speaker`, **Manage ▾**) with distinct colors, per-speaker face anchors, lane visibility toggles, dub-mute toggles, and cue counts. Removing a speaker prompts to reassign cues, move them to **Unassigned**, or delete them (never silently deleting dialogue). Reanalysis binds each job to its target speaker and replaces only overlapping cues for that speaker, preserving other speakers, outside intervals, boundary tails, and skipped sections. **Analyze all** runs sequentially per speaker in **Lip motion** mode (cancellable while preserving completed speakers) and runs Whisper **once** in **Audio only** (results go to **Unassigned** for manual assignment) or **Audio + tracking**. Manual re-anchoring is needed across scene cuts; face tracking never isolates voices in audio modes.
+- **Interactive Subtitle Lanes & Editing**. Recognition chunks are automatically segmented into natural sentences or short phrases (0.7–6 s, ≤42 chars/line × 2 lines target) using Whisper word timestamps (`Timed`), visual mouth-movement/pause evidence (`Est. visual`), audio pauses (`Est. audio`), or proportional text-length fallback (`Est. prop.`). Single-speaker projects keep one compact timeline row; multi-speaker or unassigned drafts expand into collapsible sticky-labeled color lanes (`lipTimeline.js`) allowing cross-speaker overlaps while preventing same-speaker overlaps. Click a block or row to sync selection, double-click or press `Enter` to replay, drag to move or trim within the lane, nudge with `ArrowLeft`/`ArrowRight` (`Shift` 500 ms, `Alt` end trim) keeping focus, and edit manual timestamps transactionally (`Enter`/blur commits chronologically while `Escape`/invalid overlap restores `words` and timing badges). Filter rows (**All speakers**, **Active speaker**, **Unassigned**), reassign cue speakers inline, **Split** (`S`) keeping speaker ownership, **Merge ↑/↓** adjacent cues of the same speaker, **+ Cue** inside the active speaker's lane, and **Undo/Redo** speaker and subtitle snapshots together.
+- **Play range** previews the selection. **Reset** returns to the first 600 seconds or the entire video if shorter. Moving the handles leaves existing subtitle times unchanged. Toggle **CC** to show stacked speaker-colored captions (and **Names** to toggle `Speaker:` prefixes when multiple speakers exist), plus speaker-colored face tracking boxes when valid tracking exists for an interval.
+- **Analyze range** runs recognition on the selected interval for the active speaker (or **Unassigned** in Audio only). For a single speaker, leave **Automatic · one face** selected. Otherwise pause on a clear frame, click **Select face** and choose a detection or draw a box in that speaker's color. Use **+ Add range** for another interval.
+- **Full video & automatic shot recovery**. Uses the video track duration when audio runs longer. When **Automatic · one face** encounters `>= 3`-frame multi-face shots or missing faces, **Audio + tracking** keeps Whisper transcribing the full soundtrack while pausing the visual overlay on those intervals, and **Lip motion** automatically splits around problematic shots to decode each clean `>= 520 ms` single-face span (listing skipped intervals, and failing only if no readable single-face span exists). A manually selected speaker likewise decodes the visible intervals before a scene cut or face disappearance (or pauses tracking in **Audio + tracking**) without switching to another person; select a new frame/anchor in later scenes to continue lip-reading that speaker there.
+- **Long selections** over 16 seconds reuse the model across cues. Studio looks for quiet audio or low mouth movement near each boundary. When a pause is unavailable, the decoder sees up to 240 ms of context on either side and removes exact matching multi-word overlaps. Subtitle times remain separate. Review cuts for missed words, duplicated text and repetition. Completely silent audio chunks may be omitted.
+- **Model downloads** require confirmation. Studio reuses the local Whisper weights when available, checks the processor files and reports incomplete setup. Close and reopen the same video in this tab to reconnect during a download. After reconnecting, click Analyze again once setup finishes.
+- **Dubbing timing**. Multi-voice dubbing uses one installed Speech (TTS) model with per-speaker voice references (checked against `capabilities.audio_drive`, with missing/expired references flagged clearly and never silently replaced) and per-speaker mute exclusions. Each cue synthesizes isolated from other speakers' voices, mixes overlapping dialogue with `ffmpeg` (`amix` + `alimiter`) into one combined History MP4 (up to `600` active timed subtitles, single-speaker requests remain compatible), optionally embeds speaker-prefixed `mov_text` SRT subtitles, accelerates up to 1.25×, and fades/trims overlong lines while reporting them in the queue.
+- **Transcript**, **Preview** and **Export**. Under **Export**, choose **Include names**, scope (**All speakers**, **Active speaker**, **Unassigned**), **Copy text**, **Export TXT**, **Export SRT**, **Export JSON** (without exposing local file paths), or **Send to Speech**. In the transcript, preview the midpoint aligned mouth crop, replay individual cues, or pick from alternative beam hypotheses when available. Drafts (including speakers, anchors, cue ownership, visibility/mute state, and legacy single-speaker migration) persist per tab in `sessionStorage` with compact fallback storage if track curves exceed quota.
+- **Setup**: Checks per-mode readiness via `GET /api/video/lipread/status` without modifying server imports. Restart WanGP (and reload Studio) after updating Studio routes or frontend assets.
+
+#### Lip reading experiment (command line)
+
+Estimate English speech from **one clearly visible person** in a short local clip. From the Studio plugin folder in PowerShell, run the first command once on a fresh installation.
+
+```powershell
+..\..\env\Scripts\python.exe lipread.py --setup
+..\..\env\Scripts\python.exe lipread.py "E:\Videos\speaker.mp4"
+```
+
+The Windows prototype uses the WanGP Python 3.11 environment with PyTorch, OpenCV, NumPy and scikit-image, plus Git, curl.exe and FFmpeg on PATH. Setup downloads [Auto-AVSR](https://github.com/mpc001/auto_avsr), a [SHA-256 checked 1 GB English checkpoint](https://huggingface.co/PLB/vsr_trlrs2lrs3vox2avsp_base), MediaPipe and protobuf into the ignored `.lipread/` folder. Check upstream weight and dataset terms before redistribution. No Studio restart required.
+
+Pass one or more clips lasting 0.52–16 seconds each. FFmpeg extracts only video at 25 fps. Face tracking stabilizes mouth crops, then the visual model runs locally on CUDA or CPU. Processing stops on the first unsupported clip. The motion check can reject subtle speech and cannot distinguish all non-speech movements. Keep one speaker in view without cuts.
+
+If the tracker sees two faces for one or two frames, the tool interpolates landmarks from nearby frames. Three consecutive frames with multiple faces stop analysis and report where to check. At least 80% of frames need a single face.
+
+Each JSON line gives an **estimated transcript**, duration, processing time excluding startup, peak PyTorch CUDA allocation and the fraction of frames with one detected face. Face coverage does not measure accuracy. Review every result, especially names, numbers and similar mouth shapes. The experiment has no gallery controls or subtitle export.
+
 ### Video details
 
 In the **Details** Lightbox, expand **Video and audio streams** for display size, exact average frame rate, color information and audio tracks. Studio uses ffprobe on demand and caches results by file revision. Warnings flag odd dimensions, HDR and multiple audio tracks. Basic preview information remains available without ffprobe.
@@ -372,6 +407,11 @@ Use **More ▾ → Export copy…** in Preview, **Tools ▾ → Export copy…**
 | File | Purpose |
 |---|---|
 | [`__init__.py`](__init__.py) | Package marker for `plugins.studio` imports |
+| [`lipread.py`](lipread.py) | Optional standalone English visual speech experiment, worker CLI, and local setup |
+| [`lipread_tracking.py`](lipread_tracking.py) | Isolated MediaPipe face detection, manual speaker tracking, and Auto-AVSR worker runner |
+| [`lipread_jobs.py`](lipread_jobs.py) | Bounded in-memory text-only lip-reading job registry, subprocess worker lifecycle, and readiness checks |
+| [`lipread_segment.py`](lipread_segment.py) | Deterministic post-recognition subtitle segmentation (Whisper word timestamps, visual/audio pauses, proportional fallback, invariants) |
+| [`lipread_dub.py`](lipread_dub.py) | Timed TTS audio alignment (`atempo`, `adelay`, `amix`), SRT formatting, and MP4 dubbing/subtitle muxing |
 | [`plugin.py`](plugin.py) | Plugin registration, standalone route and embedded Gradio tab |
 | [`plugin_info.json`](plugin_info.json) | Plugin metadata & current Studio version |
 | [`api.py`](api.py) | FastAPI routes, Pydantic request schemas, WebSocket `/api/events` |
@@ -383,6 +423,9 @@ Use **More ▾ → Export copy…** in Preview, **Tools ▾ → Export copy…**
 | [`service.py`](service.py) | Catalog/capability discovery, settings resolution, mask/outpaint/crop/frame helpers, generation queue, trash/restore |
 | [`web/index.html`](web/index.html) | Workspace shell, composer panels, preview/lightbox bars, Model Picker, Presets, Mask Painter, Upscale/Post-Process, Crop/Trim, Frame Picker, Soundtrack Review, Export, Shortcuts and modal dialogs |
 | [`web/js/app.js`](web/js/app.js) | Client state, draft persistence, task compatibility, live framing previews, cropper, mask painter |
+| [`web/js/lipread.js`](web/js/lipread.js) | Lip Reading dialog state, speaker selection/management, safe reanalysis, cue editing, dubbing dialog, and TXT/SRT/JSON export |
+| [`web/js/lipSpeakers.js`](web/js/lipSpeakers.js) | Multi-speaker state helpers, legacy draft migration, face anchor storage, and formatted TXT/SRT/JSON speaker exports |
+| [`web/js/lipTimeline.js`](web/js/lipTimeline.js) | Waveform, range handles, zoom/scroll, playhead, simultaneous captions, and collapsible multi-speaker subtitle lanes |
 | [`web/css/studio.css`](web/css/studio.css) | Responsive light/dark studio styling |
 | [`AUDIO-AUDIT.md`](AUDIO-AUDIT.md) | Phase 0 model coverage, checks and limitations |
 | [`tests/test_studio.py`](tests/test_studio.py) | Unit and API regression suite |
@@ -411,7 +454,9 @@ For **AI Upscale**, send `task_name="AI Upscale"`, `model_type`, `attachments.im
 |---|---|
 | `GET /` & `GET /assets/{name:path}` | Serves Studio UI HTML and cache-busted JS/CSS assets |
 | `GET /api/catalog` | Lists models, media types, capabilities, edit modes, `max_pixels`, `vae_block_size` |
-| `GET /api/models/{model_type}/download-size` | Estimates missing model/dependency download bytes from cached remote HEAD sizes |
+| `GET /api/models/{model_type}/download-size` | Estimates missing model, soundtrack, and dependency download bytes using HuggingFace `X-Linked-Size`/tree APIs and persistent fingerprint-cached sizes (`outputs/.studio-download-sizes.json`) |
+| `GET /api/postprocess/{kind}/{process_id}/download-size` | Estimates and fingerprint-caches missing download bytes for an image, video, or audio post-processor |
+| `GET /api/models/{model_type}/presets/{preset_id:path}/download-size` | Estimates and fingerprint-caches missing LoRA download bytes for a model preset |
 | `GET /api/models/{model_type}` | Returns model defaults, presets, installed LoRAs, and Tier 3 field schema |
 | `POST /api/upload` | Uploads reference/guide media into `outputs/studio_uploads/` (512 MiB cap, images are decode-checked) |
 | `POST /api/output-size` | Accepts model, size, task, duration and framing fields from a generation request. For custom margins include the guide attachment. Returns `resolution`, optional `adjusted_from` and video frame count `video_length` without queueing a job or writing masks. |
@@ -426,6 +471,13 @@ For **AI Upscale**, send `task_name="AI Upscale"`, `model_type`, `attachments.im
 | `POST /api/video/export-options`, `POST /api/video/export` | Check available formats or queue an export from the selected file revision |
 | `POST /api/video/cut` | Queue one crop, trim and resize render from a revision-checked video |
 | `GET /api/video/details` | Inspect a gallery video by path and revision using ffprobe |
+| `GET /api/video/lipread/status` | Check per-mode Auto-AVSR / Whisper / MediaPipe / FFmpeg readiness, download estimates, languages, limits, and compute device |
+| `POST /api/video/lipread/probe` | Probe a Studio video or upload for `display_size`, `duration_ms`, and `has_audio` |
+| `POST /api/video/lipread/setup` | Start a cancellable background download/setup job for `lip`, `audio`, or `audiovisual` mode |
+| `POST /api/video/lipread/faces` | Detect normalized selectable face boxes on a single frame at `at_ms` without running speech inference |
+| `POST /api/video/lipread` | Validate range, mode, language, and optional speaker box; enqueue text-only analysis (auto-chunked if >16 s) and return job ID |
+| `GET /api/video/lipread/{job_id}` / `POST /api/video/lipread/{job_id}/cancel` | Poll lip-reading stage, mouth crop preview, and transcript/cues result, or cancel only this analysis |
+| `POST /api/video/lipread/dub` | Synthesize timed Speech (TTS) per cue across one or multiple speakers (`speakers`, `speaker_id`, optional per-speaker `audio_guide` and mute flags), mix overlaps with limiter, and mux optional speaker-labeled SRT subtitles onto a combined MP4 in History |
 | `GET /api/media-meta` | Safely probes and returns cached `dimensions`, `duration_s`, `fps`, `frames`, `has_audio`, `mesh_summary`, and `viewer_options` for an output or upload path |
 | `GET /api/3d/view` | Renders a cached PNG view (`angle`: `front`, `three_quarter`/`iso`, `left`, `right`, `back`, `top`, `bottom`; `mode`: `shaded`, `normal`, `depth`) for a `.glb`/`.ply` gallery item |
 | `POST /api/gallery/crop` | Crops an image in `outputs/` and saves a new PNG with a `.studio-sources` link and `edit_source`. Optional `flip` mirrors horizontally before clockwise `rotate` (0, 90, 180 or 270 degrees). Optional `output_width` and `output_height` resize after transforming (100 MP maximum). Specify one to preserve aspect ratio |
@@ -443,8 +495,11 @@ For **AI Upscale**, send `task_name="AI Upscale"`, `model_type`, `attachments.im
 Run these commands from the WanGP application root on Windows with the development plugin in `plugins/studio/`. The browser suite uses Playwright and Chrome or Playwright Chromium. It starts an isolated local server with a simulated model session. It checks the interface and submitted settings without running GPU inference.
 
 ```powershell
-env\Scripts\python.exe -m py_compile plugins\studio\__init__.py plugins\studio\plugin.py plugins\studio\service.py plugins\studio\api.py plugins\studio\upscale.py plugins\studio\outpaint.py plugins\studio\video.py plugins\studio\soundtrack.py plugins\studio\download_size.py plugins\studio\tests\test_studio.py plugins\studio\tests\test_studio_ui.py
+env\Scripts\python.exe -m py_compile plugins\studio\__init__.py plugins\studio\plugin.py plugins\studio\service.py plugins\studio\api.py plugins\studio\upscale.py plugins\studio\outpaint.py plugins\studio\video.py plugins\studio\soundtrack.py plugins\studio\download_size.py plugins\studio\lipread.py plugins\studio\lipread_tracking.py plugins\studio\lipread_jobs.py plugins\studio\lipread_dub.py plugins\studio\lipread_segment.py plugins\studio\tests\test_studio.py plugins\studio\tests\test_studio_ui.py
 node --check plugins\studio\web\js\app.js
+node --check plugins\studio\web\js\lipread.js
+node --check plugins\studio\web\js\lipTimeline.js
+node --check plugins\studio\web\js\lipSpeakers.js
 env\Scripts\python.exe -m unittest plugins.studio.tests.test_studio
 env\Scripts\python.exe -u -m unittest plugins.studio.tests.test_studio_ui
 ```
