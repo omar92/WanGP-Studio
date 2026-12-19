@@ -1,0 +1,60 @@
+# Studio Pipelines — active Phase 1 plan
+
+**In review · v0.64.1 · 19 December 2026 · Studio Dev** · [Design and walkthrough](PIPELINES-DESIGN.md) · [Main tracker](ROADMAP.md#development-tracker)
+
+Build a custom task by linking normal Studio operations. Let the creator choose what appears in Studio. A runner can supply a portrait and motion prompt, then watch the finished video take shape without opening the editor.
+
+## First release
+
+- **Six processing operations** — Text to Image, Image to Image, AI Edit, Text to Video, Image to Video (Animate an image) and Standard Upscale for stills and video. Use the existing spatial enlargement choices. Exclude AI Upscale, Enhance Quality, interpolation, audio and other tasks.
+- **Four exposed types** — image, text, size and seed. The Inspector retains the other ordinary settings, including duration, model, presets, LoRAs and advanced controls. Use fixed values for shared constants and Combine Text for explicit prompt templates.
+- **One result** — connect Image Output or Video Output to determine task placement. Execute required steps sequentially. Reuse each node's last successful result when its resolved inputs and settings still match. Retry a failed step without repeating completed work.
+- **Simple publishing** — keep one editable draft, one published copy and an enabled flag. Freeze each run and save its configuration with the result for Load settings.
+
+## Development tracker
+
+| Milestone | Status | Exit check |
+|---|---|---|
+| 1A · Foundation | In review | Ordinary composer checks passed. Native Lanczos files confirmed the source-derived naming convention. [File handoff](PIPELINES-DESIGN.md#intermediate-files) now tested with those names in isolated image and video sessions. |
+| 1B · Editor | In review | Browser checks covered editing, connections, drafts, exposing fields, Combine Text, undo and form preview. Check model-specific settings against additional installed models. |
+| 1C · Execution | In review | Simulated all six operations, last-result reuse, failed-step retry and cancellation. Verify native previews, timing and encoded results. |
+| 1D · Studio integration | In review | Studio publication, disable, History restore, repeated Generate and narrow layouts exercised. Verify the full native round trip after restart. |
+
+### 1A — Foundation
+
+1. Capture the ordinary composer before changing it. Use the isolated session and real controls for all four generation tasks and both upscale media types. Cover sizing, presets with stale media, ordered references, seed, LoRAs, payload and queued settings. Establish a passing baseline.
+2. Extract explicit per-task configuration while keeping the ordinary composer as a caller. Follow the [existing implementation map](PIPELINES-DESIGN.md#8-implementation-map-for-the-next-developer). Alternate configurations A → B → A using the same model. Neither may change the open Studio draft.
+3. Rerun the original characterization tests unchanged. **Stop and report any composer regression** with the failing case and before/after evidence. Do not weaken the tests or proceed to editor development.
+4. Prove the [intermediate file handoff](PIPELINES-DESIGN.md#intermediate-files) before 1B. Record the working mechanism, ownership, retention and cleanup there. Check concurrent History refresh, failure and replacement of a previous result. No general cache service is needed.
+
+### 1B — Editor
+
+Build the library, canvas, Inspector and local draft persistence. Support pan, zoom, selection, connect, disconnect, move, duplicate, delete and undo/redo. Validate types and cycles. Preview the generated form using the same controls that Studio will show.
+
+**Check** — Connect one named Text Input to two steps. Combine it with a fixed instruction on one step. Rename and reorder inputs, disconnect a field, change models and reopen the draft. Verify stable links, fallback values, reference identities and the exact combined prompt. Confirm that no unexposed settings appear.
+
+### 1C — Execution
+
+Use the existing Studio service and job callbacks. Resolve required steps from the output, run one at a time and [reuse the last result](PIPELINES-DESIGN.md#last-successful-result). Attach the editor to the same backend run after a browser refresh. Show each step's status and available previews.
+
+**Check** — Test Text to Image → Image to Image → Standard Upscale, Text to Video → Standard Upscale and Image to Video from a generated still. Count actual native submissions. Repeat unchanged with fixed seeds, then change motion alone, replace source bytes, remove a result and roll a seed. Fail enlargement and retry only that step. Cancel between steps and verify no downstream job starts.
+
+### 1D — Studio integration
+
+Provide the [three starter drafts](PIPELINES-DESIGN.md#2-starting-a-pipeline) and a blank canvas. Add publish, enable and disable, My Pipelines in both media pickers, gallery attachments, Queue, Follow generation, History and Load settings.
+
+**Check** — Open each starter twice. Confirm independent unpublished drafts. Run a zero-input task and a portrait task. Publish changed settings during a run, then restore the earlier result and compare the next payload. Verify image dimensions, starting frame, video timing and existing audio where applicable. Check standalone and embedded Studio Dev, narrow and desktop layouts, both themes, keyboard access and browser errors.
+
+## Tracking and verification
+
+**v0.64.1** · The recorded Lanczos 2× run produced 3072×5440 files but failed Studio's filename check. Regression tests reproduce native suffixes, validate ownership and check stale editor state. Confirm the patched handoff on a fresh native run after restarting Studio Dev.
+
+Follow [AGENTS.md](AGENTS.md#5-verification-before-finishing-or-committing). For each milestone update both trackers with status, version or commit, tests, remaining issues and next action. A skipped test is not a pass.
+
+**v0.64.0** · [Backend tests](tests/test_studio.py) exercise simulated handoffs, reference changes, job counts, retry, cancellation and restore data. [Playwright checks](tests/test_studio_ui.py) exercise the ordinary composer and pipeline controls. A separate isolated browser check at `/studio-dev/?embedded=1` wired Text Input → Combine Text → Text to Video → Video Output, published and disabled it. The live catalog reported available text and animation models but no installed ordinary Image to Image model at inspection time. CPU Lanczos doubled a one-frame and a three-frame 96×64 tensor to 192×128. No GPU generation or native video quality claim. Next check after a server restart is the generated-still animation starter using installed models and fixed seeds.
+
+## Future reference
+
+Phase 2 candidates include number, slider, duration, toggle and choice inputs with shared range validation. Revisit multi-result caching, version browsing, partial execution, groups, minimap, auto-layout and nested pipelines only when needed.
+
+The [earlier roadmap](PIPELINES-ROADMAP-REFERENCE.md) and [extended design](PIPELINES-DESIGN-REFERENCE.md) preserve the previous proposal for future discussion. They do not add requirements to Phase 1.

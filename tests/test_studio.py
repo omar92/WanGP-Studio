@@ -1514,7 +1514,477 @@ def _png_bytes(size=(8, 8)):
     return buffer.getvalue()
 
 
+class EnhanceTests(TestCase):
+    def test_presets_are_generic_and_complete(self):
+        from plugins.studio import enhance
+
+        self.assertEqual([p["id"] for p in enhance.PRESETS], ["realistic", "animation", "cgi"])
+        for preset in enhance.PRESETS:
+            self.assertTrue(preset["prompt"])
+            self.assertTrue(preset["engines"])
+            for word in ("Syl", "elf", "feather", "forest"):
+                self.assertNotIn(word, preset["prompt"])
+        realistic = enhance.find_preset("realistic")
+        self.assertEqual(enhance.find_engine(realistic, None)["id"], "faithful")
+        self.assertIn("visible pores", realistic["prompt"])
+        with self.assertRaises(ValueError):
+            enhance.find_preset("nope")
+        with self.assertRaises(ValueError):
+            enhance.find_engine(realistic, "nope")
+        catalog = enhance.public_catalog({"faithful": {"download_needed": False}})
+        self.assertNotIn("prompt", json.dumps(catalog))
+        self.assertEqual(catalog["presets"][0]["engines"][0]["download_needed"], False)
+
+    def test_match_processor_and_blend(self):
+        from PIL import PngImagePlugin
+        from plugins.studio import enhance
+
+        processes = [
+            {"id": "seedvr2_7b", "label": "SeedVR2 7B"},
+            {"id": "seedvr2", "label": "SeedVR2 3B"},
+            {"id": "flashvsr_two", "label": "FlashVSR+ Two Pass"},
+            {"id": "flashvsrplus", "label": "FlashVSR+ Turbo"},
+        ]
+        realistic = enhance.find_preset("realistic")
+        self.assertEqual(enhance.match_processor(processes, enhance.find_engine(realistic, "cleanest"))["id"], "seedvr2")
+        self.assertEqual(enhance.match_processor(processes, enhance.find_engine(realistic, "faithful"))["id"], "flashvsrplus")
+        self.assertIsNone(enhance.match_processor([], enhance.find_engine(realistic, "faithful")))
+        with TemporaryDirectory() as directory:
+            source = Path(directory) / "source.png"
+            output = Path(directory) / "output.png"
+            Image.new("RGB", (8, 8), (0, 0, 0)).save(source)
+            meta = PngImagePlugin.PngInfo()
+            meta.add_text("parameters", '{"model_type":"minimax_h3_image_pruned"}')
+            Image.new("RGBA", (8, 8), (200, 200, 200, 128)).save(output, pnginfo=meta)
+            enhance.blend_with_source(output, source, 0.75)
+            with Image.open(output) as blended:
+                self.assertEqual(blended.mode, "RGBA")
+                self.assertEqual(blended.getpixel((0, 0)), (150, 150, 150, 128))
+                self.assertEqual(blended.info.get("parameters"), '{"model_type":"minimax_h3_image_pruned"}')
+
+    def test_enhance_routing(self):
+        session = Mock()
+        with TemporaryDirectory() as directory:
+            service = StudioService(session_override=session, outputs_dir_override=directory)
+            image = Path(directory) / "photo.png"
+            Image.new("RGB", (16, 16)).save(image)
+            revision = str(image.stat().st_mtime_ns)
+            catalog = {"image": [
+                {"id": "flashvsrplus", "label": "FlashVSR+ Turbo", "download_needed": False,
+                 "parameters": [{"name": "multiplier"}]},
+                {"id": "seedvr2", "label": "SeedVR2 3B", "download_needed": True,
+                 "download_size_bytes": 123, "parameters": [{"name": "multiplier"}]},
+            ]}
+            with patch.object(service, "list_postprocesses", return_value=catalog), \
+                 patch.object(service, "postprocess", return_value={"jobs": []}) as postprocess:
+                service.enhance_quality({"path": image.name, "revision": revision})
+                payload, kwargs = postprocess.call_args.args[0], postprocess.call_args.kwargs
+                self.assertEqual(payload["process_id"], "flashvsrplus")
+                self.assertEqual(payload["parameters"], {"multiplier": 1})
+                self.assertEqual(kwargs["enhance"]["preset"], "realistic")
+                self.assertEqual(kwargs["enhance"]["strength"], 100)
+            session.list_loras.return_value = {"loras": [
+                "MysticXXX-H3i-v1.safetensors", "minimax_h3_turbo_4step_pruned_comfyui.safetensors",
+            ]}
+            session.list_model_metadata.return_value = [
+                {"model_type": "minimax_h3_image_pruned", "availability": {"status": "installed"}},
+                {"model_type": "fibo2_edit_turbo", "availability": {"status": "missing"}},
+            ]
+            session.list_loras.reset_mock()
+            with patch.object(service, "list_postprocesses", return_value={"image": catalog["image"][:1]}):
+                eq_catalog = service.enhance_quality_catalog()
+            called_lora_models = [c.args[0] for c in session.list_loras.call_args_list]
+            self.assertEqual(called_lora_models, ["minimax_h3_image_pruned"])
+            realistic_engines = {e["id"]: e for e in eq_catalog["presets"][0]["engines"]}
+            self.assertEqual(realistic_engines["faithful"]["download_needed"], False)
+            self.assertEqual(realistic_engines["cleanest"]["available"], False)
+            self.assertEqual(realistic_engines["texture_fibo"]["download_needed"], True)
+            with patch.object(service, "generate", return_value={"jobs": []}) as generate:
+                service.enhance_quality({"path": image.name, "revision": revision,
+                                         "preset": "realistic", "engine": "texture", "strength": 75})
+                payload = generate.call_args.args[0]
+                self.assertEqual(payload["model_type"], "minimax_h3_image_pruned")
+                self.assertEqual(payload["task_name"], "AI Edit")
+                self.assertEqual(len(payload["loras"]), 2)
+                self.assertEqual(payload["advanced_overrides"], {"num_inference_steps": 4})
+                self.assertEqual(payload["_enhance"]["strength"], 75)
+                service.enhance_quality({"path": image.name, "revision": revision, "preset": "animation"})
+                self.assertIn("line art", generate.call_args.args[0]["prompt"])
+            with self.assertRaises(ValueError):
+                service.enhance_quality({"path": image.name, "revision": revision, "strength": 5})
+            # image_settings() round-trips enhance before postprocess.
+            derived = Path(directory) / "photo_enh.png"
+            Image.new("RGB", (16, 16)).save(derived)
+            derived_rev = str(derived.stat().st_mtime_ns)
+            service._save_sources(derived, {
+                "task": "Enhance quality",
+                "image_refs": [image.name],
+                "enhance": {
+                    "preset": "realistic", "preset_label": "Realistic",
+                    "engine": "faithful", "engine_label": "Faithful & fast",
+                    "strength": 75, "source": image.name,
+                },
+                "postprocess": {"process_id": "flashvsrplus", "label": "FlashVSR+ Turbo", "source": image.name},
+            })
+            restored = service.image_settings(derived.name, derived_rev)
+            self.assertEqual(restored["kind"], "enhance")
+            self.assertEqual(restored["preset"], "realistic")
+            self.assertEqual(restored["engine"], "faithful")
+            self.assertEqual(restored["strength"], 75)
+            client = TestClient(create_app(service))
+            self.assertEqual(client.post("/api/enhance-quality", json={
+                "path": image.name, "revision": revision, "preset": "bogus",
+            }).status_code, 422)
+
+
 class StudioTests(TestCase):
+    def test_pipeline_mixed_video_reuse_and_cancel(self):
+        import time
+        import threading
+        from shared.tinyvae.media import encode_video
+        from shared.utils.media_settings import read_media_settings, has_wangp_settings
+        from postprocessing import catalog
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            svc = StudioService(session_override=self.session, outputs_dir_override=folder)
+            image_def = self.session.get_model_def.return_value
+            video_def = dict(metadata=dict(main_output=["video"], media_inputs={"image":{"start":True}}))
+            self.session.get_model_def.side_effect = {"still":image_def, "movie":video_def}.get
+            svc.list_catalog = lambda: {"models":[
+                dict(model_type="still", media_type="image", capabilities=dict(text=True)),
+                dict(model_type="movie", media_type="video", capabilities=dict(text=True, start_frame=True))]}
+            proc = dict(id="large",type="spatial_upsampling",parameters=[])
+            svc.list_postprocesses = lambda: dict(video=[proc])
+            self.enterContext(patch.object(catalog,"find_processes",return_value=[proc]))
+            self.enterContext(patch.object(catalog,"build_process_value",return_value="large2"))
+            graph = dict(id="mixed", name="Mixed", nodes=[
+                dict(id="motion",type="input.text",required=True),
+                dict(id="still",type="t2i",local=dict(model_type="still",prompt="Lake",seed=42)),
+                dict(id="movie",type="i2v",local=dict(model_type="movie",seed=43),
+                     links=dict(image_start="still",prompt="motion")),
+                dict(id="up",type="upscale",local=dict(process_id="large"),links=dict(media="movie")),
+                dict(id="out",type="out.video",links=dict(media="up"))])
+            calls, started, cancelled = [], threading.Event(), threading.Event()
+            def submit(settings,callbacks):
+                kind = settings["model_type"]
+                calls.append(kind)
+                path = root / settings["output_filename"]
+                if kind == "still":
+                    path = path.with_suffix(".png")
+                    path.write_bytes(_png_bytes((96,64)))
+                else:
+                    path = path.with_suffix(".mp4")
+                    frames = [Image.new("RGB",(96,64),c) for c in ("red","green","blue")]
+                    path.write_bytes(encode_video(frames, 6, lambda:False).video)
+                    path.with_suffix(".json").write_text(json.dumps(dict(type="WanGP", seed=43)))
+                def result():
+                    if settings.get("prompt")=="Stop":
+                        started.set()
+                        cancelled.wait(4)
+                    return SimpleNamespace(success=True,generated_files=[str(path)])
+                return SimpleNamespace(result=result,cancel=cancelled.set)
+            self.session.submit_task.side_effect=submit
+            def upscale(path,callbacks,**kw):
+                self.assertEqual(Path(path).suffix,".mp4")
+                # Native postprocessing derives its output name from the input.
+                return submit(dict(model_type="up",output_filename=Path(path).stem+"_post"),callbacks)
+            self.session.submit_media_postprocessing.side_effect=upscale
+            def run(motion):
+                job=svc.pipelines.command(dict(action="test",graph=graph,values=dict(motion=motion)))
+                if motion=="Stop":
+                    self.assertTrue(started.wait(4))
+                    svc.cancel_job(job["id"])
+                for _ in range(300):
+                    status=svc.list_jobs()[0]
+                    if status["status"] in ("done","cancelled","error"):
+                        self.assertEqual(status["status"],"cancelled" if motion=="Stop" else "done", status)
+                        return status
+                    time.sleep(.02)
+                self.fail("Pipeline timed out")
+            result=run("Pan")
+            self.assertTrue(has_wangp_settings(read_media_settings(result["outputs"][0],"video")))
+            self.assertIn("image_start",self.session.submit_task.call_args.args[0])
+            run("Pan")
+            self.assertEqual(calls,["still","movie","up"])
+            run("Tilt")
+            self.assertEqual(calls,["still","movie","up","movie","up"])
+            run("Stop")
+            self.assertTrue(cancelled.is_set())
+            self.assertEqual(calls[-1],"movie")
+            graph["nodes"][2].update(type="t2v",links=dict(prompt="motion"))
+            run("Move")
+            self.assertNotIn("image_start",self.session.submit_task.call_args.args[0])
+            self.assertEqual(calls.count("still"),1)
+
+    def test_pipeline_ai_edit_node(self):
+        import time
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            service = StudioService(session_override=self.session, outputs_dir_override=folder)
+            self.session.get_model_def.return_value.update(
+                image_outputs=True,
+                resolution_budget="1024x1024",
+                image_ref_choices={"choices": [["Main", "KI"], ["Reference", "I"]]},
+                max_image_refs=2,
+            )
+            self.session.get_model_def.return_value["metadata"]["media_inputs"] = {"image": {"reference": True}}
+            service.list_catalog = lambda: {"models": [
+                dict(model_type="editor", media_type="image",
+                     capabilities=dict(ai_edit=True, negative=True),
+                     editor=dict(kind="general", route="KI", limit=2, limit_verified=True)),
+                dict(model_type="plain", media_type="image",
+                     capabilities=dict(text=True, image_edit=True, ai_edit=False, negative=True)),
+            ]}
+            original = root / "orig.png"
+            ref = root / "ref.png"
+            Image.new("RGB", (256, 256), (10, 20, 30)).save(original)
+            Image.new("RGB", (128, 128), (40, 50, 60)).save(ref)
+
+            def make_graph(**overrides):
+                node = dict(
+                    id="edit", type="ai_edit", refs=1,
+                    local=dict(model_type="editor", seed=7, edit_size="model",
+                               prompt="Edit @Image1 with style of @Image2",
+                               image_edit_mode="VG", denoising_strength=0.4),
+                    links=dict(image_guide="src", ref0="ref_in"),
+                )
+                node.update(overrides)
+                return dict(id="aiedit", name="AI Edit Flow", nodes=[
+                    dict(id="src", type="input.image", required=True),
+                    dict(id="ref_in", type="input.image", required=True),
+                    node,
+                    dict(id="out", type="out.image", links=dict(media="edit")),
+                ])
+
+            # Validation rejects missing prompt, invalid edit_size, unconnected ref, non-ai_edit model, and >limit refs.
+            bad_prompt = make_graph()
+            bad_prompt["nodes"][2]["local"]["prompt"] = "  "
+            with self.assertRaisesRegex(ValueError, "AI Edit — describe the change"):
+                service.pipelines.command(dict(action="publish", graph=bad_prompt))
+
+            bad_size = make_graph()
+            bad_size["nodes"][2]["local"]["edit_size"] = "huge"
+            with self.assertRaisesRegex(ValueError, "Choose an AI Edit canvas"):
+                service.pipelines.command(dict(action="publish", graph=bad_size))
+
+            bad_ref = make_graph()
+            del bad_ref["nodes"][2]["links"]["ref0"]
+            with self.assertRaisesRegex(ValueError, "connect or remove reference 1"):
+                service.pipelines.command(dict(action="publish", graph=bad_ref))
+
+            bad_model = make_graph()
+            bad_model["nodes"][2]["local"]["model_type"] = "plain"
+            with self.assertRaisesRegex(ValueError, "incompatible model"):
+                service.pipelines.command(dict(action="publish", graph=bad_model))
+
+            too_many_refs = make_graph()
+            too_many_refs["nodes"][2]["refs"] = 2
+            too_many_refs["nodes"][2]["links"]["ref1"] = "ref_in"
+            with self.assertRaisesRegex(ValueError, "accepts 2 images including the original"):
+                service.pipelines.command(dict(action="publish", graph=too_many_refs))
+
+            bad_ref_type = make_graph()
+            bad_ref_type["nodes"][2]["refs"] = True
+            with self.assertRaisesRegex(ValueError, "Invalid node label or reference count"):
+                service.pipelines.command(dict(action="publish", graph=bad_ref_type))
+
+            # Run valid AI Edit pipeline and verify payload/settings, reuse, and invalidation.
+            calls = []
+            def submit(settings, callbacks):
+                calls.append(settings)
+                path = root / (settings["output_filename"] + ".png")
+                Image.new("RGB", (1024, 1024), (len(calls), 10, 20)).save(path)
+                return SimpleNamespace(result=lambda: SimpleNamespace(success=True, generated_files=[str(path)]))
+            self.session.submit_task.side_effect = submit
+
+            def run(action_graph, values):
+                job = service.pipelines.command(dict(action="test", graph=action_graph, values=values))
+                for _ in range(200):
+                    current = next(x for x in service.list_jobs() if x["id"] == job["id"])
+                    if current["status"] in ("done", "error", "cancelled"):
+                        return current
+                    time.sleep(.02)
+                self.fail("AI Edit pipeline did not finish")
+
+            graph = make_graph()
+            values = {"src": original.name, "ref_in": ref.name}
+            first = run(graph, values)
+            self.assertEqual(first["status"], "done", first)
+            self.assertEqual(len(calls), 1)
+            q = calls[0]
+            self.assertEqual(q["video_prompt_type"], "KI")
+            self.assertEqual([Path(p).name for p in q["image_refs"]], ["orig.png", "ref.png"])
+            self.assertEqual(q["prompt"], "Edit image 1 with style of image 2")
+            self.assertEqual(q["resolution"], "1024x1024")
+            self.assertNotIn("image_edit_mode", q)
+
+            # Unchanged repeat reuses the cached step.
+            second = run(graph, values)
+            self.assertEqual(second["status"], "done", second)
+            self.assertEqual(len(calls), 1)
+
+            # Changing edit_size invalidates the cache and submits with source size.
+            graph_source = make_graph()
+            graph_source["nodes"][2]["local"]["edit_size"] = "source"
+            third = run(graph_source, values)
+            self.assertEqual(third["status"], "done", third)
+            self.assertEqual(len(calls), 2)
+            self.assertEqual(calls[1]["resolution"], "256x256")
+
+            # Changing reference bytes invalidates the cache even with the same edit_size.
+            Image.new("RGB", (128, 128), (200, 100, 50)).save(ref)
+            fourth = run(graph_source, values)
+            self.assertEqual(fourth["status"], "done", fourth)
+            self.assertEqual(len(calls), 3)
+
+    def test_pipeline_run_reuse_restore_and_retry(self):
+        import time
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            service = StudioService(session_override=self.session, outputs_dir_override=folder)
+            service.list_catalog = lambda: {"models":[dict(model_type="demo", media_type="image",
+                capabilities=dict(text=True, image_edit=True, negative=True))]}
+            self.session.get_model_def.return_value.update(image_outputs=True,
+                guide_custom_choices_image={"choices":[["Control","V"]]})
+            graph = dict(id="flow", name="Test", nodes=[
+                dict(id="text", type="input.text", required=True),
+                dict(id="merge", type="combine", local=dict(parts=["Keep face.", ""]), links={"part1":"text"}),
+                dict(id="first", type="t2i", local=dict(seed=0, model_type="demo"), links=dict(prompt="merge")),
+                dict(id="second", type="i2i", local=dict(seed=8, model_type="demo", prompt="Details",
+                    image_edit_mode="V"), links=dict(image_guide="first")),
+                dict(id="end", type="out.image", links=dict(media="second"))])
+            calls = []
+            def submit(settings, callbacks):
+                calls.append(settings)
+                path = root / (settings["output_filename"] + ".png")
+                Image.new("RGB", (80,80), (len(calls),0,0)).save(path)
+                result = SimpleNamespace(success=len(calls)!=2, errors=["failed"], generated_files=[str(path)])
+                return SimpleNamespace(result=lambda:result)
+            self.session.submit_task.side_effect = submit
+            def run(**data):
+                job = service.pipelines.command(data)
+                for _ in range(200):
+                    current = next(x for x in service.list_jobs() if x["id"] == job["id"])
+                    if current["status"] in ("done","error","cancelled"):
+                        return current
+                    time.sleep(.02)
+                self.fail("Pipeline did not finish")
+            record = service.pipelines.command(dict(action="publish",graph=graph))
+            args = dict(action="run",id="flow",revision=record["revision"],values={"text":"Sunset"})
+            first = run(**args)
+            self.assertTrue(first["retryable"], first)
+            self.assertEqual(len(calls),2,first)
+            self.assertEqual(calls[0]["prompt"],"Keep face. Sunset")
+            self.assertFalse(service.list_gallery())
+            second = run(action="retry",job=first["id"])
+            self.assertEqual(second["status"], "done", second)
+            self.assertEqual(len(calls),3)
+            self.assertEqual(run(**args)["status"],"done")
+            self.assertEqual(len(calls),3)
+            items = service.list_gallery()
+            self.assertEqual(len(items),1)
+            restored = service.image_settings(items[0]["name"], items[0]["revision"])
+            self.assertEqual(restored["recipe"]["values"],args["values"])
+            args["values"]["text"] = "Dusk"
+            self.assertEqual(run(**args)["status"],"done")
+            self.assertEqual(len(calls),5)
+            graph["nodes"][2]["links"]["prompt"]="second"
+            with self.assertRaisesRegex(ValueError,"Circular"):
+                service.pipelines.command(dict(action="publish", graph=graph))
+
+    def test_pipeline_native_upscale_names(self):
+        import time
+        from postprocessing import catalog
+        from shared.utils.media_settings import read_media_settings
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            service = StudioService(session_override=self.session, outputs_dir_override=folder)
+            service.list_catalog = lambda: {"models":[]}
+            proc = dict(type="spatial_upsampling", id="lanczos", parameters=[])
+            service.list_postprocesses = lambda: dict(image=[proc])
+            self.enterContext(patch.object(catalog,"find_processes",return_value=[proc]))
+            self.enterContext(patch.object(catalog,"build_process_value",return_value="lanczos*2"))
+            original = root / "portrait.jpg"
+            Image.new("RGB",(96,64),"red").save(original)
+            before = original.read_bytes()
+            existing = root / "portrait_post.jpg"
+            existing.write_bytes(before)
+            graph = dict(id="enlarge",name="Enlarge",nodes=[
+                dict(id="src",type="input.image"),
+                dict(id="up",type="upscale",local=dict(process_id="lanczos"),links=dict(media="src")),
+                dict(id="out",type="out.image",links=dict(media="up"))])
+            sources = []
+            def upscale(path,callbacks,**kw):
+                sources.append(Path(path))
+                def result():
+                    self.assertEqual(sources[-1].read_bytes(),before)
+                    dest = root / (sources[-1].stem+"_post(2).jpg")
+                    Image.new("RGB",(192,128),"blue").save(dest)
+                    dest.with_suffix(".json").write_text(json.dumps(dict(type="WanGP",spatial_upsampling="lanczos*2")))
+                    return SimpleNamespace(success=True,generated_files=[str(dest)])
+                return SimpleNamespace(result=result)
+            self.session.submit_media_postprocessing.side_effect=upscale
+            def run():
+                job = service.pipelines.command(dict(action="test",graph=graph,values={"src":original.name}))
+                for _ in range(250):
+                    latest = next(j for j in service.list_jobs() if j["id"]==job["id"])
+                    if latest["status"] in ("done","error"):
+                        return latest
+                    time.sleep(.02)
+                self.fail("Upscale timed out")
+            result = run()
+            self.assertEqual(result["status"],"done",result)
+            final = Path(result["outputs"][0])
+            self.assertEqual(read_media_settings(str(final),"image")["spatial_upsampling"],"lanczos*2")
+            self.assertEqual(run()["outputs"], [str(final)])
+            self.assertEqual(len(sources),1)
+            self.assertFalse(sources[0].exists())
+            self.assertEqual({m["name"] for m in service.list_gallery()}, {original.name,existing.name,final.name})
+            self.assertEqual(original.read_bytes(),before)
+            self.assertEqual(existing.read_bytes(),before)
+            graph["id"]="wrong"
+            self.session.submit_media_postprocessing.side_effect=lambda *a,**k:SimpleNamespace(
+                result=lambda:SimpleNamespace(success=True,generated_files=[str(existing)]))
+            self.assertIn("Unexpected native output location",run()["error"])
+            self.assertEqual(existing.read_bytes(),before)
+
+    def test_pipeline_handoff(self):
+        from plugins.studio.pipelines import prepare_step, submit_step, discard_step
+        from postprocessing import catalog
+        import uuid
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            service = StudioService(session_override=self.session, outputs_dir_override=folder)
+            self.session.get_model_def.return_value.update(image_outputs=True,
+                guide_custom_choices_image={"choices": [["Control", "V"]]})
+            prefix = "studioPipe_" + uuid.uuid4().hex
+            src = root / (prefix + ".png")
+            src.write_bytes(_png_bytes())
+            (root / "other.png").write_bytes(_png_bytes())
+            clip = root / ("studioPipe_" + uuid.uuid4().hex + ".mp4")
+            clip.write_bytes(b"isolated media reference")
+            self.assertEqual([m["path"] for m in service.list_gallery()], ["other.png"])
+            payload = dict(task_name="Image to image", model_type="demo", image_edit_mode="V",
+                           attachments={"image_guide":src.name})
+            results = [prepare_step(service, {"type":"i2i"}, dict(payload, seed=x, prompt=str(x)),
+                                    self.session)[0] for x in (12, 13, 12)]
+            self.assertEqual(results[0], results[2])
+            self.assertNotEqual(results[0], results[1])
+            self.assertEqual(results[0]["image_guide"], str(src))
+            proc = dict(type="spatial_upsampling", id="large", parameters=[])
+            with patch.object(catalog, "find_processes", return_value=[proc]), patch.object(
+                    catalog, "build_process_value", return_value="large2"):
+                for media in (src, clip):
+                    prepared = prepare_step(service, {"type":"upscale"},
+                                            dict(media=media.name, process_id="large"), self.session)
+                    submit_step(self.session, prepared, "next", None)
+                    call = self.session.submit_media_postprocessing.call_args
+                    self.assertEqual(call.args[0], str(media))
+                    self.assertEqual(call.kwargs["spatial_upsampling"], "large2")
+            discard_step(root, prefix)
+            self.assertFalse(src.exists())
+            self.assertTrue(clip.exists() and (root / "other.png").exists())
+
     def setUp(self):
         self.session = Mock()
         self.session.get_model_def.return_value = {

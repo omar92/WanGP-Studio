@@ -108,6 +108,9 @@ class StudioBrowserTests(TestCase):
                 guide_custom_choices={"choices": [("Virtual Try-On", "UV")], "default": "UV", "visible": False},
                 image_ref_choices={"choices": [("Garment Ratio", "KI"), ("Selected", "I")], "default": "I"},
             )
+        if self._testMethodName.startswith("test_pipeline"):
+            model["media_inputs"]["image"] = {"start": True}
+            definitions["regular"]["guide_custom_choices_image"] = {"choices": [["Denoise", "VG"]]}
         session.get_model_def.side_effect = definitions.get
         self.service = StudioService(session_override=session, outputs_dir_override=str(root))
         self.session = session
@@ -187,6 +190,419 @@ class StudioBrowserTests(TestCase):
         self.assertTrue(response.value.ok, response.value.text())
         self.assertFalse(self.errors)
         return response.value.request.post_data_json, self.session.submit_task.call_args.args[0]
+
+    def test_pipeline_composer_baseline(self):
+        from postprocessing import catalog
+        page = self.page
+        self.service._watch_job = Mock()
+        for mode, name, slot in [
+            ("image", "Text to image", None), ("image", "Image to image", "image_guide"),
+            ("video", "Text to video", None), ("video", "Animate an image", "image_start")
+        ]:
+            page.locator(f'.mode-tab[data-mode="{mode}"]').click()
+            page.select_option("#task", value=name)
+            if slot:
+                page.locator(".media-card", has_text="first.png").drag_to(page.locator(f'[data-attach-slot="{slot}"]'))
+            page.fill("#prompt-input", "Clouds over mountains")
+            page.fill("#seed-input", "223")
+            payload, queued = self.submit_image()
+            self.assertEqual(payload["task_name"], name)
+            self.assertEqual(queued["seed"], 223)
+            self.assertEqual(queued["prompt"], payload["prompt"])
+            self.assertTrue(queued["resolution"])
+            if slot:
+                self.assertEqual(Path(queued[slot]).name, "first.png")
+        (self.service.outputs_dir() / "source.mp4").write_bytes(self.clip.video)
+        proc = dict(id="large", label="Enlarge", type="spatial_upsampling", download_needed=False,
+                    parameters=[dict(name="multiplier", type="number", enum=[2, 4], default=2)])
+        self.service.list_postprocesses = lambda: dict(video=[proc], image=[proc])
+        self.enterContext(patch.object(catalog, "find_processes", return_value=[proc]))
+        self.enterContext(patch.object(catalog, "build_process_value", return_value="large2"))
+        page.reload()
+        for kind, source in (("image", "first.png"), ("video", "source.mp4")):
+            page.locator(".media-card", has_text=source).click()
+            page.click(f"#{kind}-enhance-menu .menu-trigger")
+            page.click("#image-enhance-menu [data-image-action='upscale']" if kind == "image"
+                       else "#video-enhance-menu button:has-text('Upscale resolution')")
+            with page.expect_response("**/api/postprocess") as result:
+                page.click("#upscale-run-btn")
+            self.assertTrue(result.value.ok, result.value.text())
+            self.assertEqual(result.value.request.post_data_json["process_id"], "large")
+            self.assertEqual(self.session.submit_media_postprocessing.call_args.kwargs["spatial_upsampling"], "large2")
+        self.assertFalse(self.errors)
+
+    def test_pipeline_editor(self):
+        from postprocessing import catalog
+        page = self.page
+        proc = dict(id="large", label="Enlarge", type="spatial_upsampling", download_needed=False,
+                    parameters=[dict(name="multiplier", type="number", enum=[2, 4], default=2)])
+        self.service.list_postprocesses = lambda: dict(video=[proc], image=[proc])
+        self.enterContext(patch.object(catalog, "find_processes", return_value=[proc]))
+        self.enterContext(patch.object(catalog, "build_process_value", return_value="large2"))
+        root = self.service.outputs_dir()
+        def fake(prefix):
+            path = root / (prefix + ".png")
+            Image.new("RGB",(80,80),"green").save(path)
+            return SimpleNamespace(result=lambda:SimpleNamespace(success=True, generated_files=[str(path)]))
+        self.session.submit_task.side_effect=lambda settings,callbacks:fake(settings["output_filename"])
+        self.session.submit_media_postprocessing.side_effect=lambda path,**kw:fake(Path(path).stem+"_post")
+        editor = page.locator("#pipeline-editor")
+        def click(name):
+            editor.get_by_role("button",name=name,exact=True).click()
+        def screen(name):
+            if os.getenv("STUDIO_PIPELINE_SCREEN"):
+                page.screenshot(path=str(Path(os.environ["STUDIO_PIPELINE_SCREEN"])/(name+".png")))
+        page.click("#pipelines")
+        page.locator(".pipe-starter").nth(3).click()
+        page.locator(".pipe-card strong",has_text="Text to Image").click()
+        page.locator(".pipe-inspect summary",has_text="Advanced settings").wait_for()
+        screen("editor")
+        page.locator(".pipe-inspect .pipe-prop",has_text="Local Seed").locator("input").fill("18")
+        page.keyboard.press("Tab")
+        page.locator(".pipe-card strong",has_text="Scene description").click()
+        page.locator(".pipe-inspect").get_by_label("Node name").fill("Describe scene")
+        page.keyboard.press("Tab")
+        click("Save draft")
+        page.get_by_text("Saved draft",exact=True).wait_for()
+        click("Publish")
+        page.get_by_text("Published in image",exact=True).wait_for()
+        click("Close")
+        page.click('.mode-tab[data-mode="image"]')
+        page.select_option("#task",label="Generate a larger image")
+        form=page.locator("#pipeline-form")
+        form.get_by_label("Describe scene *").fill("Autumn forest")
+        with page.expect_response("**/api/pipelines") as response:
+            form.get_by_role("button",name="Generate").click()
+        self.assertTrue(response.value.ok,response.value.text())
+        page.wait_for_function("state.jobs.some(j=>j.pipeline_id && j.status==='done')")
+        self.assertEqual(self.session.submit_task.call_args.args[0]["prompt"],"Autumn forest")
+        self.assertEqual(self.session.submit_task.call_args.args[0]["seed"],18)
+        self.assertEqual(self.session.submit_media_postprocessing.call_args.kwargs["spatial_upsampling"],"large2")
+        screen("form")
+        page.locator(".media-card",has_text="Pipeline_").first.wait_for()
+        page.locator("#preview .restore-image:visible, .image-actions .restore-image:visible").first.click()
+        form.get_by_role("button",name="Open as draft").wait_for()
+        self.assertEqual(form.get_by_label("Describe scene *").input_value(),"Autumn forest")
+        form.get_by_role("button",name="Generate").click()
+        page.wait_for_function("state.jobs.filter(j=>j.pipeline_id && j.status==='done').length===2")
+        self.assertEqual(self.session.submit_task.call_count,1)
+        self.assertEqual(self.session.submit_media_postprocessing.call_count,1)
+        page.click("#pipelines")
+        click("Edit")
+        page.locator(".pipe-card strong",has_text="Describe scene").wait_for()
+        editor.locator(".pipe-state",has_text="Reused").first.wait_for()
+        page.locator(".pipe-card strong",has_text="Standard Upscale").click()
+        editor.locator('[data-param-name="multiplier"]').select_option("4")
+        editor.get_by_text("Settings changed since this run",exact=False).wait_for()
+        self.assertEqual(editor.locator(".pipe-state:not(:empty)").count(),0)
+        click("Undo")
+        editor.locator(".pipe-state",has_text="Reused").first.wait_for()
+        page.locator(".pipe-card strong",has_text="Text to Image").click()
+        page.locator(".pipe-inspect .pipe-prop",has_text="Describe scene").filter(
+            has=page.locator('[data-port="prompt"]')).get_by_text("Disconnect").click()
+        page.locator(".pipe-prop",has_text="Local Prompt").get_by_text("Expose to Studio").click()
+        click("Undo")
+        click("Undo")
+        click("Run draft")
+        editor.get_by_label("Describe scene *").wait_for()
+        click("Close")
+        page.goto(page.url+"?embedded=1")
+        page.set_viewport_size(dict(width=420,height=850))
+        page.click("#theme-toggle")
+        page.click("#pipelines")
+        page.locator(".pipe-starter").nth(2).click()
+        page.locator(".pipe-card strong",has_text="Image to Video").click()
+        editor.locator(".pipe-inspect summary",has_text="Advanced settings").wait_for()
+        screen("narrow")
+        self.assertTrue(editor.evaluate("e=>e.scrollWidth<=e.clientWidth+1"))
+        self.assertFalse(self.errors)
+
+    def test_pipeline_ai_edit_editor_and_run(self):
+        page = self.page
+        self.service.list_postprocesses = lambda: dict(video=[], image=[])
+        root = self.service.outputs_dir()
+        def fake(prefix):
+            path = root / (prefix + ".png")
+            Image.new("RGB", (80, 80), "blue").save(path)
+            return SimpleNamespace(result=lambda: SimpleNamespace(success=True, generated_files=[str(path)]))
+        self.session.submit_task.side_effect = lambda settings, callbacks: fake(settings["output_filename"])
+
+        editor = page.locator("#pipeline-editor")
+        def click(name):
+            editor.get_by_role("button", name=name, exact=True).click()
+
+        page.click("#pipelines")
+        page.locator(".pipe-starter").nth(0).click()
+        # Add Image Input x2, AI Edit, Image Output
+        lib = editor.locator(".pipe-library")
+        lib.get_by_role("button", name="Image Input", exact=True).click()
+        editor.locator(".pipe-inspect").get_by_label("Node name").fill("Original")
+        page.keyboard.press("Tab")
+        lib.get_by_role("button", name="Image Input", exact=True).click()
+        editor.locator(".pipe-inspect").get_by_label("Node name").fill("Style ref")
+        page.keyboard.press("Tab")
+        lib.get_by_role("button", name="Image Output", exact=True).click()
+        lib.get_by_role("button", name="AI Edit", exact=True).click()
+
+        # Verify no Size port, Canvas selector present, and reference limit enforced (limit=2 -> 1 extra ref).
+        insp = editor.locator(".pipe-inspect")
+        insp.get_by_label("Canvas").wait_for()
+        self.assertEqual(insp.locator('[data-port="size"]').count(), 0)
+        self.assertEqual(editor.locator(".pipe-card", has_text="AI Edit").locator('[data-port="size"]').count(), 0)
+        insp.get_by_role("button", name="Add reference").click()
+        insp.locator('[data-port="ref0"]').wait_for()
+        self.assertTrue(insp.get_by_role("button", name="Add reference").is_disabled())
+
+        # Wire Original -> Source image, Style ref -> Reference 1, set prompt and Canvas = model.
+        insp.locator('[data-port="image_guide"]').select_option(label="Original")
+        insp.locator('[data-port="ref0"]').select_option(label="Style ref")
+        insp.get_by_label("Canvas").select_option("model")
+        insp.locator(".pipe-prop", has_text="Local Prompt").locator("textarea").fill("Edit @Image1 like @Image2")
+        page.keyboard.press("Tab")
+        insp.get_by_role("button", name="Check output size").click()
+        page.wait_for_function("document.querySelector('#pipeline-editor .pipe-inspect')?.textContent.includes('Size depends on the upstream image')")
+
+        # Wire AI Edit -> Image Output.
+        editor.locator(".pipe-card strong", has_text="Image Output").click()
+        insp.locator('[data-port="media"]').select_option(label="AI Edit")
+
+        click("Save draft")
+        page.get_by_text("Saved draft", exact=True).wait_for()
+        click("Publish")
+        page.get_by_text("Published in image", exact=True).wait_for()
+        click("Close")
+
+        page.click('.mode-tab[data-mode="image"]')
+        page.select_option("#task", label="Untitled pipeline")
+        form = page.locator("#pipeline-form")
+        orig_box = form.locator(".pipe-image", has_text="Original *")
+        ref_box = form.locator(".pipe-image", has_text="Style ref *")
+        orig_box.locator("select").select_option("first.png")
+        ref_box.locator("select").select_option("second.png")
+        with page.expect_response("**/api/pipelines") as response:
+            form.get_by_role("button", name="Generate").click()
+        self.assertTrue(response.value.ok, response.value.text())
+        page.wait_for_function("state.jobs.some(j => j.pipeline_id && j.status === 'done')")
+
+        self.assertEqual(self.session.submit_task.call_count, 1)
+        queued = self.session.submit_task.call_args.args[0]
+        self.assertEqual(queued["video_prompt_type"], "KI")
+        self.assertEqual([Path(p).name for p in queued["image_refs"]], ["first.png", "second.png"])
+        self.assertEqual(queued["prompt"], "Edit image 1 like image 2")
+        self.assertFalse(self.errors)
+
+    def test_pipeline_phase_a_identity_and_library(self):
+        page = self.page
+        proc = dict(id="large", label="Enlarge", type="spatial_upsampling", download_needed=False,
+                    parameters=[dict(name="multiplier", type="number", enum=[2, 4], default=2)])
+        self.service.list_postprocesses = lambda: dict(video=[proc], image=[proc])
+        root = self.service.outputs_dir()
+        def fake(prefix):
+            path = root / (prefix + ".png")
+            Image.new("RGB", (80, 80), "green").save(path)
+            return SimpleNamespace(result=lambda: SimpleNamespace(success=True, generated_files=[str(path)]))
+        self.session.submit_task.side_effect = lambda settings, callbacks: fake(settings["output_filename"])
+        self.session.submit_media_postprocessing.side_effect = lambda path, **kw: fake(Path(path).stem + "_post")
+        editor = page.locator("#pipeline-editor")
+        def click(name):
+            editor.get_by_role("button", name=name, exact=True).click()
+
+        # 5th starter (index 4): Edit and enlarge an image.
+        page.click("#pipelines")
+        editor.locator(".pipe-starter").first.wait_for()
+        self.assertEqual(editor.locator(".pipe-starter").count(), 5)
+        editor.locator(".pipe-starter").nth(4).click()
+        editor.locator(".pipe-card strong", has_text="AI Edit").wait_for()
+        self.assertEqual(page.locator("#pipe-status-pill").inner_text(), "New draft")
+
+        # Inline rename in the top bar.
+        page.locator("#pipe-name").fill("Portrait Polish")
+        page.keyboard.press("Tab")
+        click("Publish")
+        page.get_by_text("Published in image", exact=True).wait_for()
+        self.assertEqual(page.locator("#pipe-status-pill").inner_text(), "Published")
+
+        # Make an unpublished change -> status pill turns Unpublished changes.
+        editor.locator(".pipe-card strong", has_text="Edit instruction").click()
+        editor.locator(".pipe-inspect").get_by_label("Default").fill("Very crisp portrait")
+        page.keyboard.press("Tab")
+        self.assertEqual(page.locator("#pipe-status-pill").inner_text(), "Unpublished changes")
+        click("Save draft")
+        page.get_by_text("Saved draft", exact=True).wait_for()
+        editor.get_by_role("button", name="‹ Library").click()
+
+        # Library shows kind badge, status, Unpublished changes badge, and step chain.
+        lib_row = editor.locator(".pipe-lib-row", has_text="Portrait Polish")
+        lib_row.locator(".pipe-badge-kind", has_text="Image").wait_for()
+        lib_row.locator(".pipe-status-pill.is-dirty", has_text="Unpublished changes").wait_for()
+        lib_row.locator(".pipe-chain", has_text="AI Edit → Upscale").wait_for()
+        click("Back to Studio")
+
+        # Runner shows Edit pipeline button that opens the exact same pipeline.
+        page.click('.mode-tab[data-mode="image"]')
+        page.select_option("#task", label="Portrait Polish")
+        form = page.locator("#pipeline-form")
+        form.locator(".pipe-chain", has_text="AI Edit → Upscale").wait_for()
+        form.get_by_role("button", name="Edit pipeline").click()
+        page.wait_for_function("$('pipeline-editor').open && $('pipe-name').value === 'Portrait Polish'")
+        click("Publish")
+        page.get_by_text("Published in image", exact=True).wait_for()
+        self.assertEqual(page.locator("#pipe-status-pill").inner_text(), "Published")
+        click("Close")
+
+        # Open View pipeline from Queue -> opens as (copy) with Edit original button; Edit original updates in place.
+        rec = self.service.pipelines.library()[0]
+        page.route("**/api/pipelines/jcopy1", lambda route: route.fulfill(json=dict(
+            id=rec["id"],
+            name="Portrait Polish",
+            description="",
+            nodes=rec["published"]["nodes"],
+        )))
+        self.service.publish({"type": "job", "job": dict(
+            id="jcopy1", pipeline_id=rec["id"], task_name="Portrait Polish",
+            status="done", status_text="Done", progress=100, attempt=1, created_at=1,
+        )})
+        page.locator(".job-card", has_text="Portrait Polish").get_by_role("button", name="View pipeline").click()
+        page.wait_for_function("$('pipeline-editor').open && $('pipe-name').value === 'Portrait Polish (copy)'")
+        self.assertEqual(page.locator("#pipe-status-pill").inner_text(), "Run snapshot (copy)")
+        editor.get_by_role("button", name="Edit original").click()
+        page.wait_for_function("$('pipe-name').value === 'Portrait Polish' && $('pipe-status-pill').textContent === 'Published'")
+        click("Publish")
+        page.get_by_text("Published in image", exact=True).wait_for()
+        self.assertEqual(len(self.service.pipelines.library()), 1)
+        self.assertFalse(self.errors)
+
+    def test_pipeline_phase_b_canvas_ergonomics(self):
+        page = self.page
+        proc = dict(id="large", label="Enlarge", type="spatial_upsampling", download_needed=False,
+                    parameters=[dict(name="multiplier", type="number", enum=[2, 4], default=2)])
+        self.service.list_postprocesses = lambda: dict(video=[proc], image=[proc])
+        editor = page.locator("#pipeline-editor")
+        def click(name):
+            editor.get_by_role("button", name=name, exact=True).click()
+
+        page.click("#pipelines")
+        editor.locator(".pipe-starter").first.wait_for()
+        editor.locator(".pipe-starter").nth(4).click()
+        editor.locator(".pipe-card strong", has_text="AI Edit").wait_for()
+
+        # Typed ports, wires, and category headers.
+        self.assertGreater(editor.locator('.pipe-in[data-type="image"]').count(), 0)
+        self.assertGreater(editor.locator('.pipe-in[data-type="text"]').count(), 0)
+        self.assertGreater(editor.locator('.pipe-wire[data-type="image"]').count(), 0)
+        self.assertEqual(editor.locator('.pipe-card[data-cat="output"]').count(), 1)
+        self.assertEqual(editor.locator('.pipe-card[data-cat="input"]').count(), 2)
+
+        # Direct disconnect via wire click marks upstream node as Unused.
+        before_wires = editor.locator(".pipe-wire").count()
+        editor.locator('.pipe-wire-hit').first.dispatch_event("click")
+        page.wait_for_function(f"document.querySelectorAll('#pipeline-editor .pipe-wire').length === {before_wires - 1}")
+        self.assertGreaterEqual(editor.locator(".pipe-card.pipe-unused").count(), 1)
+        editor.locator(".pipe-unused .pipe-meta", has_text="Unused").first.wait_for()
+
+        # Undo restores the wire and clears Unused.
+        click("Undo")
+        self.assertEqual(editor.locator(".pipe-wire").count(), before_wires)
+        self.assertEqual(editor.locator(".pipe-card.pipe-unused").count(), 0)
+
+        # Progressive Escape: cancels wiring -> deselects node -> closes editor.
+        editor.locator('.pipe-card[data-cat="input"]', has_text="Source image").locator(".pipe-out").click()
+        page.wait_for_function("document.querySelectorAll('#pipeline-editor .pipe-in.can-connect').length >= 1")
+        page.keyboard.press("Escape")
+        self.assertTrue(editor.evaluate("e => e.open"))
+        self.assertEqual(editor.locator(".pipe-in.can-connect").count(), 0)
+        editor.locator(".pipe-card strong", has_text="AI Edit").click()
+        editor.locator(".pipe-card.chosen").wait_for()
+        page.keyboard.press("Escape")
+        self.assertTrue(editor.evaluate("e => e.open"))
+        self.assertEqual(editor.locator(".pipe-card.chosen").count(), 0)
+
+        # Ctrl+D duplicates selected node, Delete removes it.
+        before_cards = editor.locator(".pipe-card").count()
+        editor.locator(".pipe-card strong", has_text="Edit instruction").click()
+        editor.locator(".pipe-card.chosen").focus()
+        page.keyboard.press("Control+d")
+        page.wait_for_function(f"document.querySelectorAll('#pipeline-editor .pipe-card').length === {before_cards + 1}")
+        page.locator(".pipe-card.chosen").focus()
+        page.keyboard.press("Delete")
+        page.wait_for_function(f"document.querySelectorAll('#pipeline-editor .pipe-card').length === {before_cards}")
+
+        # Tidy layout arranges nodes cleanly into topological columns without error.
+        click("Tidy")
+        self.assertFalse(self.errors)
+
+        # Close via Escape (after discarding? undo made it dirty, so accept confirm or undo first).
+        page.on("dialog", lambda d: d.accept())
+        page.keyboard.press("Escape")
+        page.wait_for_function("!$('pipeline-editor').open")
+        self.assertFalse(self.errors)
+
+    def test_pipeline_phase_c_library_validation_and_inspector(self):
+        page = self.page
+        self.service.list_postprocesses = lambda: dict(video=[], image=[])
+        editor = page.locator("#pipeline-editor")
+
+        page.click("#pipelines")
+        editor.locator(".pipe-starter").first.wait_for()
+        editor.locator(".pipe-starter").nth(0).click()
+        editor.locator(".pipe-lib-group").first.wait_for()
+
+        # 1. Grouped library (4 groups) + search hides empty groups.
+        self.assertEqual(editor.locator(".pipe-lib-group").count(), 4)
+        editor.locator(".pipe-library input[type='search']").fill("AI Edit")
+        self.assertEqual(editor.locator(".pipe-lib-group:visible").count(), 1)
+        editor.locator(".pipe-library input[type='search']").fill("")
+        self.assertEqual(editor.locator(".pipe-lib-group:visible").count(), 4)
+
+        # 2. Live validation: blank canvas shows missing output issue; adding AI Edit + Image Output shows source/prompt issues.
+        issues = page.locator("#pipe-issues")
+        issues.locator("summary", has_text="1 issue").click()
+        issues.get_by_role("button", name="Connect one Image Output or Video Output.").wait_for()
+        editor.locator(".pipe-library").get_by_role("button", name="Image Output", exact=True).click()
+        editor.locator(".pipe-library").get_by_role("button", name="AI Edit", exact=True).click()
+        editor.locator(".pipe-card strong", has_text="Image Output").click()
+        editor.locator(".pipe-inspect [data-port='media']").select_option(label="AI Edit")
+
+        # Click an issue in #pipe-issues to jump to the AI Edit node.
+        issues.locator("summary").click()
+        issues.locator(".pipe-issue-link", has_text="describe the change").click()
+        editor.locator(".pipe-inspect h4", has_text="Model & Options").wait_for()
+        editor.locator(".pipe-inspect h4", has_text="Inputs & Wiring").wait_for()
+
+        # 3. @Image1 / @Image2 chips on AI Edit append to Local Prompt.
+        editor.locator(".pipe-inspect").get_by_role("button", name="Add reference").click()
+        editor.locator(".pipe-mention-chip", has_text="@Image1").click()
+        editor.locator(".pipe-mention-chip", has_text="@Image2").click()
+        prompt_val = editor.locator(".pipe-prop", has_text="Local Prompt").locator("textarea").input_value()
+        self.assertEqual(prompt_val, "@Image1 @Image2")
+
+        # 4. Seed randomize toggle button flips -1 -> fixed integer -> -1.
+        seed_input = editor.locator(".pipe-seed-row input")
+        self.assertEqual(seed_input.input_value(), "-1")
+        editor.locator(".pipe-seed-btn").click()
+        self.assertGreaterEqual(int(seed_input.input_value()), 0)
+        editor.locator(".pipe-seed-btn").click()
+        self.assertEqual(seed_input.input_value(), "-1")
+
+        # Fix remaining issues (remove extra ref, add & connect Image Input) -> Ready to publish.
+        editor.locator(".pipe-inspect").get_by_role("button", name="Remove last reference").click()
+        editor.locator(".pipe-library").get_by_role("button", name="Image Input", exact=True).click()
+        editor.locator(".pipe-card strong", has_text="AI Edit").click()
+        editor.locator(".pipe-inspect [data-port='image_guide']").select_option(label="Image Input")
+        issues.get_by_text("Ready to publish", exact=True).wait_for()
+
+        # 5. Narrow 420x850 embedded + light theme zero horizontal overflow.
+        page.on("dialog", lambda d: d.accept())
+        page.goto(page.url + "?embedded=1")
+        page.set_viewport_size(dict(width=420, height=850))
+        page.click("#theme-toggle")
+        page.click("#pipelines")
+        editor.locator(".pipe-starter").first.wait_for()
+        editor.locator(".pipe-starter").nth(4).click()
+        editor.locator(".pipe-card strong", has_text="AI Edit").click()
+        editor.locator(".pipe-inspect h4", has_text="Model & Options").wait_for()
+        self.assertTrue(editor.evaluate("e => e.scrollWidth <= e.clientWidth + 1"))
+        self.assertFalse(self.errors)
 
     def test_download_sizes(self):
         page = self.page
@@ -3750,4 +4166,58 @@ class StudioBrowserTests(TestCase):
         page.keyboard.press("ArrowDown")
         self.assertEqual(page.locator("#upscale-cards .upscale-card").nth(1).get_attribute("aria-selected"), "true")
         page.keyboard.press("Escape")
+        self.assertFalse(self.errors)
+
+    def test_enhance_quality_submenus_submit_and_no_dialog(self):
+        Image.new("RGB", (64, 64), "#556677").save(Path(self.service.outputs_dir()) / "enhance_src.png")
+        page = self.page
+        self.service.publish({"type": "gallery", "image": "enhance_src.png"})
+        self.assertEqual(page.locator("#enhance-dialog").count(), 0)
+        submitted = []
+        self.service.enhance_quality_catalog = lambda: {
+            "presets": [
+                {
+                    "id": "realistic",
+                    "label": "Realistic",
+                    "best": "Cleaner photo, same size.",
+                    "engines": [
+                        {"id": "faithful", "label": "Faithful & fast", "best": "Fast", "default": True,
+                         "download_needed": False, "available": True, "note": ""},
+                        {"id": "cleanest", "label": "Cleanest", "best": "Sharp", "default": False,
+                         "download_needed": None, "available": False, "note": "Processor not enabled"},
+                    ],
+                },
+                {
+                    "id": "animation",
+                    "label": "Animation",
+                    "best": "Clean lines.",
+                    "engines": [
+                        {"id": "animation_fibo", "label": "Clean animation", "best": "Crisp", "default": True,
+                         "download_needed": True, "download_size_bytes": 1024, "available": True, "note": ""},
+                    ],
+                },
+            ]
+        }
+        self.service.enhance_quality = lambda payload: (submitted.append(dict(payload)) or {"jobs": []})
+
+        page.wait_for_function("document.querySelector('.media-card.selected')?.textContent.includes('enhance_src.png')")
+        page.locator("#image-enhance-menu .menu-trigger").click()
+        eq_btn = page.locator("#image-enhance-menu .enhance-quality-sub-wrap > button")
+        eq_btn.click()
+        page.wait_for_function("document.querySelectorAll('#image-enhance-menu .enhance-quality-sub [data-enhance-preset]').length === 2")
+        # Adjust inline strength slider without closing the menu.
+        slider = page.locator("#image-enhance-menu .enhance-menu-strength input[type='range']")
+        slider.fill("75")
+        slider.dispatch_event("input")
+        # Open Realistic submenu and check disabled state for unavailable engine.
+        page.locator("#image-enhance-menu .enhance-quality-sub [data-enhance-preset='realistic']").click()
+        page.wait_for_function("!document.querySelector('#image-enhance-menu .enhance-quality-sub [data-enhance-engine=\"faithful\"]')?.closest('.menu-sub').classList.contains('hidden')")
+        self.assertTrue(page.locator("#image-enhance-menu .enhance-quality-sub [data-enhance-engine='cleanest']").is_disabled())
+        page.locator("#image-enhance-menu .enhance-quality-sub [data-enhance-engine='faithful']").click()
+        page.wait_for_timeout(150)
+        self.assertEqual(len(submitted), 1)
+        self.assertEqual(submitted[0]["path"], "enhance_src.png")
+        self.assertEqual(submitted[0]["preset"], "realistic")
+        self.assertEqual(submitted[0]["engine"], "faithful")
+        self.assertEqual(submitted[0]["strength"], 75)
         self.assertFalse(self.errors)

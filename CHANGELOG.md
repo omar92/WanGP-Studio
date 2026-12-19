@@ -4,6 +4,75 @@ Version history for the **WanGP_QOL** Studio & Showrunner enhancements, tracked 
 
 ---
 
+## v0.68.0 (2026-12-19)
+
+### Pipelines UI/UX — Phase C: Grouped Library, Live Validation & Inspector Polish
+
+- Grouped the node library into **Inputs**, **Processing**, **Utilities**, and **Outputs** sections (with search hiding empty groups and `display: contents` keeping narrow layouts compact).
+- Added live `validateDraft()` status in the editor footer (`#pipe-issues`): shows `Ready to publish` or an expandable issue list where clicking an issue selects and centers the affected node.
+- Added Inspector section headings (**Model & Options**, **Inputs & Wiring**), a **🎲** random/fixed seed toggle on seed inputs, and clickable `@Image1`..`@ImageN` mention chips above the Local Prompt textarea when references are available on **AI Edit**, **Image to Image**, and **Image to Video** nodes.
+- Polished the `.pipe-image` input card with a compact toolbar (styled **Upload** button, **From History** picker, and inline `×` clear button hidden when empty).
+- Added Playwright regression `test_pipeline_phase_c_library_validation_and_inspector` (including narrow `420x850` embedded + light theme zero-overflow check).
+
+## v0.67.0 (2026-12-19)
+
+### Pipelines UI/UX — Phase B: Canvas & Wiring Ergonomics
+
+- Color-coded ports and SVG Bezier wires by data type (`image`, `video`, `text`, `size`, `seed`, `media`) for both dark and light themes, with a live dashed preview wire and `.can-connect` highlights while wiring.
+- Added direct wire disconnect on the canvas (wide hover hit-path on wires plus an inline `×` button beside connected inputs).
+- Added progressive **Escape** handling (cancel wiring → deselect node → close editor) and canvas shortcuts (`Ctrl+D` duplicate, `Delete`/`Backspace` remove, `F`/`0` fit, `+`/`-` zoom).
+- Added one-click **Tidy** topological auto-layout in the editor toolbar (undoable).
+- Added subtle category accent headers on node cards (`input`, `fixed`, `process`, `utility`, `output`) and dimmed unreachable nodes with an `Unused` tag while keeping `.pipe-state` dedicated to run progress.
+- Added Playwright regression `test_pipeline_phase_b_canvas_ergonomics`.
+
+## v0.66.0 (2026-12-19)
+
+### Pipelines UI/UX — Phase A: Identity, Publishing Clarity & Library Home
+
+- Added explicit `(copy)` branching and **Edit original** navigation on **Queue → View pipeline** and **History → Load settings** so editing a run snapshot no longer silently creates duplicate pipelines with the same name.
+- Replaced the static editor title with an inline-editable `#pipe-name` input and added a live status pill (`New draft`, `Draft`, `Unpublished changes`, `Published`, `Run snapshot (copy)`).
+- Enriched **My pipelines** rows in the Library with output kind badge (`Image` / `Video`), status pill, `Unpublished changes` badge, and compact step-chain summary (`Text → Image → Upscale`), and added a 5th starter card: **Edit and enlarge an image** (`Image → AI Edit → Upscale`).
+- Added a quick **Edit pipeline** button and step-chain readout to the Studio runner header (`#pipeline-form`).
+- Added Playwright regression `test_pipeline_phase_a_identity_and_library`.
+
+## v0.65.0 (2026-12-19)
+
+### Pipeline AI Edit Node
+
+- Finished adding the **AI Edit** processing node to Studio Pipelines (`pipelines.py`, `web/js/pipelines.js`).
+- Fixed invalid UTF-8 bytes (`0x97`) in `pipelines.py` error messages, validated `refs` count type and bounds (`0..32`), guarded missing `editor` metadata in `Pipelines.validate()`, and stripped stale `denoising_strength` alongside `image_edit_mode` in `Run.payload()`.
+- Wired `ai_edit` into `pipelines.js` across the node library, `runConfig`, compatible model filtering, node defaults (`edit_size: 'source'`, no `size` port), port definitions, missing-model warnings, `Check output size` (`api/output-size` with `image_refs`), `Canvas` selector, hidden `denoising_strength` override, model-change handling, and reference add/remove controls capped at `editor.limit - 1`.
+- Added backend regression `test_pipeline_ai_edit_node` in `tests/test_studio.py` and Playwright UI test `test_pipeline_ai_edit_editor_and_run` in `tests/test_studio_ui.py`.
+
+## v0.64.1 (2026-12-19)
+
+### Pipeline Standard Upscale
+
+- Fixed “Unexpected native output location” when WanGP appends `_post` or a numbered suffix to an image or video. Each attempt now uses a private source copy. Studio validates the returned filename, preserves native sidecars and reuses the result on unchanged runs.
+- The editor hides previous results and retry controls when the graph differs from the submitted snapshot. Undoing the edit restores matching progress.
+- Added image and video filename regressions, unrelated-file rejection, metadata and reuse checks, and browser coverage for changing an upscale setting after completion.
+
+## v0.64.0 (2026-12-19)
+
+### Studio Pipelines
+
+- Added a graph editor with three starter drafts, per-node model settings, typed links, shared fixed values, named image/text/size/seed controls, Combine Text, undo/redo and Studio form preview.
+- Added local draft and publication management, generated Image and Video tasks, frozen run snapshots, sequential execution, live Queue progress, cancellation, manual retry and one reusable last successful result per processing node.
+- Connected ordinary Text to Image, Image to Image, Text to Video, Animate an image and standard spatial enlargement to the existing Studio service. Only the final result appears in History. Load settings recognizes local pipeline recipes even without an embedded generation model.
+- Added isolated tests for ordinary composer behavior, file handoff, image/video execution, reuse, retry, cancellation, publication, form round trips and narrow layouts. Native GPU verification remains outstanding.
+
+## v0.63.0 (2026-12-18)
+
+### Enhance quality (same-size cleanup presets)
+
+- **Enhance quality ›** cascading submenu inside Preview **Enhance ▾**, Lightbox **Tools ▾**, and History right-click **Enhance ›** (no separate modal dialog): same size, cleaner image — not an enlargement. Hover or click **Realistic › / Animation › / CGI ›** to pick a plain-language method, adjust the inline **Strength** slider (blend back toward the original, persisted locally), see Installed / download / unavailable badges, and click to run. Output is saved as a new history item linked to its source for Compare and **Load settings**.
+- Realistic methods: **Faithful & fast** (FlashVSR+ restorer at 1×, default), **Cleanest** (SeedVR2 3B at 1×), **Realistic texture** (MiniMax H3-Image + MysticXXX + turbo 4-step LoRAs with a built-in generic texture prompt), and a Fibo texture option with an honest shrink/colour note. Animation and CGI use generic clean-up prompts through Fibo edit. Prompts are generic and hidden; multiplier, seeds and LoRA internals are not exposed.
+- Uses dedicated `GET /api/enhance-quality/catalog` / `POST /api/enhance-quality` routes and `StudioService.enhance_quality()` so existing prompt enhancer `POST /api/enhance` / `StudioService.enhance()` is untouched.
+- Fixed `blend_with_source()` to preserve PNG text metadata (including WanGP settings), EXIF/ICC profiles, EXIF orientation, and alpha transparency when blending `strength < 100`.
+- Added `enhance` round-trip handling in `image_settings()` and `restoreSettings()` (and Details/tooltip support) so **Load settings** restores the preset/strength without exposing hidden prompts or reopening the Upscale dialog.
+
+---
+
 ## v0.62.0 (2026-12-18)
 
 ### Phase 7A — Multi-Speaker Lip Reading and Dubbing

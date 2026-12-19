@@ -6,6 +6,7 @@
   <meta name="color-scheme" content="light dark">
   <title>WanGP Studio</title>
   <link rel="stylesheet" href="assets/css/studio.css">
+  <link rel="stylesheet" href="assets/css/pipelines.css">
 </head>
 <body>
   <div class="studio-shell">
@@ -26,6 +27,7 @@
         </nav>
       </div>
       <div class="topbar-right">
+        <button type="button" id="pipelines" class="icon-btn">Pipelines</button>
         <button type="button" id="queue-pill" class="pill-btn" title="Toggle inspector &amp; queue">
           <span class="pulse-dot" aria-hidden="true"></span>
           <span id="queue-pill-label">Queue (0)</span>
@@ -41,6 +43,7 @@
       <label class="field-stack task-field">Task
         <select id="task" aria-label="Creation task"></select>
       </label>
+      <div id="pipeline-form" hidden></div>
       <div class="attachments-bar" id="attachments-bar">
         <input type="file" id="attach-file-input" class="sr-only" multiple>
         <div class="ref-tray-head hidden" id="ref-tray-head">
@@ -451,6 +454,12 @@
           <div class="action-menu image-only hidden" id="image-enhance-menu">
             <button type="button" class="small-btn menu-trigger" aria-expanded="false" aria-haspopup="menu">Enhance &#9662;</button>
             <div class="menu-popover hidden" role="menu">
+              <div class="menu-sub-wrap enhance-quality-sub-wrap">
+                <button type="button" role="menuitem" aria-haspopup="menu" aria-expanded="false">Enhance quality<span class="menu-sub-arrow">&#8250;</span></button>
+                <div class="menu-popover menu-sub enhance-quality-sub hidden" role="menu" aria-label="Enhance quality styles">
+                  <div class="menu-head">Loading presets&hellip;</div>
+                </div>
+              </div>
               <button type="button" role="menuitem" data-image-action="upscale">Upscale &amp; Post-Process</button>
               <button type="button" role="menuitem" data-image-action="ai-upscale">AI Upscale</button>
             </div>
@@ -760,6 +769,12 @@
             <button type="button" class="small-btn menu-trigger" aria-expanded="false" aria-haspopup="menu">Tools &#9662;</button>
             <div class="menu-popover hidden" role="menu">
               <button type="button" role="menuitem" data-image-action="variation">Load with new seed</button>
+              <div class="menu-sub-wrap enhance-quality-sub-wrap">
+                <button type="button" role="menuitem" aria-haspopup="menu" aria-expanded="false">Enhance quality<span class="menu-sub-arrow">&#8250;</span></button>
+                <div class="menu-popover menu-sub enhance-quality-sub hidden" role="menu" aria-label="Enhance quality styles">
+                  <div class="menu-head">Loading presets&hellip;</div>
+                </div>
+              </div>
               <button type="button" role="menuitem" data-image-action="upscale">Upscale &amp; Post-Process</button>
               <button type="button" role="menuitem" data-image-action="ai-upscale">AI Upscale</button>
               <button type="button" role="menuitem" data-image-action="crop">Crop &amp; Resize</button>
@@ -1253,6 +1268,7 @@
 
   <div id="card-context-menu" class="menu-popover card-context-menu hidden" role="menu"></div>
 
+  <dialog id="pipeline-editor" aria-label="Pipeline editor"></dialog>
   <script type="module" src="assets/js/app.js"></script>
 </body>
 </html>
