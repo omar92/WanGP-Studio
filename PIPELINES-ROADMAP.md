@@ -53,8 +53,34 @@ Follow [AGENTS.md](AGENTS.md#5-verification-before-finishing-or-committing). For
 
 **v0.64.0** · [Backend tests](tests/test_studio.py) exercise simulated handoffs, reference changes, job counts, retry, cancellation and restore data. [Playwright checks](tests/test_studio_ui.py) exercise the ordinary composer and pipeline controls. A separate isolated browser check at `/studio-dev/?embedded=1` wired Text Input → Combine Text → Text to Video → Video Output, published and disabled it. The live catalog reported available text and animation models but no installed ordinary Image to Image model at inspection time. CPU Lanczos doubled a one-frame and a three-frame 96×64 tensor to 192×128. No GPU generation or native video quality claim. Next check after a server restart is the generated-still animation starter using installed models and fixed seeds.
 
-## Future reference
+## Phase 2 plan
 
-Phase 2 candidates include number, slider, duration, toggle and choice inputs with shared range validation. Revisit multi-result caching, version browsing, partial execution, groups, minimap, auto-layout and nested pipelines only when needed.
+**Planned · 19 December 2026 · Studio Dev**
 
-The [earlier roadmap](PIPELINES-ROADMAP-REFERENCE.md) and [extended design](PIPELINES-DESIGN-REFERENCE.md) preserve the previous proposal for future discussion. They do not add requirements to Phase 1.
+Expand Studio Pipelines with the remaining native Studio media/edit/audio/text operations, richer exposed inputs with node bypass, portable JSON import/export, and nested sub-pipeline nodes.
+
+| Milestone | Status | Scope |
+|---|---|---|
+| 2A · Media & Edit nodes | Done (v0.69.0) | `Remove Background`, `Character Swap`, `Style Transfer`, `AI Upscale`, `Frame Interpolation`, `Grab Frame` |
+| 2B · Audio, Outpaint & Text nodes | Done (v0.70.0) | `Add Soundtrack`, `Outpaint`, `Prompt Enhancer` (with text-step caching) |
+| 2C · Rich inputs & sharing | Done (v0.71.0) | `Choice`, `Number / Slider`, `Toggle` (with optional node bypass), and `Import / Export JSON` (path stripping & model fallback) |
+| 2D · Nested pipelines | Done (v0.72.0) | `"My Pipelines"` library group, dynamic sub-pipeline ports, cycle/depth validation, runtime graph flattening, and bundled export |
+
+### Later candidates
+
+Revisit multi-result caching, version browsing, minimap, auto-layout enhancements and runner batch variations in a future release.
+
+## Phase 2E
+
+**v0.73.0 · In review** — Soundtrack uses Studio’s processor registry and source checks. Outpaint uses real mask preparation on submission and reference editor compositing. Additional fixes cover dynamic Combine Text, local bypass, imported drafts, nested path stripping and child revision updates. Earlier suite results apply only to the original versions. Manual verification pending.
+
+## Phase 3
+
+**v0.73.0 · In review** — Implemented [preview controls and editor improvements](README.md#editing-and-previewing-steps). Manual verification pending. Suggested checks follow.
+
+1. Run Prompt Enhancer → Combine Text → Text to Image → AI Edit with fixed seeds. Preview through generation before connecting an output. Check that no History item appears. Run fully, repeat, then force only AI Edit.
+2. Bypass an image operation with a local source. Try masked and reference-editor outpaint separately. Check soundtrack Auto on silent and voiced clips.
+3. Export a parent with a local child image, import it and check that all copies are drafts. Republish a child and confirm its parent asks for review.
+4. Drag a named group, Shift-drag one member, expand child timing details, choose a thumbnail and toggle a conditional section. Check standalone and embedded layouts.
+
+The [earlier roadmap](PIPELINES-ROADMAP-REFERENCE.md) and [extended design](PIPELINES-DESIGN-REFERENCE.md) preserve the previous proposal for future discussion. They do not add requirements to Phase 1 or Phase 2.

@@ -4,6 +4,51 @@ Version history for the **WanGP_QOL** Studio & Showrunner enhancements, tracked 
 
 ---
 
+## v0.73.0 (2026-12-19)
+
+### Studio Pipelines stabilization and Phase 3
+
+- Shared soundtrack preparation with Studio, including download and source checks, processor lookup, automatic mix selection and negative prompt support. Image outpainting now prepares masks on execution and uses Studio’s compositing job for reference editors.
+- Resolve Combine Text after upstream processing. Bypassed image operations can use a local source. Preserve sidecars on bypass.
+- Validate bundled imports before writing, roll back new records on failure, and keep all imported tasks as drafts. Omit nested local images and covers from shared graphs. Track child publication revisions and surface updates in the Inspector.
+- Added draft previews through a selected node, forced regeneration, draggable named groups, expandable child progress, step timings, library thumbnails and conditional form sections.
+- Added backend and browser regression cases for bundle handling, prompt composition, soundtrack routing, grouping, previews and forced execution. Manual verification pending at Omar’s request.
+
+## v0.72.0 (2026-12-19)
+
+### Pipelines Phase 2D — Nested Sub-pipeline Nodes
+
+- Added reusable sub-pipeline nodes (`type: "pipeline"`, `local.pipeline_id`) listed under a **My Pipelines** group in the node library when published pipelines exist.
+- Sub-pipeline cards expose dynamic input ports (`in_<child_input_id>`) from the child's published graph and output the child's media kind (`image` / `video`), with an **Open sub-pipeline** button in the Inspector.
+- Added `expand_graph()` runtime flattening (namespaced IDs, input rebinding, output rewiring), cross-graph cycle detection (`A → B → A`), and `MAX_NESTING_DEPTH = 4` validation so sequential execution, caching/reuse, cancellation, retry, and snapshots work unchanged.
+- Updated `action: "export"` / `"import"` to bundle referenced published sub-pipelines and remap their IDs on import.
+- Added backend regression `test_pipeline_phase2d_nested_pipelines` and Playwright UI test `test_pipeline_phase2d_nested_pipeline_node`.
+
+## v0.71.0 (2026-12-19)
+
+### Pipelines Phase 2C — Rich Inputs, Node Bypass & JSON Import/Export
+
+- Added **Choice** (`input.choice` / `fixed.choice`, outputs `text`), **Number / Slider** (`input.number` / `fixed.number`, synced range slider + numeric field with min/max/step validation), and **Toggle** (`input.toggle` / `fixed.toggle`, checkbox).
+- Added optional `enabled` (`toggle`) bypass ports on optional transform nodes (`upscale`, `interpolate`, `ai_upscale`, `soundtrack`, `outpaint`, `remove_bg`, `enhance_prompt`) — when disabled, primary input passes straight through with 0 native calls and state `Skipped`. Also added optional `duration_s` (`t2v`/`i2v`) and `denoising_strength` (`i2i`) numeric ports.
+- Added portable **Export JSON** (`action: "export"`, stripping local file paths) and **Import JSON** (`action: "import"`, fresh ID, missing-model detection with one-click installed fallback recommendations).
+- Added backend regression `test_pipeline_phase2c_rich_inputs_bypass_and_io` and Playwright UI test `test_pipeline_phase2c_inputs_and_import_export`.
+
+## v0.70.0 (2026-12-19)
+
+### Pipelines Phase 2B — Soundtrack, Outpaint & Prompt Enhancer Nodes
+
+- Added **Add Soundtrack** (`soundtrack`, using `SoundtrackJob` with `replace` / `mix` / `auto` audio modes and volume control), **Outpaint** (`outpaint`, image/video canvas expansion via target aspect ratio or custom margins), and **Prompt Enhancer** (`enhance_prompt`, `text → text` via `service.enhance()`).
+- Added text-step result caching in `Run.valid()` / `Run.step()` / `Run.execute()` so unchanged `Prompt Enhancer` steps are reused without invalidating downstream GPU steps.
+- Added backend regression `test_pipeline_phase2b_soundtrack_outpaint_prompt` and Playwright UI test `test_pipeline_phase2b_nodes`.
+
+## v0.69.0 (2026-12-19)
+
+### Pipelines Phase 2A — Media & Specialist Edit Nodes
+
+- Added six processing/utility nodes to Studio Pipelines (`pipelines.py`, `web/js/pipelines.js`): **Remove Background** (`remove_bg`), **Character Swap** (`char_swap`), **Style Transfer** (`style_transfer`), **AI Upscale** (`ai_upscale`), **Frame Interpolation** (`interpolate`, `temporal_upsampling`), and **Grab Frame** (`grab_frame`, deterministic `first` / `last` / `percent` frame extraction via PyAV with ffmpeg fallback).
+- Added specialist capability matching (`matting`, `character_swap`, `style_transfer`, `ai_upscale`), port labels (**Character sheet**, **Style reference**), `Scale` / `Detail` controls for AI Upscale, interpolation method picker, and frame position controls.
+- Added backend regression `test_pipeline_phase2a_media_and_edit_nodes` and Playwright UI test `test_pipeline_phase2a_nodes`.
+
 ## v0.68.0 (2026-12-19)
 
 ### Pipelines UI/UX — Phase C: Grouped Library, Live Validation & Inspector Polish

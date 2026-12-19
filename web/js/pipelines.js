@@ -2,9 +2,14 @@
 const $ = id => document.getElementById(id);
 const uid = () => 'n' + crypto.getRandomValues(new Uint32Array(3)).join('_');
 const clone = structuredClone;
-const names = {t2i:'Text to Image',i2i:'Image to Image',ai_edit:'AI Edit',t2v:'Text to Video',i2v:'Image to Video',
-  upscale:'Standard Upscale',combine:'Combine Text','out.image':'Image Output','out.video':'Video Output'};
-const types = ['image','text','size','seed'];
+const names = {t2i:'Text to Image',i2i:'Image to Image',ai_edit:'AI Edit',remove_bg:'Remove Background',
+  char_swap:'Character Swap',style_transfer:'Style Transfer',ai_upscale:'AI Upscale',outpaint:'Outpaint',
+  t2v:'Text to Video',i2v:'Image to Video',upscale:'Standard Upscale',interpolate:'Frame Interpolation',
+  soundtrack:'Add Soundtrack',grab_frame:'Grab Frame',enhance_prompt:'Prompt Enhancer',
+  pipeline:'Sub-pipeline',combine:'Combine Text','out.image':'Image Output','out.video':'Video Output'};
+const MODEL_NODES = ['t2i','i2i','ai_edit','remove_bg','char_swap','style_transfer','ai_upscale','t2v','i2v'];
+const types = ['image','text','size','seed','choice','number','toggle'];
+const BYPASSABLE = ['upscale','interpolate','ai_upscale','soundtrack','outpaint','remove_bg','enhance_prompt'];
 for (const k of types) {
   const name = k[0].toUpperCase()+k.slice(1);
   names['input.'+k] = name+' Input';
@@ -13,7 +18,9 @@ for (const k of types) {
 const mediaUrl = path => 'api/file?path='+encodeURIComponent(path);
 const fileKind = g => g.nodes.find(n => n.type.startsWith('out.'))?.type.split('.')[1];
 function stepChain(g) {
-  const short = {t2i:'Image',i2i:'Image',ai_edit:'AI Edit',t2v:'Video',i2v:'Video',upscale:'Upscale',combine:'Combine'};
+  const short = {t2i:'Image',i2i:'Image',ai_edit:'AI Edit',remove_bg:'Cutout',char_swap:'Swap',
+    style_transfer:'Style',ai_upscale:'AI Upscale',outpaint:'Outpaint',t2v:'Video',i2v:'Video',upscale:'Upscale',
+    interpolate:'Interpolate',soundtrack:'Soundtrack',grab_frame:'Frame',enhance_prompt:'Enhance',pipeline:'Sub-pipeline',combine:'Combine'};
   const seen = new Set(), out = [];
   function walk(n) {
     if (!n || seen.has(n.id)) return;
@@ -79,14 +86,14 @@ function sizeFields(parent,value,set) {
     field(parent,label,data[key],v=>{data[key]=v;set({...data});},choices);
   }
 }
-function reachable(g) {
+function reachable(g,target) {
   const seen=new Set();
   function walk(n) {
     if (!n || seen.has(n.id)) return;
     seen.add(n.id);
-    for (const id of Object.values(n.links)) walk(g.nodes.find(v=>v.id===id));
+    for (const id of Object.values(n.links || {})) walk(g.nodes.find(v=>v.id===id));
   }
-  walk(g.nodes.find(n=>n.type.startsWith('out.')));
+  walk(g.nodes.find(n=>target?n.id===target:n.type.startsWith('out.')));
   return g.nodes.filter(n=>seen.has(n.id));
 }
 
@@ -116,11 +123,18 @@ export function setupPipelines({state,api,toast,setMode,renderProcessorFields,sh
     if ([...task.options].some(o=>o.value===previous)) task.value=previous;
     else if (runner) leave();
   }
-  function needsDownload(g){
-    return reachable(g).some(n=>{
+  function needsDownload(g,target,seen=new Set()){
+    if(seen.has(g.id))return false;
+    seen.add(g.id);
+    return reachable(g,target).some(n=>{
+      if(n.type==='pipeline'){
+        const child=record(n.local.pipeline_id)?.published;
+        return child && needsDownload(child,null,seen);
+      }
       const m=modelOf(n);
       if(m && ['missing','partial'].includes(m.availability?.status))return true;
       if(n.local.preset_id)return true;
+      if(n.type==='interpolate')return !catalog.video||temporalProcessors().some(p=>p.id===n.local.process_id&&p.download_needed!==false);
       return n.type==='upscale'&&(!catalog.image||['image','video'].some(k=>processors(k).some(p=>p.id===n.local.process_id&&p.download_needed!==false)));
     });
   }
@@ -133,29 +147,52 @@ export function setupPipelines({state,api,toast,setMode,renderProcessorFields,sh
   }
   refresh().catch(err);
   function compatible(t) {
-    const remembered=state.lastModelByMode[{t2i:'Text to image',i2i:'Image to image',ai_edit:'AI Edit',t2v:'Text to video',i2v:'Animate an image'}[t]];
+    if (t==='soundtrack') return state.models.filter(m=>m.capabilities?.soundtrack);
+    if (t==='outpaint') return state.models.filter(m=>m.capabilities?.image_outpaint||m.capabilities?.video_outpaint);
+    const remembered=state.lastModelByMode[{t2i:'Text to image',i2i:'Image to image',ai_edit:'AI Edit',
+      remove_bg:'Remove Background',char_swap:'Character Swap',style_transfer:'Style Transfer',
+      ai_upscale:'AI Upscale',t2v:'Text to video',i2v:'Animate an image'}[t]];
+    const cap={i2i:'image_edit',ai_edit:'ai_edit',remove_bg:'matting',char_swap:'character_swap',
+      style_transfer:'style_transfer',ai_upscale:'ai_upscale',i2v:'start_frame'}[t]||'text';
     const score=m=>16*(m.model_type===remembered)+8*(m.availability?.status==='available')+
       4*isFastModel(m)+2*favorites.has(m.model_type)+Number(m.availability?.status==='partial');
     return state.models.filter(m=>{
-      const c=m.capabilities;
-      return m.media_type===(t.endsWith('v')?'video':'image') && !c.matting && !c.layers &&
-        !c.character_swap && !c.required_file && c[t==='i2i'?'image_edit':t==='ai_edit'?'ai_edit':t==='i2v'?'start_frame':'text'];
+      const c=m.capabilities||{};
+      const blocked=['matting','layers','character_swap','required_file'].some(k=>k!==cap&&c[k]);
+      return m.media_type===(t.endsWith('v')?'video':'image') && !blocked && c[cap];
     }).sort((a,b)=>score(b)-score(a));
   }
   function processors(kind) {
     return (catalog[kind]||[]).filter(p=>p.type==='spatial_upsampling' && p.status!=='disabled' && p.category!=='refiner');
   }
+  function temporalProcessors() {
+    return (catalog.video||[]).filter(p=>p.type==='temporal_upsampling' && p.status!=='disabled');
+  }
   function make(type,x,y,label) {
     const local={};
-    if (['t2i','i2i','ai_edit','t2v','i2v'].includes(type)) {
+    if (MODEL_NODES.includes(type)) {
       const m=compatible(type).find(m=>m.availability?.status==='available');
       Object.assign(local,{model_type:m?.model_type||'',seed:-1,quality:'balanced',prompt:''});
-      if(type==='ai_edit')local.edit_size='source';
-      else local.size={...defaultSize};
+      if(['ai_edit','char_swap','style_transfer'].includes(type))local.edit_size='source';
+      else if(type==='ai_upscale')Object.assign(local,{upscale_detail:'balanced',upscale_scale:2});
+      else if(type!=='remove_bg')local.size={...defaultSize};
       if(type.endsWith('v'))local.duration_s=5;
       if (type==='i2i') local.image_edit_mode=m?.image_edit_modes?.[0]?.value||'';
     }
+    if (type==='grab_frame') Object.assign(local,{position:'last',percent:50});
+    if (type==='enhance_prompt') Object.assign(local,{mode:'image',prompt:'',instruction:'',model_type:''});
+    if (type==='soundtrack') {
+      const m=compatible('soundtrack').find(m=>m.availability?.status==='available')||compatible('soundtrack')[0];
+      Object.assign(local,{model_type:m?.model_type||'',prompt:'',negative_prompt:'',seed:-1,soundtrack_mode:'replace',soundtrack_volume:35});
+    }
+    if (type==='outpaint') {
+      const m=compatible('outpaint').find(m=>m.availability?.status==='available')||compatible('outpaint')[0];
+      Object.assign(local,{model_type:m?.model_type||'',prompt:'',negative_prompt:'',seed:-1,video_outpaint_mode:'ratio',video_outpaint_ratio:'16:9',video_outpaint_margins:'0 0 50 50'});
+    }
     if (type==='combine') Object.assign(local,{parts:['',''],separator:' '});
+    if (type.endsWith('.choice')) Object.assign(local,{choices:['Option 1','Option 2'],value:'Option 1'});
+    if (type.endsWith('.number')) Object.assign(local,{min:0,max:10,step:0.5,value:5});
+    if (type.endsWith('.toggle')) local.value=true;
     if (type.endsWith('.seed')) local.value=-1;
     if (type.endsWith('.size')) local.value={...defaultSize};
     return {id:uid(),type,label:label||names[type],x,y,local,links:{},required:type.startsWith('input.')};
@@ -226,6 +263,22 @@ export function setupPipelines({state,api,toast,setMode,renderProcessorFields,sh
     dialog.replaceChildren();
     const top=row(dialog);
     title(top,'Studio Pipelines');
+    const impLabel=el('label',top,'Import JSON','small-btn pipe-browse');
+    const impInput=el('input',impLabel);impInput.type='file';impInput.accept='application/json,.json';impInput.hidden=true;
+    impInput.onchange=async()=>{
+      const file=impInput.files[0];if(!file)return;
+      try {
+        const envelope=JSON.parse(await file.text());
+        const res=await command({action:'import',envelope});
+        catalog=await api('api/postprocess/catalog');
+        await refresh();
+        edit(res.graph,true);
+        if(res.children)toast('Imported '+res.children+' child drafts. Publish children before the parent.');
+        if(res.missing_models?.length) showImportBanner(res.missing_models,res.remapped_suggestions||{});
+        else message('Imported draft'+(res.stripped_paths?' · cleared '+res.stripped_paths+' local path(s)':''));
+      } catch(e){report(e);}
+      finally {impInput.value='';}
+    };
     button(top,'Back to Studio',close);
     const body=el('div',dialog,null,'pipe-home');
     title(body,'Start a new pipeline');
@@ -243,6 +296,14 @@ export function setupPipelines({state,api,toast,setMode,renderProcessorFields,sh
     for (const r of records) {
       const line=row(body);
       line.classList.add('pipe-lib-row');
+      const recent=state.jobs.find(j=>j.pipeline_id===r.id&&j.status==='done'&&j.outputs?.length);
+      const cover=r.draft.cover||recent?.outputs[0];
+      if(cover){
+        const thumb=el(!r.draft.cover&&recent?.media_type==='video'?'video':'img',line,null,'pipe-cover');
+        thumb.muted=true;thumb.preload='metadata';thumb.loading='lazy';
+        thumb.onerror=()=>thumb.remove();
+        thumb.src=mediaUrl(cover);
+      }
       const info=el('div',line,null,'pipe-lib-info');
       const titleLine=el('div',info,null,'pipe-lib-title');
       el('strong',titleLine,r.draft.name);
@@ -254,6 +315,7 @@ export function setupPipelines({state,api,toast,setMode,renderProcessorFields,sh
         el('span',titleLine,'Unpublished changes','pipe-status-pill is-dirty');
       el('small',info,stepChain(r.draft),'pipe-chain');
       button(line,'Edit',async()=>{catalog=await api('api/postprocess/catalog');edit(clone(r.draft),true);});
+      button(line,'Export JSON',()=>exportPipeline({id:r.id},r.draft.name));
       button(line,'Duplicate',async()=>{
         catalog=await api('api/postprocess/catalog');
         edit({...clone(r.draft),id:uid(),name:r.draft.name+' copy'});
@@ -265,6 +327,34 @@ export function setupPipelines({state,api,toast,setMode,renderProcessorFields,sh
         if (confirm('Delete '+r.draft.name+'?')) {await command({id:r.id,action:'delete'});await library();}
       });
     }
+  }
+  async function exportPipeline(payload,name){
+    const env=await command({action:'export',...payload});
+    const blob=new Blob([JSON.stringify(env,null,2)],{type:'application/json'});
+    const a=el('a');
+    a.href=URL.createObjectURL(blob);
+    a.download=((name||'pipeline').replace(/[^a-z0-9_-]+/gi,'-').toLowerCase()||'pipeline')+'.pipeline.json';
+    a.click();
+    setTimeout(()=>URL.revokeObjectURL(a.href),1000);
+    if(env.stripped_paths)toast('Exported (stripped '+env.stripped_paths+' local image path(s)).','info');
+  }
+  function showImportBanner(missing,suggestions){
+    const foot=$('pipe-progress');
+    if(!foot)return;
+    const banner=el('span',null,'Missing model(s): '+missing.join(', '));
+    banner.className='pipe-error';
+    message('Missing model(s): '+missing.join(', '));
+    const fixable=Object.entries(suggestions);
+    if(fixable.length){
+      button(foot,'Use recommended installed models',()=>{
+        change(()=>{
+          for(const n of graph.nodes)if(n.local?.model_type&&suggestions[n.local.model_type])
+            n.local.model_type=suggestions[n.local.model_type];
+        });
+        message('Remapped missing models to installed alternatives');
+      });
+    }
+    foot.prepend(banner);
   }
   function updateStatusPill() {
     const pill=$('pipe-status-pill');
@@ -362,15 +452,16 @@ export function setupPipelines({state,api,toast,setMode,renderProcessorFields,sh
       }).title=factor>1?'Zoom in':'Zoom out';
     }
     button(bar,'Run draft',previewForm);
+    button(bar,'Export JSON',()=>exportPipeline({graph},graph.name));
     button(bar,'Save draft',()=>save('save'));
     button(bar,'Publish',()=>save('publish'),'primary-btn');
     button(bar,'Close',close);
     title(lib,'Add node');
     const search=el('input',lib);search.placeholder='Find a node';search.type='search';
     const libGroups=[
-      ['Inputs',['input.image','input.text','input.size','input.seed']],
-      ['Processing',['t2i','i2i','ai_edit','t2v','i2v','upscale']],
-      ['Utilities',['combine','fixed.image','fixed.text','fixed.size','fixed.seed']],
+      ['Inputs',['input.image','input.text','input.choice','input.number','input.toggle','input.size','input.seed']],
+      ['Processing',['t2i','i2i','ai_edit','remove_bg','char_swap','style_transfer','ai_upscale','outpaint','t2v','i2v','upscale','interpolate','soundtrack']],
+      ['Utilities',['grab_frame','enhance_prompt','combine','fixed.image','fixed.text','fixed.choice','fixed.number','fixed.toggle','fixed.size','fixed.seed']],
       ['Outputs',['out.image','out.video']],
     ];
     for (const [heading,keys] of libGroups) {
@@ -380,6 +471,23 @@ export function setupPipelines({state,api,toast,setMode,renderProcessorFields,sh
         const b=button(grp,names[key],()=>add(key));
         b.draggable=true;
         b.ondragstart=e=>e.dataTransfer.setData('application/x-pipeline-node',key);
+      }
+    }
+    const pubSubs=records.filter(r=>r.published&&r.id!==g.id);
+    if(pubSubs.length){
+      const subGrp=el('div',lib,null,'pipe-lib-group pipe-lib-subs');
+      el('h4',subGrp,'My Pipelines');
+      for(const r of pubSubs){
+        const b=button(subGrp,r.published.name,()=>{
+          change(()=>{
+            const k=graph.nodes.length;
+            const n={id:uid(),type:'pipeline',label:r.published.name,x:(k%4)*250,y:Math.floor(k/4)*300,
+              local:{pipeline_id:r.id,child_revision:r.revision},links:{},required:false};
+            graph.nodes.push(n);selected=n.id;
+          });
+        });
+        b.draggable=true;
+        b.ondragstart=e=>e.dataTransfer.setData('application/x-pipeline-sub',r.id);
       }
     }
     search.oninput=()=>{
@@ -396,7 +504,17 @@ export function setupPipelines({state,api,toast,setMode,renderProcessorFields,sh
     };
     stage.ondragover=e=>e.preventDefault();
     stage.ondrop=e=>{
-      e.preventDefault();const t=e.dataTransfer.getData('application/x-pipeline-node');
+      e.preventDefault();
+      const subId=e.dataTransfer.getData('application/x-pipeline-sub');
+      if(subId&&record(subId)?.published){
+        const [x,y]=point(e),r=record(subId);
+        change(()=>{
+          const n={id:uid(),type:'pipeline',label:r.published.name,x,y,local:{pipeline_id:subId,child_revision:record(subId)?.revision},links:{},required:false};
+          graph.nodes.push(n);selected=n.id;
+        });
+        return;
+      }
+      const t=e.dataTransfer.getData('application/x-pipeline-node');
       if (Object.hasOwn(names,t)) add(t,...point(e));
     };
     stage.onpointerdown=startDrag;
@@ -433,9 +551,11 @@ export function setupPipelines({state,api,toast,setMode,renderProcessorFields,sh
     pan=[24-minX*zoom,22-minY*zoom];transform();
   }
   function startDrag(e) {
-    if(e.target.closest('button'))return;
+    if(e.target.closest('button,summary,details,video'))return;
     const item=e.target.closest('.pipe-card'), n=item && node(item.dataset.id);
-    const p=[...pan],x=n?.x,y=n?.y;
+    const p=[...pan];
+    const moving=n?graph.nodes.filter(a=>a===n||(n.group&&a.group===n.group&&!e.shiftKey))
+      .map(a=>({a,x:a.x,y:a.y,card:$('pipe-node-'+a.id)})):[];
     let moved=false;
     stage.setPointerCapture(e.pointerId);
     stage.onpointermove=m=>{
@@ -443,7 +563,12 @@ export function setupPipelines({state,api,toast,setMode,renderProcessorFields,sh
       if (!moved && Math.hypot(dx,dy)<3) return;
       if(n && !moved)snapshot();
       moved=true;
-      if(n){n.x=x+dx/zoom;n.y=y+dy/zoom;item.style.left=n.x+'px';item.style.top=n.y+'px';lines();}
+      if(n){
+        for(const {a,x,y,card} of moving){
+          a.x=x+dx/zoom;a.y=y+dy/zoom;card.style.left=a.x+'px';card.style.top=a.y+'px';
+        }
+        lines();
+      }
       else {pan=[p[0]+dx,p[1]+dy];transform();}
     };
     stage.onpointerup=stage.onpointercancel=()=>{
@@ -454,30 +579,74 @@ export function setupPipelines({state,api,toast,setMode,renderProcessorFields,sh
 
   function kind(n) {
     if (!n) return '';
-    if (n.type==='upscale') return kind(node(n.links.media))||'media';
-    if (n.type==='combine') return 'text';
-    if (n.type.includes('.')) return n.type.split('.')[1];
+    if (n.type==='pipeline') {
+      const child=record(n.local?.pipeline_id)?.published||record(n.local?.pipeline_id)?.draft;
+      return child?fileKind(child)||'media':'media';
+    }
+    if (n.type==='upscale'||n.type==='outpaint') return kind(node(n.links.media))||'media';
+    if (n.type==='interpolate'||n.type==='soundtrack') return 'video';
+    if (n.type==='grab_frame') return 'image';
+    if (n.type==='combine'||n.type==='enhance_prompt') return 'text';
+    if (n.type.includes('.')) {
+      const sub=n.type.split('.')[1];
+      return sub==='choice'?'text':sub;
+    }
     return n.type.endsWith('v')?'video':'image';
   }
   const modelOf=n=>state.models.find(m=>m.model_type===n.local.model_type);
+  function subInputs(n) {
+    const child=record(n.local?.pipeline_id)?.published||record(n.local?.pipeline_id)?.draft;
+    if(!child)return [];
+    return reachable(child).filter(c=>c.type.startsWith('input.'));
+  }
   function ports(n) {
     const t=n.type;
+    if(t==='pipeline'){
+      const out={};
+      for(const inp of subInputs(n)){
+        const raw=inp.type.split('.')[1];
+        out['in_'+inp.id]=raw==='choice'?'text':raw;
+      }
+      return out;
+    }
     if(t.startsWith('out.'))return {media:kind(n)};
-    if(t==='upscale')return {media:'media'};
-    if(t==='combine')return Object.fromEntries(n.local.parts.map((_,i)=>['part'+i,'text']));
-    if(t.includes('.'))return {};
-    const result={},caps=modelOf(n)?.capabilities||{};
-    if(t==='i2i'||t==='ai_edit')result.image_guide='image';
-    if(t==='i2v'){result.image_start='image';if(caps.end_frame)result.image_end='image';}
-    if(t==='ai_edit')for(let i=0;i<(n.refs||0);i++)result['ref'+i]='image';
-    else if(t.startsWith('i')&&caps.ref_images)for(let i=0;i<(n.refs||0);i++)result['ref'+i]='image';
-    result.prompt='text';
-    if(caps.negative)result.negative_prompt='text';
-    return t==='ai_edit'?{...result,seed:'seed'}:{...result,size:'size',seed:'seed'};
+    let result={};
+    if(t==='upscale')result={media:'media'};
+    else if(t==='interpolate'||t==='grab_frame')result={media:'video'};
+    else if(t==='enhance_prompt')result={prompt:'text'};
+    else if(t==='soundtrack')result={media:'video',prompt:'text',negative_prompt:'text',seed:'seed'};
+    else if(t==='outpaint')result={media:'media',prompt:'text',negative_prompt:'text',seed:'seed'};
+    else if(t==='remove_bg'||t==='ai_upscale')result={image_guide:'image',seed:'seed'};
+    else if(t==='char_swap'||t==='style_transfer')result={image_guide:'image',ref0:'image',prompt:'text',seed:'seed'};
+    else if(t==='combine')return Object.fromEntries(n.local.parts.map((_,i)=>['part'+i,'text']));
+    else if(t.includes('.'))return {};
+    else {
+      const caps=modelOf(n)?.capabilities||{};
+      if(t==='i2i'||t==='ai_edit')result.image_guide='image';
+      if(t==='i2v'){result.image_start='image';if(caps.end_frame)result.image_end='image';}
+      if(t==='ai_edit')for(let i=0;i<(n.refs||0);i++)result['ref'+i]='image';
+      else if(t.startsWith('i')&&caps.ref_images)for(let i=0;i<(n.refs||0);i++)result['ref'+i]='image';
+      result.prompt='text';
+      if(caps.negative)result.negative_prompt='text';
+      if(t==='t2v'||t==='i2v')result.duration_s='number';
+      if(t==='i2i')result.denoising_strength='number';
+      if(t!=='ai_edit')result.size='size';
+      result.seed='seed';
+    }
+    if(BYPASSABLE.includes(t))result.enabled='toggle';
+    return result;
   }
-  function portLabel(key) {
+  function portLabel(key, nodeType, ownerNode) {
+    if(nodeType==='pipeline'&&key.startsWith('in_')&&ownerNode){
+      const cid=key.slice(3);
+      const inp=subInputs(ownerNode).find(c=>c.id===cid);
+      return inp?.label||key;
+    }
+    if(key==='ref0'&&nodeType==='char_swap')return 'Character sheet';
+    if(key==='ref0'&&nodeType==='style_transfer')return 'Style reference';
     return ({image_guide:'Source image',image_start:'Start frame',image_end:'End frame',negative_prompt:'Negative prompt',
-      media:'Media',prompt:'Prompt',size:'Size',seed:'Seed'})[key]||key.replace(/^(part|ref)(\d+)$/,(_,t,i)=>(t==='part'?'Part ':'Reference ')+(+i+1));
+      media:'Media',prompt:'Prompt',size:'Size',seed:'Seed',enabled:'Enabled',duration_s:'Duration (s)',
+      denoising_strength:'Strength'})[key]||key.replace(/^(part|ref)(\d+)$/,(_,t,i)=>(t==='part'?'Part ':'Reference ')+(+i+1));
   }
   function valid(src,target,type) {
     if(!src||src===target||src.type.startsWith('out.'))return false;
@@ -531,6 +700,7 @@ export function setupPipelines({state,api,toast,setMode,renderProcessorFields,sh
     if(n.type.startsWith('input.'))return 'input';
     if(n.type.startsWith('fixed.'))return 'fixed';
     if(n.type.startsWith('out.'))return 'output';
+    if(n.type==='pipeline')return 'pipeline';
     if(n.type==='combine')return 'utility';
     return 'process';
   }
@@ -542,11 +712,12 @@ export function setupPipelines({state,api,toast,setMode,renderProcessorFields,sh
     const active=outputs.length===1?reachable(g):g.nodes;
     for(const n of active){
       const t=n.type,l=n.local||{};
-      if(['t2i','i2i','ai_edit','t2v','i2v'].includes(t)){
+      if(MODEL_NODES.includes(t)){
         const m=modelOf(n);
         if(!m)issues.push({nodeId:n.id,text:n.label+' — choose a model.'});
         else {
-          const cap=t==='i2v'?'start_frame':t==='i2i'?'image_edit':t==='ai_edit'?'ai_edit':'text';
+          const cap={i2v:'start_frame',i2i:'image_edit',ai_edit:'ai_edit',remove_bg:'matting',
+            char_swap:'character_swap',style_transfer:'style_transfer',ai_upscale:'ai_upscale'}[t]||'text';
           const want=t.endsWith('v')?'video':'image';
           if(m.media_type!==want||!m.capabilities?.[cap])issues.push({nodeId:n.id,text:n.label+' — incompatible model.'});
         }
@@ -554,13 +725,38 @@ export function setupPipelines({state,api,toast,setMode,renderProcessorFields,sh
           if(!n.links.prompt&&!String(l.prompt||'').trim())issues.push({nodeId:n.id,text:n.label+' — describe the change.'});
           for(let i=0;i<(n.refs||0);i++)if(!n.links['ref'+i])issues.push({nodeId:n.id,text:n.label+' — connect or remove reference '+(i+1)+'.'});
         }
-        if(['i2i','ai_edit','i2v'].includes(t)){
+        if(t==='char_swap'){
+          if(!n.links.ref0)issues.push({nodeId:n.id,text:n.label+' — connect a character sheet.'});
+          if(!n.links.prompt&&!String(l.prompt||'').trim())issues.push({nodeId:n.id,text:n.label+' — describe who to replace.'});
+        }
+        if(t==='style_transfer'&&!n.links.ref0)issues.push({nodeId:n.id,text:n.label+' — connect a style reference.'});
+        if(['i2i','ai_edit','i2v','remove_bg','char_swap','style_transfer','ai_upscale'].includes(t)){
           const slot=t==='i2v'?'image_start':'image_guide';
           if(!n.links[slot]&&!l[slot])issues.push({nodeId:n.id,text:n.label+' — connect a source image.'});
         }
       }else if(t==='upscale'){
         if(!l.process_id)issues.push({nodeId:n.id,text:n.label+' — choose an enlargement method.'});
         if(!n.links.media)issues.push({nodeId:n.id,text:n.label+' — connect an image or video.'});
+      }else if(t==='interpolate'){
+        if(!l.process_id)issues.push({nodeId:n.id,text:n.label+' — choose an interpolation method.'});
+        if(!n.links.media)issues.push({nodeId:n.id,text:n.label+' — connect a video.'});
+      }else if(t==='grab_frame'){
+        if(!n.links.media)issues.push({nodeId:n.id,text:n.label+' — connect a video.'});
+      }else if(t==='enhance_prompt'){
+        if(!n.links.prompt&&!String(l.prompt||'').trim())issues.push({nodeId:n.id,text:n.label+' — enter a prompt to enhance.'});
+      }else if(t==='soundtrack'){
+        if(!modelOf(n))issues.push({nodeId:n.id,text:n.label+' — choose a soundtrack model.'});
+        if(!n.links.media)issues.push({nodeId:n.id,text:n.label+' — connect a video.'});
+      }else if(t==='outpaint'){
+        if(!modelOf(n))issues.push({nodeId:n.id,text:n.label+' — choose an outpaint model.'});
+        if(!n.links.media)issues.push({nodeId:n.id,text:n.label+' — connect an image or video.'});
+      }else if(t==='pipeline'){
+        const cid=l.pipeline_id;
+        if(!cid)issues.push({nodeId:n.id,text:n.label+' — choose a published pipeline.'});
+        else if(cid===g.id)issues.push({nodeId:n.id,text:n.label+' — cannot reference itself.'});
+        else if(record(cid)?.published&&l.child_revision&&l.child_revision!==record(cid).revision)
+          issues.push({nodeId:n.id,text:n.label+' — review the updated child version.'});
+        else if(!record(cid)?.published)issues.push({nodeId:n.id,text:n.label+' — referenced pipeline is missing or unpublished.'});
       }else if(t==='fixed.image'&&!l.value){
         issues.push({nodeId:n.id,text:n.label+' — choose a fixed image.'});
       }
@@ -609,14 +805,20 @@ export function setupPipelines({state,api,toast,setMode,renderProcessorFields,sh
       card.classList.toggle('pipe-unused',isUnused);
       card.tabIndex=0;
       card.onkeydown=e=>{if(e.key==='Enter'&&e.target===card){selected=n.id;draw();inspect();}};
+      if(typeof n.group==='string'&&n.group){
+        const tag=el('small',card,n.group,'pipe-group-tag');
+        tag.title='Drag to move the group. Shift-drag to move this node.';
+        tag.style.setProperty('--group-hue',String([...n.group].reduce((h,c)=>(h*31+c.codePointAt(0))%360,0)));
+      }
       el('strong',card,n.label);
       el('small',card,[names[n.type],modelOf(n)?.name||n.local.process_id].filter(Boolean).join(' · '));
       if(isUnused)el('small',card,'Unused','pipe-meta');
-      if(['i2i','t2i','ai_edit','i2v','t2v'].includes(n.type)&&!modelOf(n))el('small',card,'Choose a model','pipe-error');
+      if(MODEL_NODES.includes(n.type)&&!modelOf(n))el('small',card,'Choose a model','pipe-error');
       for(const [port,type] of Object.entries(ports(n))) {
         const linked=Boolean(n.links[port]);
         const portRow=el('div',card,null,'pipe-in-row');
-        const b=button(portRow,(linked?'● ':'○ ')+portLabel(port),()=>{
+        const pl=portLabel(port,n.type,n);
+        const b=button(portRow,(linked?'● ':'○ ')+pl,()=>{
           if(connected)connect(n,port,connected);
           else {selected=n.id;draw();inspect();inspector.querySelector('[data-port="'+port+'"]')?.focus();}
         },'pipe-in');
@@ -692,8 +894,27 @@ export function setupPipelines({state,api,toast,setMode,renderProcessorFields,sh
   function bind(parent,label,obj,key,opts,redraw=false) {
     return field(parent,label,obj[key],v=>change(()=>obj[key]=v,redraw),opts);
   }
-  function valueField(box,type,label,value,update) {
+  function valueField(box,type,label,value,update,meta={}) {
     if(type==='size')return sizeFields(box,value,update);
+    if(type==='choice'){
+      const opts=(meta.choices||[]).map(c=>[c,c]);
+      return field(box,label,value??opts[0]?.[0]??'',update,opts.length?opts:[['','(no choices)']]);
+    }
+    if(type==='number'){
+      const lo=Number(meta.min??0),hi=Number(meta.max??100),step=Number(meta.step??1);
+      const wrap=el('label',box,null,'pipe-field');
+      el('span',wrap,label);
+      const rowEl=el('div',wrap,null,'pipe-number-row');
+      const range=el('input',rowEl);range.type='range';range.min=lo;range.max=hi;range.step=step;range.value=value??lo;
+      const num=el('input',rowEl);num.type='number';num.min=lo;num.max=hi;num.step=step;num.value=value??lo;
+      range.oninput=()=>{num.value=range.value;};
+      range.onchange=()=>{num.value=range.value;try{update(Number(range.value));}catch(err){report(err);}};
+      num.onchange=()=>{range.value=num.value;try{update(Number(num.value));}catch(err){report(err);}};
+      return num;
+    }
+    if(type==='toggle'){
+      return field(box,label,value!==false,update,'checkbox');
+    }
     if(type==='image') {
       const zone=el('div',box,null,'pipe-image');
       el('strong',zone,label);
@@ -742,7 +963,7 @@ export function setupPipelines({state,api,toast,setMode,renderProcessorFields,sh
     } else field(box,label,value,update,'textarea');
   }
   function property(n,port,type) {
-    const box=el('div',inspector,null,'pipe-prop'),label=portLabel(port);
+    const box=el('div',inspector,null,'pipe-prop'),label=portLabel(port,n.type,n);
     const src=node(n.links[port]);
     const choices=graph.nodes.filter(s=>valid(s,n,type)).map(s=>[s.id,s.label]);
     const select=field(box,label,src?.id||'',v=>connect(n,port,v),[['','No connection'],...choices]);
@@ -756,8 +977,8 @@ export function setupPipelines({state,api,toast,setMode,renderProcessorFields,sh
     }
     if(!types.includes(type)||port==='media')return;
     if(!port.startsWith('ref'))valueField(box,type,'Local '+label,obj[k],v=>change(()=>obj[k]=v,false));
-    if(port==='prompt'&&(['ai_edit','i2i','i2v'].includes(n.type))&&(n.type==='ai_edit'||(n.refs||0)>0)){
-      const count=n.type==='ai_edit'?1+(n.refs||0):(n.refs||0);
+    if(port==='prompt'&&(['ai_edit','char_swap','style_transfer','i2i','i2v'].includes(n.type))&&(n.type==='ai_edit'||['char_swap','style_transfer'].includes(n.type)||(n.refs||0)>0)){
+      const count=n.type==='ai_edit'?1+(n.refs||0):['char_swap','style_transfer'].includes(n.type)?2:(n.refs||0);
       const chips=el('div',box,null,'pipe-mention-chips');
       const area=box.querySelector('textarea');
       for(let i=1;i<=count;i++){
@@ -802,9 +1023,17 @@ export function setupPipelines({state,api,toast,setMode,renderProcessorFields,sh
       const input=node(n.links[sourcePort]);
       const size=node(n.links.size);
       const path=activeValues[input?.id]??input?.local.value??l[sourcePort];
-      if(n.type==='ai_edit'){
+      if(['ai_edit','remove_bg','char_swap','style_transfer'].includes(n.type)){
         if(!path){sizeReadout.textContent=input?'Size depends on the upstream image.':'Choose a source image first.';return;}
-        const payload={model_type:key,task_name:'AI Edit',edit_size:l.edit_size||'source',attachments:{image_refs:[path]}};
+        const taskName={ai_edit:'AI Edit',remove_bg:'Remove Background',char_swap:'Character Swap',style_transfer:'Style Transfer'}[n.type];
+        const payload={model_type:key,task_name:taskName,edit_size:n.type==='remove_bg'?'source':l.edit_size||'source',attachments:{image_refs:[path]}};
+        const result=await api('api/output-size',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});
+        sizeReadout.textContent=[result.resolution,result.video_length&&result.video_length+' frames',...(result.warnings||[])].filter(Boolean).join(' · ');
+        return;
+      }
+      if(n.type==='ai_upscale'){
+        if(!path){sizeReadout.textContent=input?'Size depends on the upstream image.':'Choose a source image first.';return;}
+        const payload={model_type:key,task_name:'AI Upscale',upscale_scale:Number(l.upscale_scale||2),upscale_detail:l.upscale_detail||'balanced',attachments:{image_guide:path}};
         const result=await api('api/output-size',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});
         sizeReadout.textContent=[result.resolution,result.video_length&&result.video_length+' frames',...(result.warnings||[])].filter(Boolean).join(' · ');
         return;
@@ -822,6 +1051,11 @@ export function setupPipelines({state,api,toast,setMode,renderProcessorFields,sh
     }),[['','Model defaults'],...schema.presets.map(p=>[p.id,p.name||p.id])]);
     bind(box,'Quality',l,'quality',['fast','balanced','high']);
     if(kind(n)==='video')bind(box,'Duration (seconds)',l,'duration_s','number');
+    if(['char_swap','style_transfer'].includes(n.type))bind(box,'Canvas',l,'edit_size',[['source','Source size if it fits'],['model','Model budget']]);
+    if(n.type==='ai_upscale'){
+      bind(box,'Scale',l,'upscale_scale',[['1.5','1.5×'],['2','2×'],['4','4×']]);
+      bind(box,'Detail',l,'upscale_detail',[['faithful','Faithful'],['balanced','Balanced'],['creative','Creative']]);
+    }
     if(n.type==='ai_edit')bind(box,'Canvas',l,'edit_size',[['source','Source size if it fits'],['model','Model budget']]);
     if(n.type==='i2i'){
       bind(box,'Edit mode',l,'image_edit_mode',schema.image_edit_modes.map(m=>[m.value,m.label]),true);
@@ -850,7 +1084,7 @@ export function setupPipelines({state,api,toast,setMode,renderProcessorFields,sh
     const adv=el('details',box);el('summary',adv,'Advanced settings');
     button(adv,'Reset overrides',()=>change(()=>l.advanced_overrides={}));
     const defaults={...schema.defaults,...preset?.values};
-    for(const f of schema.fields)if(!(f.key==='denoising_strength'&&(n.type==='ai_edit'||l.image_edit_mode?.includes('G'))))
+    for(const f of schema.fields)if(!(f.key==='denoising_strength'&&(['ai_edit','remove_bg','char_swap','style_transfer','ai_upscale'].includes(n.type)||l.image_edit_mode?.includes('G'))))
       singleSetting(adv,f,l.advanced_overrides??={},defaults);
   }
   function inspect() {
@@ -861,6 +1095,14 @@ export function setupPipelines({state,api,toast,setMode,renderProcessorFields,sh
       title(inspector,'Pipeline settings');
       field(inspector,'Name',graph.name,v=>change(()=>{graph.name=v;const ni=$('pipe-name');if(ni)ni.value=v;},false));
       bind(inspector,'Description',graph,'description','textarea');
+      field(inspector,'Library thumbnail',graph.cover||'',v=>change(()=>graph.cover=v,false),
+        [['','Latest result'],...state.gallery.filter(m=>m.kind==='image').map(m=>[m.path,m.name])]);
+      for(const group of new Set(graph.nodes.map(a=>a.group).filter(Boolean))){
+        const members=graph.nodes.filter(a=>a.group===group);
+        const bar=row(inspector);
+        button(bar,group+' · '+members.length,()=>{selected=members[0].id;draw();inspect();});
+        button(bar,'Ungroup',()=>change(()=>members.forEach(a=>delete a.group)));
+      }
       title(inspector,'Studio fields');
       const inputs=reachable(graph).filter(a=>a.type.startsWith('input.'));
       for(const a of inputs){
@@ -876,6 +1118,16 @@ export function setupPipelines({state,api,toast,setMode,renderProcessorFields,sh
     }
     title(inspector,names[n.type]);
     bind(inspector,'Node name',n,'label');
+    const group=field(inspector,'Group',n.group||'',v=>change(()=>n.group=v.trim(),false));
+    group.placeholder='Name a group or choose one';
+    const groups=el('datalist',inspector);groups.id='pipe-groups';
+    for(const name of new Set(graph.nodes.map(a=>a.group).filter(Boolean)))el('option',groups).value=name;
+    group.setAttribute('list',groups.id);
+    if(!n.type.includes('.')&&n.type!=='combine'){
+      const actions=row(inspector);
+      button(actions,'Run up to here',()=>previewForm({until:n.id}));
+      button(actions,'Force regenerate',()=>previewForm({force:n.id})).disabled=!reachable(graph).includes(n);
+    }
     const r=row(inspector);
     button(r,'Duplicate',()=>change(()=>{
       const copy={...clone(n),id:uid(),x:n.x+35,y:n.y+90};graph.nodes.push(copy);selected=copy.id;
@@ -887,9 +1139,28 @@ export function setupPipelines({state,api,toast,setMode,renderProcessorFields,sh
     }));
     if(n.type.startsWith('input.')||n.type.startsWith('fixed.')){
       const exposed=n.type.startsWith('input.');
-      if(exposed){bind(inspector,'Required',n,'required','checkbox');bind(inspector,'Help text',n,'help');}
-      valueField(inspector,kind(n),exposed?'Default':'Value',n.local.value,v=>change(()=>n.local.value=v,false));
-      button(inspector,exposed?'Make fixed':'Expose to Studio',()=>change(()=>n.type=(exposed?'fixed.':'input.')+kind(n)));
+      const rawType=n.type.split('.')[1];
+      if(exposed){
+        bind(inspector,'Required',n,'required','checkbox');
+        bind(inspector,'Help text',n,'help');
+        bind(inspector,'Section',n,'section');
+        if(rawType!=='toggle')bind(inspector,'Show when enabled',n,'show_if',
+          [['','Always'],...reachable(graph).filter(a=>a.type==='input.toggle').map(a=>[a.id,a.label])]);
+      }
+      if(rawType==='choice'){
+        field(inspector,'Choices (one per line)',(n.local.choices||[]).join('\n'),v=>change(()=>{
+          const list=v.split('\n').map(s=>s.trim()).filter(Boolean);
+          n.local.choices=list;
+          if(!list.includes(n.local.value))n.local.value=list[0]||'';
+        }),'textarea');
+      }
+      if(rawType==='number'){
+        field(inspector,'Min',n.local.min??0,v=>change(()=>n.local.min=Number(v)),'number');
+        field(inspector,'Max',n.local.max??100,v=>change(()=>n.local.max=Number(v)),'number');
+        field(inspector,'Step',n.local.step??1,v=>change(()=>n.local.step=Number(v)),'number');
+      }
+      valueField(inspector,rawType,exposed?'Default':'Value',n.local.value,v=>change(()=>n.local.value=v,false),n.local);
+      button(inspector,exposed?'Make fixed':'Expose to Studio',()=>change(()=>n.type=(exposed?'fixed.':'input.')+rawType));
       return;
     }
     if(n.type==='combine'){
@@ -905,6 +1176,67 @@ export function setupPipelines({state,api,toast,setMode,renderProcessorFields,sh
       }).filter(Boolean).join(s.local.separator):activeValues[s.id]??s.local.value??'';
       inspector.onchange=()=>preview.textContent=text(n);
       preview.textContent=text(n);
+    }else if(n.type==='interpolate'){
+      const list=temporalProcessors();
+      const proc=list.find(p=>p.id===n.local.process_id);
+      field(inspector,'Interpolation method',proc?.id||'',v=>change(()=>setProcessor(n,list.find(p=>p.id===v))),
+        [['','Select method…'],...list.map(p=>[p.id,p.label+(p.download_needed?' · Download':'')])]);
+      const box=el('div',inspector);
+      renderProcessorFields(box,proc,n.local.parameters);
+      box.onchange=e=>{
+        const f=e.target;
+        const v=f.type==='checkbox'?f.checked:['integer','number'].includes(f.dataset.paramType)?+f.value:f.value;
+        change(()=>n.local.parameters[f.dataset.paramName]=v,false);
+      };
+    }else if(n.type==='pipeline'){
+      const pub=records.filter(r=>r.published&&r.id!==graph.id);
+      field(inspector,'Sub-pipeline',n.local.pipeline_id,v=>change(()=>{
+        n.local={pipeline_id:v,child_revision:record(v)?.revision};n.links={};
+      }),[['','Select pipeline…'],...pub.map(r=>[r.id,r.published.name])]);
+      const targetRec=record(n.local.pipeline_id);
+      if(targetRec?.published){
+        if(n.local.child_revision&&n.local.child_revision!==targetRec.revision){
+          el('p',inspector,'A newer version is published. Check input connections before running.','pipe-error');
+          button(inspector,'Use latest version',()=>change(()=>n.local.child_revision=targetRec.revision));
+        }
+        const nested=el('details',inspector);
+        el('summary',nested,'Child steps');
+        for(const child of reachable(targetRec.published))el('div',nested,child.label+' · '+names[child.type]);
+      }else el('p',inspector,'Publish this child draft first.','pipe-error');
+      if(targetRec?.draft)button(inspector,'Open sub-pipeline',async()=>{
+        if(!dirty()||confirm('Discard unsaved changes?')){
+          catalog=await api('api/postprocess/catalog');
+          edit(clone(targetRec.draft),true);
+        }
+      });
+    }else if(n.type==='grab_frame'){
+      bind(inspector,'Frame position',n.local,'position',[['first','First frame'],['last','Last frame'],['percent','By percentage']],true);
+      if(n.local.position==='percent'){
+        const pf=bind(inspector,'Percent (0–100)',n.local,'percent','number');
+        pf.min=0;pf.max=100;pf.step=1;
+      }
+    }else if(n.type==='enhance_prompt'){
+      bind(inspector,'Mode',n.local,'mode',[['image','Image prompt'],['video','Video prompt']]);
+      bind(inspector,'Guidance (optional)',n.local,'instruction','textarea');
+    }else if(n.type==='soundtrack'){
+      const models=compatible('soundtrack');
+      bind(inspector,'Soundtrack model',n.local,'model_type',[['','Select model…'],...models.map(m=>[m.model_type,m.name+' · '+m.availability?.status])]);
+      bind(inspector,'Audio mode',n.local,'soundtrack_mode',[['replace','Replace audio'],['mix','Mix with original'],['auto','Auto']],true);
+      if(['mix','auto'].includes(n.local.soundtrack_mode)){
+        const vf=bind(inspector,'Volume (0–100)',n.local,'soundtrack_volume','number');
+        vf.min=0;vf.max=100;vf.step=5;
+      }
+    }else if(n.type==='outpaint'){
+      const mediaKind=kind(node(n.links.media));
+      const models=compatible('outpaint').filter(m=>!['image','video'].includes(mediaKind)||m.media_type===mediaKind);
+      if(mediaKind&&!models.some(m=>m.model_type===n.local.model_type))
+        el('p',inspector,'Choose a model for this '+mediaKind+' input.','pipe-error');
+      bind(inspector,'Outpaint model',n.local,'model_type',[['','Select model…'],...models.map(m=>[m.model_type,m.name+' · '+m.availability?.status])]);
+      bind(inspector,'Outpaint mode',n.local,'video_outpaint_mode',[['ratio','Target aspect ratio'],['margins','Custom margins']],true);
+      if((n.local.video_outpaint_mode||'ratio')==='ratio')
+        bind(inspector,'Target aspect',n.local,'video_outpaint_ratio',['16:9','9:16','1:1','4:3','2.39:1']);
+      else
+        bind(inspector,'Margins (top bottom left right)',n.local,'video_outpaint_margins');
     }else if(n.type==='upscale'){
       const list=processors(kind(n));
       const proc=list.find(p=>p.id===n.local.process_id);
@@ -946,7 +1278,7 @@ export function setupPipelines({state,api,toast,setMode,renderProcessorFields,sh
       settings(n,box).catch(report);
       const m=modelOf(n);
       const maxRefs=n.type==='ai_edit'?Math.max(0,(m?.editor?.limit||1)-1):
-        (n.type.startsWith('i')&&m?.capabilities.ref_images?(m.capabilities.single_reference?1:m.reference_limit||32):0);
+        (['i2i','i2v'].includes(n.type)&&m?.capabilities.ref_images?(m.capabilities.single_reference?1:m.reference_limit||32):0);
       if(maxRefs>0)
         button(inspector,'Add reference',()=>change(()=>n.refs=(n.refs||0)+1)).disabled=(n.refs||0)>=maxRefs;
       if(n.refs)button(inspector,'Remove last reference',()=>change(()=>delete n.links['ref'+(--n.refs)]));
@@ -956,32 +1288,49 @@ export function setupPipelines({state,api,toast,setMode,renderProcessorFields,sh
     for(const port in n.links)if(!ports(n)[port])button(inspector,'Remove incompatible '+port,()=>connect(n,port,''));
   }
 
-  function previewForm(){
+  function previewForm(options={}){
     inspector.onchange=null;
     selected=null;draw();
-    runForm(inspector,graph,activeValues);
+    runForm(inspector,graph,activeValues,null,options);
     button(inspector,'Back to settings',inspect);
   }
-  function runForm(parent,g,values,revision) {
+  function runForm(parent,g,values,revision,{until,force}={}) {
     parent.replaceChildren();
     title(parent,g.name);
     if(g.description)el('p',parent,g.description);
-    for(const n of reachable(g).filter(n=>n.type.startsWith('input.'))){
-      const box=el('div',parent,null,'pipe-prop');
+    if(until)el('p',parent,'Preview through '+node(until).label+'. No History entry will be created.');
+    if(force)el('p',parent,'Run the full pipeline and regenerate '+node(force).label+' even if unchanged.');
+    const inputs=reachable(g,until).filter(n=>n.type.startsWith('input.'));
+    const sections=new Map(),boxes=new Map();
+    const visibility=()=>{
+      for(const [n,box] of boxes){
+        const toggle=n.type!=='input.toggle'&&inputs.find(a=>a.id===n.show_if&&a.type==='input.toggle');
+        box.hidden=!!toggle&&!(values[toggle.id]??toggle.local.value);
+      }
+      for(const section of sections.values())section.hidden=![...section.querySelectorAll('.pipe-prop')].some(b=>!b.hidden);
+    };
+    for(const n of inputs){
+      if(n.section&&!sections.has(n.section)){
+        const section=el('section',parent,null,'pipe-section');
+        title(section,n.section);sections.set(n.section,section);
+      }
+      const box=el('div',sections.get(n.section)||parent,null,'pipe-prop');
+      boxes.set(n,box);
       const type=n.type.split('.')[1];
       const label=n.label+(n.required?' *':'');
       if(type==='size')el('strong',box,label);
-      valueField(box,type,label,values[n.id]??n.local.value,v=>values[n.id]=v);
+      valueField(box,type,label,values[n.id]??n.local.value,v=>{values[n.id]=v;visibility();},n.local);
       if(n.help)el('small',box,n.help);
     }
+    visibility();
     const download=field(parent,'Allow required downloads for this run',false,()=>{},'checkbox');
-    download.parentElement.hidden=!needsDownload(g);
-    const run=button(parent,parent===inspector?'Run pipeline':'Generate',async()=>{
+    download.parentElement.hidden=!needsDownload(g,until);
+    const run=button(parent,until?'Run preview':force?'Regenerate and run':parent===inspector?'Run pipeline':'Generate',async()=>{
       run.disabled=true;
       try {
         const submitted=runConfig(g);
         const job=await command({action:revision?'run':'test',id:g.id,revision,graph:revision?undefined:g,
-          values,download:download.checked});
+          values,until,force,download:download.checked});
         if(parent===inspector){runId=job.id;submittedConfig=submitted;message('Queued');progress();}
         else showPanel('queue');
       }finally{run.disabled=false;download.checked=false;}
@@ -1047,19 +1396,46 @@ export function setupPipelines({state,api,toast,setMode,renderProcessorFields,sh
     if(job.retryable)button(footer,'Retry from failed step',()=>command({action:'retry',job:job.id}));
     if(['queued','running'].includes(job.status))
       button(footer,'Cancel',()=>api('api/jobs/'+job.id+'/cancel',{method:'POST'}));
+    const byCard=new Map();
     for(const [id,step] of Object.entries(job.pipeline_steps||{})){
-      const card=$('pipe-node-'+id);
-      if(!card)continue;
-      const area=card.querySelector('.pipe-state');
-      area.textContent=step.state;
+      const owner=node(id)?id:job.pipeline_groups?.[id];
+      if(!owner)continue;
+      if(!byCard.has(owner))byCard.set(owner,[]);
+      byCard.get(owner).push({id,...step});
+    }
+    function showStep(area,step){
+      const duration=step.seconds==null?'':' · '+step.seconds+' s';
+      el('span',area,step.state+duration);
+      if(step.text)el('p',area,step.text,'pipe-text-preview');
       const url=step.path?mediaUrl(step.path):step.state==='Running'&&(job.preview?.video||job.preview?.image);
       if(url){
-        const video=step.path?kind(node(id))==='video':url.startsWith('data:video');
+        const video=step.path?/\.(mp4|mov|webm|avi|mkv)$/i.test(step.path):url.startsWith('data:video');
         const view=el(video?'video':'img',area);
         view.src=url;
-        if(video){view.muted=true;view.loop=true;view.autoplay=true;}
+        if(video){view.muted=true;view.loop=true;view.autoplay=true;view.controls=true;}
       }
     }
+    for(const card of canvas.querySelectorAll('.pipe-card')){
+      const id=card.dataset.id,steps=byCard.get(id);
+      const area=card.querySelector('.pipe-state');
+      const opened=area.querySelector('details')?.open;
+      if(steps&&!steps.some(s=>s.state==='Running')&&area.childElementCount&&area.dataset.rendered===JSON.stringify(steps))continue;
+      area.dataset.rendered=JSON.stringify(steps||[]);
+      area.replaceChildren();
+      if(!steps)continue;
+      if(node(id)?.type!=='pipeline'){showStep(area,steps[0]);continue;}
+      const details=el('details',area);
+      const seconds=steps.reduce((sum,s)=>sum+(s.seconds||0),0);
+      el('summary',details,steps.at(-1).state+' · '+steps.length+' steps · '+seconds.toFixed(2)+' s');
+      details.open=!!opened;
+      details.ontoggle=()=>lines();
+      for(const step of steps){
+        const entry=el('div',details,null,'pipe-child-step');
+        el('b',entry,job.pipeline_labels?.[step.id]||step.id);
+        showStep(entry,step);
+      }
+    }
+    lines();
   }
   function jobButtons(card,job){
     button(card,'View pipeline',async()=>{
